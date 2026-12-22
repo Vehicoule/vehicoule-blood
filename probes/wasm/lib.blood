@@ -1,0 +1,10 @@
+namespace probe
+
+extern service Host {
+    fn input_length() -> u64 = "input_length"
+}
+
+@export("vehicoule_invoke")
+pub fn invoke() -> i32 needs { Host } {
+    if Host.input_length() > 0 { 0 } else { 1 }
+}
