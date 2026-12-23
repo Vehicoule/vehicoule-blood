@@ -270,15 +270,20 @@ pub fn Sessions.remove_entry(mut s: Sessions, entry: Entry) -> bool {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SavedTrack { serial: u64, recording: u64 }
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SavedVideo { cut: u64, ms: u64 }
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SavedPassage { edition: u64, section: u64, offset: u64 }
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SavedPage { edition: u64, layout: u64, page: u64 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SessionData {
     version: u64
     last_entry: u64

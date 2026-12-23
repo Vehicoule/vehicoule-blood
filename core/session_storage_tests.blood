@@ -44,7 +44,15 @@ test "session decoder rejects invalid version, selection and permutation" {
     let _ = s.play_music(a)
     let _ = s.set_shuffle(true, 1)
     let data = s.encode()
-    for bad in ["{}", data.replace("\"version\":1", "\"version\":2"), data.replace("\"selected\":1", "\"selected\":99"), data.replace("[1,2]", "[2,2]")] {
+    for bad in [
+        "{}",
+        data.replace("\"version\":1", "\"extra\":1,\"version\":1"),
+        data.replace("\"recording\":5", "\"extra\":true,\"recording\":5"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"selected\":1", "\"selected\":99"),
+        data.replace("[1,2]", "[2,2]")
+    ] {
+        assert bad != data
         assert (try Sessions.decode(bad, 4)).is_err()
     }
 }

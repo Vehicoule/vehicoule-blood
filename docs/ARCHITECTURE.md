@@ -40,7 +40,11 @@ Keep the session alive across window recreation. Views own focus, gestures and l
 
 ## Persistence
 
-The host calls [storage.save](../storage/checkpoint.blood) with borrowed library and session views at an explicit checkpoint. The adapter writes both versioned JSON payloads in one bsqlite transaction. It validates existing data before replacement. Treat read errors as a recovery case and preserve the original file. The adapter currently rewrites the whole checkpoint, so keep it off the frame path and avoid saving every playback tick.
+The host calls [storage.save](../storage/checkpoint.blood) with borrowed library and session views at an explicit checkpoint. The adapter writes both versioned JSON payloads in one bsqlite transaction. It decodes both outgoing payloads before opening the database and validates existing data before replacement. Reject unknown JSON fields. Bump the schema version when adding fields so older builds cannot silently drop them.
+
+Only a missing path (`NotFound`) is a first launch. A newer database version (`Unsupported`) requires a compatible build. Invalid contents (`Corrupt`) require recovery. For these and other read errors, retain the original file and surface the error. Never initialize over it. If the user chooses a fresh start, use a separate path and keep the original database and sidecars together for recovery. Automatic quarantine and a recovery UI remain open.
+
+The adapter currently rewrites the whole checkpoint, so keep it off the frame path and avoid saving every playback tick.
 
 On restart, supply a fresh session ID. Queue occurrence serials, selection, progress, original order, effective order and repeat survive. The new session starts paused. Load IDs expire. Resolve sources again with the device catalog. Track details and artwork are not part of this checkpoint. The host must supply them separately.
 

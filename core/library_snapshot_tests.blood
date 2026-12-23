@@ -191,3 +191,36 @@ test "snapshot decoder accepts unnamed playlists" {
     let .Some(rows) = lib.tracks(Playlist { id: 5 }) else { fail NotFound {} }
     assert rows.len() == 0
 }
+
+test "library rejects exhausted entry serials and invalid playlist names" {
+    let lib = Library.new()
+    assert lib.create_playlist(Playlist { id: 8 }, "Road")
+    let data = lib.encode()
+    for bad in [
+        data.replace("\"serial\":0", "\"serial\":18446744073709551615"),
+        data.replace("\"Road\"", "\"\""),
+        data.replace("\"Road\"", "\"   \""),
+        data.replace("\"Road\"", "\" Road \""),
+        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        data.replace("\"name\":", "\"extra\":42,\"name\":")
+    ] {
+        assert bad != data
+        assert (try Library.decode(bad)).is_err()
+    }
+}
+
+test "entry exhaustion rejects the whole batch and keeps the final valid serial readable" {
+    let source = Library.new()
+    let p = Playlist { id: 1 }
+    assert source.create_playlist(p, "Mix")
+    let data = source.encode().replace("\"serial\":0", "\"serial\":18446744073709551613")
+    let lib = Library.decode(data)?
+    let track = Recording { id: 5 }
+    assert !lib.append_many(p, [track, track])
+    assert lib.encode() == data
+    assert lib.append(p, track)
+    assert !lib.append(p, track)
+    let restored = Library.decode(lib.encode())?
+    let .Some(rows) = restored.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 1
+}

@@ -69,15 +69,18 @@ pub fn Library.set_favorite(mut lib: Library, item: Item, favorite: bool) {
 
 pub fn Library.is_favorite(lib: Library, item: Item) -> bool { lib.favorites.contains(item) }
 
-pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) {
+pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) -> bool {
+    if lib.serial >= std.u64.MAX - 1 { return false }
     lib.serial += 1
     let entry = PlaylistEntry { serial: lib.serial }
     lib.playlists.push_entry(playlist, PlaylistRow { entry, track })
+    true
 }
 
 pub fn Library.append_many(mut lib: Library, playlist: Playlist, tracks: [Recording]) -> bool {
     if tracks.is_empty() || !lib.playlists.contains(playlist) { return false }
-    for i in 0..tracks.len() { lib.append(playlist, tracks[i]) }
+    if tracks.len() >= std.u64.MAX - lib.serial { return false }
+    for i in 0..tracks.len() { let _ = lib.append(playlist, tracks[i]) }
     true
 }
 

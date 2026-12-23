@@ -1,18 +1,21 @@
 namespace vehicoule
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SnapshotItem {
     kind: str
     id: u64
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SnapshotRow {
     serial: u64
     recording: u64
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SnapshotPlaylist {
     id: u64
     name: Option<str>
@@ -20,6 +23,7 @@ priv struct SnapshotPlaylist {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LibrarySnapshot {
     version: u64
     serial: u64
@@ -85,11 +89,14 @@ pub fn Library.encode(lib: Library) -> str {
 /// serials, and unknown item kinds.
 pub fn Library.decode(data: str) -> Library fails { InvalidLibrarySnapshot } {
     let snap: LibrarySnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidLibrarySnapshot {} }
-    if snap.version != 1 { fail InvalidLibrarySnapshot {} }
+    if snap.version != 1 || snap.serial == std.u64.MAX { fail InvalidLibrarySnapshot {} }
 
     let playlist_ids: Set<u64> = Set.new()
     let entry_serials: Set<u64> = Set.new()
     for p in snap.playlists {
+        if p.name is .Some(name) {
+            if name.is_empty() || name.trim() != name { fail InvalidLibrarySnapshot {} }
+        }
         if !playlist_ids.insert(p.id) { fail InvalidLibrarySnapshot {} }
         for row in p.rows {
             if row.serial == 0 || row.serial > snap.serial { fail InvalidLibrarySnapshot {} }
@@ -110,12 +117,8 @@ pub fn Library.decode(data: str) -> Library fails { InvalidLibrarySnapshot } {
 
     let lib = Library.new()
     lib.serial = snap.serial
-    for item in saved_items.items_view() {
-        let _ = lib.saved.insert(item)
-    }
-    for item in favorite_items.items_view() {
-        let _ = lib.favorites.insert(item)
-    }
+    lib.saved = move saved_items
+    lib.favorites = move favorite_items
     for p in snap.playlists {
         let pid = p.id
         let pname = p.name.clone()

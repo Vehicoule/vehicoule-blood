@@ -14,15 +14,22 @@ priv fn text(rows: bsqlite.RowSet, col: u64) -> str fails { bsqlite.Error } {
 priv fn decode(rows: bsqlite.RowSet, session: u64) -> Restored fails { bsqlite.Error } {
     if rows.rows.len() != 1 { fail bsqlite.Error.Corrupt }
     let .Some(version) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
-    if version.as_i64() != .Some(1) { fail bsqlite.Error.Corrupt }
-    let library = vehicoule.Library.decode(text(rows, 1)?) catch { _ => fail bsqlite.Error.Corrupt }
-    let sessions = vehicoule.Sessions.decode(text(rows, 2)?, session) catch { _ => fail bsqlite.Error.Corrupt }
+    let .Some(number) = version.as_i64() else { fail bsqlite.Error.Corrupt }
+    if number != 1 { fail bsqlite.Error.Unsupported }
+    parse_state(text(rows, 1)?, text(rows, 2)?, session)?
+}
+
+priv fn parse_state(contents: str, progress: str, session: u64) -> Restored fails { bsqlite.Error } {
+    let library = vehicoule.Library.decode(contents) catch { _ => fail bsqlite.Error.Corrupt }
+    let sessions = vehicoule.Sessions.decode(progress, session) catch { _ => fail bsqlite.Error.Corrupt }
     Restored { library: move library, sessions: move sessions }
 }
 
 priv const READ: str = "SELECT version, library, sessions FROM vehicoule_state"
 
 pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
+    if !exists { fail bsqlite.Error.NotFound }
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     decode(db.query(READ)?, session)?
@@ -32,6 +39,7 @@ pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bs
 pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions) needs { std.sys.Fs } fails { bsqlite.Error } {
     let contents = library.encode()
     let progress = sessions.encode()
+    let _ = parse_state(contents, progress, 0)?
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {

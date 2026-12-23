@@ -34,7 +34,18 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
             storage.save(path, state.library, state.sessions)?
         }
         "restore" | "updated" => check_state(path, mode == "updated")?
-        "future" | "damaged" => reject_invalid(path, mode == "future")?
+        "first" => {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+                let _ = tx.exec("CREATE TABLE vehicoule_state (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT)")?
+                barrier()?
+            })?
+        }
+        "missing" => {
+            if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
+        }
+        "future" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

@@ -31,14 +31,16 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'future', 'damaged', 'before', 'after']) {
+  for (const phase of ['restore', 'future', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
+    run('missing')
+    if (phase === 'first') await interrupt(binary, phase, db)
     run('save')
     if (phase === 'before' || phase === 'after') {
       await interrupt(binary, phase, db)
       run(phase === 'after' ? 'updated' : 'restore')
-    } else run(phase)
+    } else run(phase === 'first' ? 'restore' : phase)
     console.log(phase + ' library checkpoint passed')
   }
 } finally {

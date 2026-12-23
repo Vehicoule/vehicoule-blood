@@ -15,6 +15,6 @@ A new process restores the complete checkpoint with a fresh session ID and check
 
 The interrupted writer signals on stderr and blocks on stdin. The runner sends SIGKILL at that signal and waits for exit before starting the reader. A timeout fails the case. The runner cleans up the temporary directory.
 
-Two further cases inject a future schema version and invalid library JSON. Both load and overwrite must fail, leaving the original invalid value in place.
+Each case first checks that a missing database returns `NotFound`. One case interrupts initial schema creation and checks that a later save and restore succeed. Separate cases inject an unsupported version, malformed library or session JSON, multiple rows, a null payload, text and real versions, and a binary payload. Load and overwrite must return the expected error (`Unsupported` or `Corrupt`). The database file must remain byte-for-byte unchanged.
 
 Tests cover macOS process termination at defined points. They do not simulate a power failure, storage hardware faults, or termination during the database engine's commit. Schema migrations, Android storage and large-library performance remain open.
