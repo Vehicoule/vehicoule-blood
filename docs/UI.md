@@ -4,9 +4,15 @@ Make playback or reading the primary action. Show the source and make saving and
 
 ## Art direction under review
 
-Compare two mobile home screens with the same content. The expressive design emphasizes shaped controls and selection. The immersive design extends artwork behind the interface. Start from black and white, vary tint and contrast, and test continuous-curvature (G2) corners against the device silhouette.
+Explore immersive artwork with neutral Zinc and Graphite controls and continuous-curvature (G2) corners. The first mobile study is unapproved. Revisit the Flutter design's compact media selector, labeled playback action, wide and narrow discovery covers and grouped recent items. Keep controls legible over light, dark and missing artwork.
 
 Keep Home, Explore and Library available in Music, Video and Books. Test switching media without losing the current destination or interrupting music when opening a book. The selector placement and palette remain open.
+
+## Shared UI
+
+Implement reusable Blood components once for mobile, desktop and any future web client. Share tokens, labels, semantics, actions and interaction states. Compose them by available space and input method. A compact bottom bar and a desktop sidebar can use the same destinations and selection state. Keep window integration, system controls and rendering in the host.
+
+Android and macOS currently share a probe scene. The web probe is separate. Before claiming web parity, run the same component on native hosts and in a browser with keyboard, pointer and accessibility checks.
 
 ## Blood components
 
