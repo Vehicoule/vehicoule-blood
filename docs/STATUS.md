@@ -30,6 +30,12 @@
 - The reference Flutter shell drives a controlled recording through the API v1 client, native owner and v4 storage. The [packaged tests](migration/flutter-shell.md#packaged-acceptance) passed disposal with an outstanding edit, reopening, rollback and corruption refusal on both platforms.
 - [Client tests](../probes/bridge/client_test.dart) cover concurrent attachment, events, malformed snapshots and retired replies. Real media and provider access remain untested. The debug host only implements favorites.
 
+## M5 provider coverage
+
+The [pinned catalogue](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/catalog/index.json) at revision 9 lists two music guests. YTM 0.4.1 declares search and stream resolution. LRCLIB 0.3.0 declares lyrics. This inventory establishes declared coverage only. Verify trust and replay the published binaries separately.
+
+Neither guest declares video or books. The [contract methods](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/contract/CONTRACT.md#5-methods) include stream resolution but lack a way to retrieve a book's edition structure and content. Exercise local video and book files for decoding, reading, source loss and resume. Keep remote discovery and resolution open until compatible signed guests exist and the book content contract is defined.
+
 ## Next
 
 1. Run signed Wasm providers from the pinned sibling through a bounded host. Start with offline catalogue verification, controlled search, resolution and lyrics. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
