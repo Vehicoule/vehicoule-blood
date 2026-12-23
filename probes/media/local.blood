@@ -5,6 +5,7 @@ extern service Media {
     fn render(path: [u8], start: u64, duration: u64) -> i64 = "audio_read"
     fn create_book(directory: [u8]) -> i64 = "book_create"
     fn read_book(directory: [u8], kind: u64, position: u64) -> i64 = "book_read"
+    fn set_mode(path: [u8], mode: u64) -> i64 = "media_chmod"
 }
 
 priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
@@ -13,6 +14,8 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     let backup = "$dir/copy.wav"
     let books = "$dir/books"
     let books_copy = "$dir/books_copy"
+    let song = vehicoule.Recording { id: 3 }
+    let track_item: vehicoule.Item = .Track(song)
     let edition = vehicoule.Edition { id: 8 }
     let book_item: vehicoule.Item = .Book(edition)
     let layout = vehicoule.Layout { edition, id: 1 }
@@ -20,9 +23,9 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
         let .Ok(state) = try storage.load(path, 2) else { return 10 }
         let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
         if model.active().is_some() { return 11 }
-        if !model.is_favorite(book_item) || model.items().len() != 1 || model.items()[0] != book_item { return 40 }
+        if !model.is_favorite(book_item) || !model.is_favorite(track_item) || model.items().len() != 2 { return 40 }
         let catalog = vehicoule.Catalog.for_host()
-        if catalog.resolve(book_item).is_some() { return 41 }
+        if catalog.resolve(book_item).is_some() || catalog.resolve(track_item).is_some() { return 41 }
         let .Some(entry) = model.selected() else { return 12 }
         let .Some(resumed) = model.play_music(entry) else { return 13 }
         if resumed.position_ms != 1300 || Media.render(backup, resumed.position_ms, 700) != 2000 { return 14 }
@@ -42,15 +45,16 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     if Media.create_audio(primary) != 0 { return 20 }
     if !(try std.sys.Fs.copy_file(primary, backup)).is_ok() { return 21 }
     let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
-    let song = vehicoule.Recording { id: 3 }
     let .Ok(entry) = try model.enqueue(song) else { return 22 }
     let .Some(current) = model.play_music(entry) else { return 23 }
+    let _ = model.save(track_item)
+    let _ = model.set_favorite(track_item, true)
     let _ = model.save(book_item)
     let _ = model.set_favorite(book_item, true)
     let catalog = vehicoule.Catalog.for_host()
     let files = app.LocalFiles.new(1)
     for id in 1u64..3u64 {
-        let .Ok(receipt) = try files.begin(id, .Track(song)) else { return 24 }
+        let .Ok(receipt) = try files.begin(id, track_item) else { return 24 }
         let file = if id == 1 { primary } else { backup }
         if Media.render(file, 0, 2000) != 2000 { return 25 }
         files.verified(mut catalog, receipt) catch { app.StaleVerification {} => return 26, vehicoule.SourceConflict { .. } => return 26 }
@@ -63,8 +67,6 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
 
     let offset = Media.create_book(books)
     if offset < 0 { return 30 }
-    if !(try std.sys.Fs.copy_file("$books/book.txt", "$books_copy/book.txt")).is_ok() { return 50 }
-    if !(try std.sys.Fs.copy_file("$books/book.pdf", "$books_copy/book.pdf")).is_ok() { return 51 }
     let .Ok(book_primary) = try files.begin(3, book_item) else { return 52 }
     if Media.read_book(books, 0, offset.to_u64()) != 0 || Media.read_book(books, 1, 1) != 0 { return 53 }
     files.verified(mut catalog, book_primary) catch { app.StaleVerification {} => return 54, vehicoule.SourceConflict { .. } => return 54 }
@@ -72,8 +74,9 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     let _ = model.mark_passage(edition, vehicoule.Passage { section: 0, offset: offset.to_u64() })
     let _ = model.mark_page(layout, 1)
 
-    std.sys.Fs.rename("$books/book.txt", "$dir/retired-book.txt") catch { std.sys.IoError { .. } => return 56 }
-    std.sys.Fs.rename("$books/book.pdf", "$dir/retired-book.pdf") catch { std.sys.IoError { .. } => return 57 }
+    // Real POSIX permission revocation (chmod 0000) while files remain at their original paths.
+    if Media.set_mode("$books/book.txt", 0) != 0 { return 56 }
+    if Media.set_mode("$books/book.pdf", 0) != 0 { return 57 }
     if Media.read_book(books, 0, offset.to_u64()) >= 0 || Media.read_book(books, 1, 1) >= 0 { return 58 }
     let .Ok(stale_book) = try files.begin(3, book_item) else { return 59 }
     files.remove(mut catalog, 3)
@@ -83,17 +86,29 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
         vehicoule.SourceConflict { .. } => return 60
     }
     if !stale_refused || catalog.resolve(book_item).is_some() { return 60 }
-    if !model.is_favorite(book_item) || model.items().len() != 1 || model.items()[0] != book_item { return 61 }
+    if !model.is_favorite(book_item) || !model.is_favorite(track_item) || model.items().len() != 2 { return 61 }
+
+    // Move the revoked files to a new directory; reading stays refused until permission is restored.
+    std.sys.Fs.rename("$books/book.txt", "$books_copy/book.txt") catch { std.sys.IoError { .. } => return 66 }
+    std.sys.Fs.rename("$books/book.pdf", "$books_copy/book.pdf") catch { std.sys.IoError { .. } => return 67 }
+    if Media.read_book(books_copy, 0, offset.to_u64()) >= 0 || Media.read_book(books_copy, 1, 1) >= 0 { return 68 }
+    if Media.set_mode("$books_copy/book.txt", 420) != 0 { return 69 }
+    if Media.set_mode("$books_copy/book.pdf", 420) != 0 { return 70 }
     let .Ok(book_relink) = try files.begin(4, book_item) else { return 62 }
     if Media.read_book(books_copy, 0, offset.to_u64()) != 0 || Media.read_book(books_copy, 1, 1) != 0 { return 63 }
     files.verified(mut catalog, book_relink) catch { app.StaleVerification {} => return 64, vehicoule.SourceConflict { .. } => return 64 }
-    if catalog.resolve(book_item) != .Some(.File(4)) { return 65 }
+    if catalog.resolve(book_item) != .Some(.File(4)) || !model.is_favorite(book_item) { return 65 }
 
-    std.sys.Fs.rename(primary, "$dir/retired.wav") catch { std.sys.IoError { .. } => return 31 }
+    // Revoke OS read permission on the primary audio file, verify AVAudioEngine refuses it,
+    // remove the handle, and fall back to the backup on a fresh load without losing favorites.
+    if Media.set_mode(primary, 0) != 0 { return 31 }
     if Media.render(primary, 800, 500) != -3 { return 32 }
+    if Media.set_mode(primary, 420) != 0 { return 71 }
+    std.sys.Fs.rename(primary, "$dir/retired.wav") catch { std.sys.IoError { .. } => return 72 }
     files.remove(mut catalog, 1)
     let .Retry { request, position_ms } = model.source_failed(mut retry, first, .Transient, catalog) else { return 33 }
     if request.source != .File(2) || request.load == first.load || position_ms != 800 { return 34 }
+    if !model.is_favorite(track_item) { return 73 }
     if model.source_sample(retry, first, .None, 42) != .None { return 35 }
     let end = Media.render(backup, position_ms, 500)
     if end != 1300 || model.source_sample(retry, request, .None, end.to_u64()) != .Position(request.load) { return 36 }
