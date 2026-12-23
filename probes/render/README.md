@@ -53,6 +53,10 @@ For a repeat trial, build `blood.drive.main` from the candidate and use it to se
 
 ## Compact Library review
 
+On macOS, run `./dev library` for an interactive Graphite window in French. Pass `graphite-fr`, `graphite-en`, `zinc-fr` or `zinc-en` to choose another combination. Try the favorite in either Solstice row, pause and resume, then resize the window and scroll. Closing the window discards the fixture state.
+
+Run `./dev test library` to open a visible window, send pointer events to Pause through the host event queue, quit and verify the paused session. The default tests remain offscreen.
+
 Run `./dev test render` on macOS to also produce `.blood/library-{graphite,zinc}-{en,fr}.png` at 412 × 800 points. The [scene](library.blood) reads a seeded in-memory application and device catalog. The two Solstice rows and mini-player share one favorite. The second cover uses a square crop of the sea fixture. Sillage has no available source.
 
 The [input test](library_tests.blood) drives the same scene with a fake shell. It removes the first occurrence through the application while the second has focus, then replaces the scene. The transport changes model state only. Navigation and the media label are visual references. The Android entry point still runs the original diagnostics.

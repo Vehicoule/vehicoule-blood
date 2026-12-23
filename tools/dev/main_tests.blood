@@ -120,3 +120,21 @@ test "storage checks the package and exercises a process restart" {
         assert setup[setup.len() - 1].name == "storage.fetch"
     }
 }
+
+test "library launches explicitly and accepts only known theme and language pairs" {
+    provide { std.sys.Host } {
+        let .Some(smoke) = parse(["test", "library"]) else { assert false; return }
+        assert plan(smoke)[0].cmd.args.contains("--smoke")
+        assert parse(["library", "zinc"]).is_none()
+        assert parse(["library", "graphite-en", "zinc-fr"]).is_none()
+        let .Some(defaults) = parse(["library"]) else { assert false; return }
+        assert plan(defaults)[0].cmd.args == ["run", "--dev", "--", "--library"]
+        for pair in ["graphite-fr", "graphite-en", "zinc-fr", "zinc-en"] {
+            let .Some(r) = parse(["library", pair.clone()]) else { assert false; return }
+            let steps = plan(r)
+            assert steps.len() == 1 && steps[0].name == "render.library"
+            assert steps[0].cmd.args.contains("--zinc") == pair.starts_with("zinc")
+            assert steps[0].cmd.args.contains("--en") == pair.ends_with("-en")
+        }
+    }
+}

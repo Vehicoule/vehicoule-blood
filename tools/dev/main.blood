@@ -8,8 +8,10 @@ Usage: ./dev <command> [target] [--json] [--verbose]
   setup                             Verify tools and fetch locked dependencies
   check [dev|core|app|web|wasm|render|storage]  Check types and lint project sources
   test  [dev|core|app|web|wasm|render|storage]  Run tests (select render for Metal on macOS)
+  library [graphite-fr|graphite-en|zinc-fr|zinc-en]  Open the macOS Library window
   stats                             Count nonblank tracked source lines
   bench                             Run core and application benchmarks
+  test library                      Open, pause and close the macOS Library window
   test video                        Decode the H.264 fixture and check Metal pixels
   build android                     Package the ARM64 rendering probe
   build android-textures            Try the experimental Vulkan image pass
@@ -34,16 +36,18 @@ priv fn is_target(arg: str) -> bool {
 }
 
 priv fn parse(args: Vec<str>) -> Option<Request> {
-    let actions: Vec<str> = ["doctor", "setup", "test", "check", "build", "stats", "bench"]
+    let actions: Vec<str> = ["doctor", "setup", "test", "check", "build", "stats", "bench", "library"]
     let r = Request { action: "" }
     for arg in args {
         if arg == "--json" { r.json = true }
         else if arg == "--verbose" { r.verbose = true }
         else if r.action == "" && actions.contains(arg) {
             r.action = arg.clone()
+        } else if r.action == "library" && r.target == "" && (arg == "graphite-fr" || arg == "graphite-en" || arg == "zinc-fr" || arg == "zinc-en") {
+            r.target = arg.clone()
         } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures" || arg == "android-video" || arg == "android-access") {
             r.target = arg.clone()
-        } else if r.action == "test" && r.target == "" && arg == "video" {
+        } else if r.action == "test" && r.target == "" && (arg == "video" || arg == "library") {
             r.target = arg.clone()
         } else if (r.action == "check" || r.action == "test") && r.target == "" && is_target(arg) {
             r.target = arg.clone()
@@ -68,12 +72,26 @@ priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
 
 priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
     let steps: Vec<Step> = []
+    if r.action == "library" {
+        // Interactive sessions stay open until the user closes the window.
+        let cmd = std.sys.command("blood")
+        cmd.args = ["run", "--dev", "--", "--library"]
+        if r.target.starts_with("zinc") { cmd.args.push("--zinc") }
+        if r.target.ends_with("-en") { cmd.args.push("--en") }
+        std.sys.in_dir(mut cmd, "../../probes/render")
+        steps.push(Step { name: "render.library", cmd: move cmd })
+        return steps
+    }
     if r.action == "stats" {
         steps.push(step("stats", "../..", "git", ["ls-files", "-z", "--", "core", "app", "storage", "tools", "probes", "dev"]))
         return steps
     }
     if r.action == "bench" {
         steps.push(step("bench", "../..", "blood", ["bench"]))
+        return steps
+    }
+    if r.action == "test" && r.target == "library" {
+        steps.push(step("render.window", "../../probes/render", "blood", ["run", "--dev", "--", "--library", "--smoke"]))
         return steps
     }
     if r.action == "test" && r.target == "video" {
