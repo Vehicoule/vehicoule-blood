@@ -95,3 +95,84 @@ JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_OfflineCopy_end(
     blood_thread_leave();
     return trap ? -1 : result;
 }
+
+// Live playback + AudioFocus session runs strictly on the media-check worker thread.
+// FocusAudioCheck closes any successful handle in finally so blood_thread_leave always runs.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveOpen(
+        JNIEnv *env, jclass type, jlong session) {
+    (void)env; (void)type;
+    if (session <= 0 || blood_thread_enter() != 0) return 0;
+    uint64_t handle = vc_live_open((uint64_t)session);
+    if (!handle || blood_last_trap_code()) {
+        blood_thread_leave();
+        return 0;
+    }
+    return (jlong)handle;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveNewLoad(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    if (handle == 0) return 0;
+    uint64_t serial = vc_live_new_load((uint64_t)handle);
+    return blood_last_trap_code() ? 0 : (jlong)serial;
+}
+
+JNIEXPORT jint JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveFocus(
+        JNIEnv *env, jclass type, jlong handle, jlong loadSerial, jint event) {
+    (void)env; (void)type;
+    if (handle == 0 || loadSerial <= 0) return -1;
+    int32_t decision = vc_live_focus((uint64_t)handle, (uint64_t)loadSerial, (int32_t)event);
+    return blood_last_trap_code() ? -1 : (jint)decision;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveSeekStart(
+        JNIEnv *env, jclass type, jlong handle, jlong loadSerial, jlong targetMs) {
+    (void)env; (void)type;
+    if (handle == 0 || loadSerial <= 0 || targetMs < 0) return 0;
+    uint64_t seekId = vc_live_seek_start((uint64_t)handle, (uint64_t)loadSerial, (uint64_t)targetMs);
+    return blood_last_trap_code() ? 0 : (jlong)seekId;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveSeekConfirm(
+        JNIEnv *env, jclass type, jlong handle, jlong seekId, jlong actualMs) {
+    (void)env; (void)type;
+    if (handle == 0 || seekId <= 0 || actualMs < 0) return JNI_FALSE;
+    bool ok = vc_live_seek_confirm((uint64_t)handle, (uint64_t)seekId, (uint64_t)actualMs);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveSample(
+        JNIEnv *env, jclass type, jlong handle, jlong loadSerial, jlong seekId, jlong ms) {
+    (void)env; (void)type;
+    if (handle == 0 || loadSerial <= 0 || seekId < 0 || ms < 0) return JNI_FALSE;
+    bool ok = vc_live_sample((uint64_t)handle, (uint64_t)loadSerial, (uint64_t)seekId, (uint64_t)ms);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_livePosition(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    if (handle == 0) return 0;
+    uint64_t pos = vc_live_position((uint64_t)handle);
+    return blood_last_trap_code() ? 0 : (jlong)pos;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveSave(
+        JNIEnv *env, jclass type, jlong handle, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (handle == 0 || !copy_path(env, path, db, sizeof(db))) return 0;
+    uint64_t pos = vc_live_save((uint64_t)handle, (const uint8_t *)db, strlen(db));
+    return blood_last_trap_code() ? 0 : (jlong)pos;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_FocusAudioCheck_liveClose(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    bool ok = handle != 0 && vc_live_close((uint64_t)handle);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
+}
+
