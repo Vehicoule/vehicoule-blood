@@ -1,6 +1,6 @@
 Package {
     name: "bridgeprobe"
     caps: []
-    ffi: Ffi { symbols: ["vc_open", "vc_favorite", "vc_close", "vc_snapshot"] }
+    ffi: Ffi { symbols: ["vc_open", "vc_favorite", "vc_close", "vc_snapshot", "vc_wire_open", "vc_wire_send", "vc_wire_read", "vc_wire_close"] }
     deps: [Dep { name: "vehicoule" }, Dep { name: "app" }]
 }

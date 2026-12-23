@@ -1,0 +1,76 @@
+namespace bridgeprobe
+
+// Variable-size command bridge over one app.WireSession per thread-pinned handle.
+//
+// vc_wire_send accepts one UTF-8 command of at most app.MAX_WIRE_COMMAND_BYTES
+// bytes and keeps the dispatch reply as a single outstanding response: 1 accepted,
+// 0 busy while a response stays unclaimed, -1 for an invalid handle or input.
+// vc_wire_read returns the response size in bytes; a caller buffer at least that
+// large is filled with the JSON array of raw reply envelopes and consumes the
+// response once, while an undersized buffer stays untouched and the response
+// stays pending. No I/O happens on any path.
+
+priv struct WireBridge {
+    priv session: app.WireSession
+    priv pending: Option<str>
+}
+
+/// Embed each raw dispatch envelope as one element of a single JSON array.
+priv fn encode_envelopes(replies: Vec<str>) -> str {
+    let body = std.text.join(replies, ",")
+    "[$body]"
+}
+
+@export("vc_wire_open")
+pub fn wire_open(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let bridge = WireBridge { session: app.WireSession.new(move model), pending: .None }
+    match std.hot.try_box_new<WireBridge>(move bridge) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_wire_send")
+pub fn wire_send(handle: u64, input: [u8]) -> i32 {
+    if input.len() > app.MAX_WIRE_COMMAND_BYTES { return -1 }
+    let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
+        if bridge.pending is .Some(_) {
+            0
+        } else {
+            let replies = bridge.session.dispatch(text)
+            bridge.pending = .Some(encode_envelopes(replies))
+            1
+        }
+    }
+    result ?? -1
+}
+
+/// Return the pending response size. An undersized buffer stays untouched and the
+/// response stays pending; a large enough buffer is filled and consumes it once.
+@export("vc_wire_read")
+pub fn wire_read(handle: u64, mut out: [u8]) -> u64 {
+    let result = std.hot.try_with_box_mut<WireBridge, u64>(handle) { bridge =>
+        let taken = std.mem.take(mut bridge.pending)
+        match taken {
+            .None => 0
+            .Some(payload) => {
+                let size = payload.len()
+                if out.len() >= size {
+                    let bytes: [u8] = payload
+                    for i in 0..size { out[i] = bytes[i] }
+                } else {
+                    bridge.pending = .Some(move payload)
+                }
+                size
+            }
+        }
+    }
+    result ?? 0
+}
+
+@export("vc_wire_close")
+pub fn wire_close(handle: u64) -> bool {
+    std.hot.try_box_drop<WireBridge>(handle)
+}

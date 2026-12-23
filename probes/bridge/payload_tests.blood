@@ -1,0 +1,76 @@
+namespace bridgeprobe
+
+test "wire bridge rejects invalid handles and out-of-bound input" {
+    let handle = wire_open(6)
+    assert handle != 0
+    let short = [13u8]
+    let probe = std.bytes.of_str("x")
+    assert wire_send(0, probe) == -1
+    assert wire_read(0, mut short) == 0
+    assert short[0] == 13
+    assert !wire_close(0)
+    let big = ""
+    for _ in 0..4097 { big.push("x") }
+    let big_bytes = std.bytes.of_str(big)
+    assert wire_send(handle, big_bytes) == -1
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255)
+    assert wire_send(handle, bad.view_of()) == -1
+    let exact = ""
+    for _ in 0..4096 { exact.push("x") }
+    let exact_bytes = std.bytes.of_str(exact)
+    assert wire_send(handle, exact_bytes) == 1
+    let size = wire_read(handle, mut short)
+    assert size > 1 && short[0] == 13
+    let fill = ""
+    for _ in 0..size { fill.push(" ") }
+    let dst = std.bytes.of_str(fill)
+    assert wire_read(handle, mut dst) == size
+    let text = std.text.from_utf8(dst)?
+    assert text.starts_with("[{\"") && text.ends_with("}]")
+    assert text.contains("\"error\":\"malformed\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_close(handle)
+    assert !wire_close(handle)
+    assert wire_send(handle, probe) == -1
+    assert wire_read(handle, mut short) == 0
+}
+
+test "wire bridge keeps one outstanding response and consumes it once" {
+    let handle = wire_open(6)
+    let other = wire_open(7)
+    assert handle != 0 && other != 0 && handle != other
+    let hello = "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+    let hello_bytes = std.bytes.of_str(hello)
+    assert wire_send(handle, hello_bytes) == 1
+    let attach = "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+    let attach_bytes = std.bytes.of_str(attach)
+    assert wire_send(handle, attach_bytes) == 0
+    let short = [13u8]
+    let size = wire_read(handle, mut short)
+    assert size > 1 && short[0] == 13
+    assert wire_read(handle, mut short) == size
+    let fill = ""
+    for _ in 0..size { fill.push(" ") }
+    let dst = std.bytes.of_str(fill)
+    assert wire_read(handle, mut dst) == size
+    let text = std.text.from_utf8(dst)?
+    assert text.starts_with("[{\"") && text.ends_with("}]")
+    assert text.contains("\"status\":\"applied\"") && text.contains("\"id\":\"1\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_send(handle, attach_bytes) == 1
+    let wide = ""
+    for _ in 0..4096 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n < 4096
+    let attached = std.text.from_utf8(room.slice(0, n))?
+    assert attached.contains("\"generation\":\"1\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_send(handle, hello_bytes) == 1
+    let reused = wire_read(handle, mut room)
+    let duplicate = std.text.from_utf8(room.slice(0, reused))?
+    assert duplicate.contains("\"error\":\"duplicate_request\"")
+    assert wire_close(handle)
+    assert wire_close(other)
+}
