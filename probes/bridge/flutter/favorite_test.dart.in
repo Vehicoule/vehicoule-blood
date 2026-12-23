@@ -1,0 +1,124 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/music/track_actions.dart';
+import 'package:vehicoule/music_library.dart';
+import 'package:vehicoule/playback.g.dart';
+
+import 'async.dart' as native;
+
+class FavoriteHost extends PlaybackApi {
+  FavoriteHost(this.owner);
+  final native.Probe owner;
+  int revision = 1;
+  @override
+  Future<PlaybackProblem?> favoriteDestination(
+    int revision,
+    String id,
+    bool liked,
+  ) async {
+    if (revision != this.revision || id != 'vehicoule-sillage') {
+      return PlaybackProblem.unavailable;
+    }
+    final result = await owner.awaitResult(owner.enqueue(42, liked));
+    owner.expectResult(result, 1, owner.ownerThread(), 'widget favorite');
+    return null;
+  }
+}
+
+void main() {
+  testWidgets('shell favorite follows the Blood owner across reader changes', (
+    tester,
+  ) async {
+    final owner = native.Probe(Platform.environment['BLOOD_OWNER']!);
+    await tester.runAsync(() async {
+      owner.initListener();
+    });
+    final host = FavoriteHost(owner);
+    final library = MusicLibrary(host)..attach(host.revision);
+    final liked = ValueNotifier(false);
+    addTearDown(() {
+      library.dispose();
+      liked.dispose();
+      final code = owner.stop();
+      owner.listener.close();
+      expect(code, 0);
+    });
+    expect(owner.start(6, owner.listenerPtr, false), 0);
+    const id = 'vehicoule-sillage';
+    bool? accepted;
+    late Future<bool> Function(bool) submit;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: liked,
+              builder: (_, value, _) => FavoriteButton(
+                track: Track(
+                  id: id,
+                  title: 'Sillage',
+                  artist: 'A',
+                  liked: value,
+                ),
+                onPressed: () {
+                  submit(!value).then((ok) {
+                    if (ok) liked.value = !value;
+                    accepted = ok;
+                  });
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    Future<void> tap(bool target) async {
+      accepted = null;
+      late Future<bool> submitted;
+      await tester.runAsync(() async {
+        final zone = Zone.current;
+        submit = (value) => submitted = zone.run(
+          () => library.favoriteDestination(library.value!, id, value),
+        );
+      });
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+
+      expect(
+        await tester.runAsync(() => submitted.timeout(native.kBound)),
+        true,
+      );
+      await tester.pumpAndSettle();
+      expect(accepted, true);
+      expect(liked.value, target);
+      expect(
+        find.byTooltip(target ? 'Remove from favorites' : 'Add to favorites'),
+        findsOneWidget,
+      );
+      final result = await tester.runAsync(
+        () => owner.awaitResult(owner.enqueue(42, target)),
+      );
+      owner.expectResult(
+        result!,
+        0,
+        owner.ownerThread(),
+        'repeat must be a no-op',
+      );
+    }
+
+    final stale = library.value!;
+    await tap(true);
+    library.attach(++host.revision);
+    final count = owner.enqueued;
+    expect(await library.favoriteDestination(stale, id, false), false);
+    expect(
+      await library.favoriteDestination(library.value!, 'unknown', false),
+      false,
+    );
+    expect(owner.enqueued, count);
+    await tap(false);
+  });
+}

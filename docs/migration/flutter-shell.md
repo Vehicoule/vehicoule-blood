@@ -1,0 +1,166 @@
+# Flutter shell attachment and favorite path (M4)
+
+The proposed full M4 path covers one attached client and one favorite toggle driven through the
+existing Flutter shell channels, against the Blood `Application` with controlled providers
+only. Shell files below are a read-only inventory of the pinned sibling checkout
+(`../../../vehicoule` from this file, `apps/flutter` under it); this document changes nothing
+there. Blood-side paths are relative to this repository. Acceptance context:
+[API v1 fixture limits](../core/api-v1.md#fixture-limits), [bridge feasibility](flutter-bridge.md),
+[roadmap M4](../ROADMAP.md#milestones).
+
+## Verified widget path
+
+Run `sh probes/bridge/flutter.sh` with Flutter on PATH and its locked packages cached. Set VEHICOULE_FLUTTER to an absolute shell directory to override the sibling location. The [test](../../probes/bridge/flutter/favorite_test.dart.in) copies the reference sources and fonts to a temporary package, then mounts its FavoriteButton under flutter_test. A controlled PlaybackApi subclass maps vehicoule-sillage to recording 42 through MusicLibrary. The existing scalar pthread owner calls the Blood application asynchronously. The test checks both tooltip transitions, confirms the resulting state with idempotent native repeats and rejects a retired reader and an unknown identity before enqueue.
+
+This exercise bypasses Pigeon platform registration. It does not launch a Runner or Android Activity. The full path below remains a proposal.
+
+## Scope
+
+- In: `hello` + `attach` initial snapshot, `favorite.set` command/result/event, library
+  revision handoff to the shell reader, reconnect (new generation, `stale_client`), teardown
+  and restart, on macOS then Android.
+- Out (later M4 slices): paged library reads, queue, seek/position, variable-size payload
+  ownership on the real channel, cancellation, reconnect during outstanding work, shutdown
+  races, Android packaging of the loaded library. No binary ABI is frozen; probe exports stay
+  private to probes ([flutter-bridge.md](flutter-bridge.md#what-remains)).
+
+## Shell inventory (sibling, read-only)
+
+| File | Seam |
+| --- | --- |
+| `apps/flutter/pigeons/playback.dart:100` | `Player` event carries `libraryRevision`, `track` (`Track.liked`), `selected`. |
+| `apps/flutter/pigeons/playback.dart:361` | `PlaybackApi` HostApi; `favoriteDestination(revision, id, liked)` at :402 returns `PlaybackProblem?`. |
+| `apps/flutter/pigeons/playback.dart:447` | `PlaybackEvents` EventChannel; the only host-to-shell event stream. |
+| `apps/flutter/lib/main.dart:38` | `main()` constructs `PlaybackApi()`; every host API is gated on `android` (:38-66), so macOS currently renders a placeholder `Scaffold`. |
+| `apps/flutter/lib/main.dart:600` | `_receive` `case Player()` → `_library.attach(revision)` at :604; `Connection` toggles `_Link`. |
+| `apps/flutter/lib/music_library.dart:34` | `MusicLibrary.attach(revision)` mints the epoch/revision-guarded `MusicReader`. |
+| `apps/flutter/lib/music_library.dart:137` | `favoriteDestination(reader, id, liked)`; maps `channel-error` to `.disconnected`, any failure to `false`. |
+| `apps/flutter/lib/music/library_flow.dart:1128` | UI favorite toggle call site (destination/album/artist flows). |
+| `apps/flutter/android/.../MainActivity.kt:55` | `PlaybackBridge` implements `PlaybackApi`; `attach()` (:67) registers channels, `onListen` (:75) creates one `PlaybackSession` per listen; `favoriteDestination` override at :154. |
+| `apps/flutter/android/.../MainActivity.kt:415` | `configureFlutterEngine` wires `PlaybackBridge(runtime, …)`; `cleanUpFlutterEngine` (:452) detaches. |
+| `apps/flutter/android/.../PlaybackSession.kt:358` | `observe()` emits `Connection`, `QueueChanged`, `HomeChanged`, then `Player(libraryRevision: …)` snapshots (:407). |
+| `apps/flutter/android/.../PlaybackSession.kt:658` | `favoriteDestination`: revision mismatch → `PlaybackProblem.UNAVAILABLE`; applies via `runtime.host.setLiked` (:677) — the Rust FFI call Blood replaces. Second entry point: `send(PlaybackCommand action: .favorite)` at :1264. |
+| `apps/flutter/android/.../PlaybackSession.kt:270` | `PlaybackRuntime.host: VehicouleHostInterface` — the Rust core boundary. Reimplementing it is not the smallest path. |
+| `apps/flutter/macos/Runner/AppDelegate.swift` | Stock 13-line delegate; no bridge registered on macOS yet. |
+| `apps/flutter/test/music_library_bridge_test.dart` | Mock-channel bridge tests, including the `…PlaybackApi.favoriteDestination` channel. |
+| `apps/flutter/test/android_session.py:16` | adb/uiautomator driver with `ADD`/`REMOVE` favorites labels; `android_session_test.py` runs it against the debug APK. |
+| `apps/flutter/android/app/src/debug/kotlin/org/vehicoule/flutter/Sample.kt` | Debug fixture catalog (10 tracks, one pre-liked) + `src/debug/assets/*.mp3`; release APKs exclude them (CI-enforced). |
+
+## Blood inventory (this repository)
+
+| File | Seam |
+| --- | --- |
+| `app/wire_session.blood:36` | `WireSession.dispatch(data) -> Vec<str>`: strict decode, `hello`, `attach`, `favorite.set` (:66-70, result then `favorite` event with increasing `seq`), `seek`, `position`. |
+| `app/client.blood:50` | `Application.attach` mints `Client { session, generation }` (never recycled) plus `Snapshot { active, playing, favorite }`; `attached` checks the token. |
+| `app/application.blood:66` | `Application.set_favorite(item, value) -> Change`; `.None` is a no-op and emits nothing. |
+| `app/wire_command.blood` / `app/wire_reply.blood` | Strict API v1 decoder/encoder; all u64 are canonical decimal strings; command limit 4096 bytes. |
+| `probes/compat/main.blood` | Replay runner: one process, commands as argv, replies/events on stderr; `prepare-playback` injects load 12. Transport is a harness, not a shell transport. |
+| `probes/bridge/lib.blood` | cdylib exports `vc_open`/`vc_favorite`/`vc_close`/`vc_snapshot`; :33-44 is the caller-owned-buffer pattern (short buffer returns required length) to extend for variable-size wire payloads. |
+| `probes/bridge/payload.blood` | Variable-size wire bridge over one `WireSession` per handle: `vc_wire_open`/`vc_wire_send`/`vc_wire_read`/`vc_wire_close`; one outstanding response, undersized caller buffer returns the required size and stays pending. |
+| `probes/bridge/wire.dart` | `decodeReply` — the strict Dart reply/event decoder, reusable inside the shell. |
+| `probes/bridge/fixtures/v1.json` | 17 controlled exchanges: `attach`, `favorite-set-changed/-noop/-stale-client`, `duplicate-request`, `reattach`, `retired-client`, etc. |
+| `probes/bridge/check.sh`, `async.sh` | macOS cdylib probes: 100 synchronous sessions; owner-thread async delivery, 39 commands, cancellation and restart. |
+| `probes/bridge/android.sh` | Cross-builds the cdylib for `aarch64-linux-android` (API 28, NDK r28+) and ABI-checks the exported symbols. Static verification only. |
+
+## Proposed seams
+
+1. **Do not reimplement `VehicouleHostInterface`.** Add a debug-only parallel host behind the
+   existing pigeon channels, selected by a debug flag: a new bridge class next to
+   `PlaybackBridge` in `MainActivity.configureFlutterEngine` (Android), and the first bridge
+   registration in `macos/Runner/AppDelegate.swift` plus ungating `lib/main.dart:38-66`
+   (macOS). Dart widgets, `MusicLibrary` and `_receive` stay unchanged.
+2. **Transport: in-process Blood cdylib.** macOS loads it via Dart FFI exactly as
+   `probes/bridge/check.sh`/`async.sh` already do from the Dart VM. Android loads the
+   `probes/bridge/android.sh` artifact via JNI in the debug target. A sidecar process speaking
+   API v1 over stdio lines is the fallback if in-process loading blocks packaging.
+3. **Speak API v1, not the probe scalars.** Route shell commands through
+   `WireSession.dispatch` (string in, replies + events out) so the shell exercises the real
+   decoder, client-generation checks and event sequencing. `probes/bridge/payload.blood`
+   already exposes this as `vc_wire_send`/`vc_wire_read` with the caller-owned-buffer
+   ownership model (an undersized buffer returns the required size and the response stays
+   pending); the shell host loads those exports. Keep queue gates, failure injection and debug
+   handles private to probes; do not freeze these exports as the public ABI.
+4. **Identity mapping is the one new contract.** Shell ids are strings (`Track.id`,
+   `MusicDestination.id`, e.g. debug fixture `vehicoule-sillage`); wire items are
+   `{kind: track|album|video|book, id: <canonical u64 decimal>}`. The smallest path defines one
+   explicit, controlled mapping at the host seam (fixture id ↔ u64) and tests it in both
+   directions.
+5. **Cover `favoriteDestination` first.** It is revision-guarded and its `UNAVAILABLE` on
+   revision mismatch mirrors the wire's `stale_client` refusal. The player-sheet
+   `send(PlaybackCommand action: .favorite)` path (`PlaybackSession.kt:1264`) follows once the
+   attachment lifecycle is proven.
+
+## Lifecycle
+
+1. **Start.** Engine configuration registers the debug bridge; Dart `main()` builds
+   `PlaybackApi()` and `PlaybackShell(events: playbackEvents(), …)` (`lib/main.dart:56`).
+2. **Listen → attach.** Event-channel `onListen` opens one Blood session
+   (`WireSession.new(Application.new(Library.new(), Sessions.new(id)))`), sends `hello` (id 1)
+   then `attach` (id 2). The attach reply value is
+   `{client: {session, generation}, active, playing, favorite}` (fixture `attach`).
+3. **Snapshot → reader.** The host emits `Connection(ready: true)` then
+   `Player(libraryRevision: r, track: …)`; `_receive` (`lib/main.dart:600`) calls
+   `_library.attach(r)` (`lib/music_library.dart:34`), minting the epoch-guarded reader.
+4. **Favorite tap.** `library_flow.dart:1128` → `MusicLibrary.favoriteDestination` (:137,
+   reader/epoch check) → pigeon `favoriteDestination(revision, id, liked)` → host checks
+   `revision == current` (else `PlaybackProblem.UNAVAILABLE`) → maps the id → sends
+   `favorite.set` with `client: {session, generation}`.
+5. **Result.** Applied with change → host bumps the library revision and emits a fresh
+   `Player(libraryRevision: r')`; the shell re-attaches and stale readers return null.
+   Applied with `change: null` (no-op) → no event, no bump (fixture `favorite-set-noop`).
+   Refused `stale_client` → host emits `Connection(ready: false)` and re-attaches.
+   Protocol `error` (`duplicate_request`, `malformed`, …) → `PlaybackProblem.FAILED`.
+6. **Event ordering.** The `favorite` event carries increasing decimal `seq` within the
+   session and is delivered after its result; a new attachment reconverges from a snapshot
+   without replaying past events ([api-v1.md](../core/api-v1.md#results-and-events)).
+7. **Reconnect.** `onCancel`/relisten or process restart → new `attach` mints
+   `generation + 1` (`app/client.blood:50`); commands carrying the retired token are refused
+   `stale_client` (fixture `retired-client`); request ids keep increasing within one session.
+8. **Teardown.** `cleanUpFlutterEngine` → `detach` → close the Blood handle (`vc_close`
+   pattern) and join the owner thread (the `async.sh` owner-thread model); in-flight shell
+   calls map `channel-error` to `.disconnected`.
+9. **Restart.** New process → fresh session id → `hello`/`attach`; the snapshot restores
+   playing item and favorite flag (fixture `reattach`).
+
+## Controlled providers and fixtures
+
+- Blood side: `Application` over simulated backends (`vehicoule.Library.new()`,
+  `Sessions.new(6)`); `probes/compat/main.blood` `prepare-playback` injects playback;
+  `probes/bridge/fixtures/v1.json` pins every exchange, reply and event.
+- Shell side: `Sample.kt` debug catalog + bundled mp3 assets; `test/android_session.py`
+  drives the debug APK over adb/uiautomator and asserts the Add/Remove favorites buttons;
+  `test/music_library_bridge_test.dart` fakes the pigeon channels in Dart tests.
+
+## Test commands
+
+Blood repository (from the root):
+
+```sh
+./dev test app                 # wire_session/wire_command/wire_reply/client/save tests
+./dev check app                # type and lint gate for the app target
+sh probes/bridge/replay.sh     # 17 API v1 fixtures against the Dart decoder
+sh probes/bridge/check.sh      # cdylib + 100 synchronous sessions (smoke.dart)
+sh probes/bridge/async.sh      # owner-thread async delivery, cancellation, restart
+sh probes/bridge/android.sh    # Android arm64 cdylib cross-build + ABI check
+```
+
+Shell repository (from `apps/flutter` in the sibling checkout, per its AGENTS.md gates):
+
+```sh
+flutter test --no-pub test/music_library_bridge_test.dart   # mock-channel favorite/attach tests
+flutter test --no-pub && flutter analyze --no-pub
+flutter pub run pigeon --input pigeons/playback.dart        # only if the contract changes
+(cd android && ./gradlew :app:testDebugUnitTest --no-daemon) # PlaybackSessionTest, PlaybackTest
+python3 test/android_session_test.py                        # on-device favorites via uiautomator
+flutter build apk --debug --target-platform android-arm64 --no-pub
+```
+
+## Open items
+
+- Variable-size payload ownership, error and cancellation paths, reconnect during outstanding
+  work, and shutdown races on the real channel remain M4 acceptance items
+  ([api-v1.md](../core/api-v1.md#fixture-limits)); this slice proves attach + favorite only.
+- Android packaging (JNI load of the cdylib, debug-only inclusion) and the macOS shell
+  ungating are the two platform tasks this path exposes.
+- When evidence lands, update [STATUS.md](../STATUS.md#next) item 1 and the
+  [parity.md](parity.md) rows "Use Flutter" and "Reattach a client".
