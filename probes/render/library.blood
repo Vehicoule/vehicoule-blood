@@ -1,0 +1,158 @@
+namespace rendercheck
+
+@derive(Copy, Eq)
+priv enum MusicAction { Favorite(vehicoule.Recording), Transport }
+
+priv struct MusicLibrary {
+    model: app.Application
+    catalog: vehicoule.Catalog
+    playlist: vehicoule.Playlist
+    light: bool
+    french: bool
+    cover: ui.ImageId
+    coast: ui.ImageId
+}
+
+priv fn music_fixture(light: bool, french: bool, cover: ui.ImageId, coast: ui.ImageId) -> MusicLibrary fails { vehicoule.SourceConflict } {
+    let playlist = vehicoule.Playlist { id: 1 }
+    let lib = vehicoule.Library.new()
+    let catalog = vehicoule.Catalog.new()
+    let provider = vehicoule.Provider { id: 1 }
+    catalog.set_enabled(provider, true)
+    for id in [1u64, 2, 3, 1, 4] {
+        let song = vehicoule.Recording { id }
+        lib.append(playlist, song)
+    }
+    let model = app.Application.new(move lib, vehicoule.Sessions.new(1))
+    let titles = ["Solstice", "Les lumières du port après minuit", "Sillage", "Cobalt"]
+    let artists = ["Nora Vale", "Jules Morel", "Mira Lane", "Eli Costa"]
+    for i in 0..4 {
+        let song = vehicoule.Recording { id: i + 1 }
+        let _ = model.set_track_info(song, vehicoule.TrackInfo {
+            title: titles[i].clone(), artist: artists[i].clone(), artwork: if i < 2 { .Some(i + 1) } else { .None }
+        })
+        if i != 2 { catalog.link(.Track(song), .Stream { provider, entry: i + 1 })? }
+    }
+    let current = vehicoule.Recording { id: 1 }
+    let entry = model.enqueue(current)
+    let _ = model.play_music(entry)
+    let _ = model.set_favorite(.Track(current), true)
+    MusicLibrary { model: move model, catalog: move catalog, playlist, light, french, cover, coast }
+}
+
+impl ui.App<MusicAction> for MusicLibrary {
+    fn on(mut s: MusicLibrary, msg: MusicAction, mut _cmds: ui.Cmds<MusicAction>) {
+        match msg {
+            .Favorite(track) => {
+                let item: vehicoule.Item = .Track(track)
+                let selected = s.model.is_favorite(item)
+                let _ = s.model.set_favorite(item, !selected)
+            }
+            .Transport => {
+                if s.model.active() is .Some(now) { let _ = s.model.pause(now.load) }
+                else if s.model.selected() is .Some(entry) { let _ = s.model.play_music(entry) }
+            }
+        }
+    }
+
+    fn draw(s: MusicLibrary, mut v: ui.View<MusicAction>) {
+        let paper = if s.light { rgb(245,245,247) } else { rgb(19,20,23) }
+        let card = if s.light { rgb(255,255,255) } else { rgb(34,35,39) }
+        let ink = if s.light { rgb(29,30,34) } else { rgb(245,245,248) }
+        let muted = if s.light { rgb(88,89,99) } else { rgb(190,191,201) }
+        let soft = if s.light { rgb(214,237,232) } else { rgb(28,66,64) }
+        let accent = if s.light { rgb(14,86,81) } else { rgb(157,226,214) }
+        let minor = v.style(label(muted, 14.0, ui.FACE_REGULAR))
+        let strong = v.style(label(ink, 17.0, ui.FACE_SEMIBOLD))
+        let shell = v.style(ui.Style { bg: .Some(paper), pad: ui.Insets.all(16.0) })
+        let chip = v.style(ui.Style { bg: .Some(soft), radius: 24.0, pad: ui.Insets.xy(16.0, 10.0) })
+        let row_style = v.style(ui.Style { bg: .Some(card), radius: 14.0, pad: ui.Insets.xy(12.0, 10.0) })
+        let player = v.style(ui.Style { bg: .Some(soft), radius: 26.0, pad: ui.Insets.xy(12.0, 10.0) })
+        v.col("music", ui.Box { h: .Fill, style: shell, gap: 12.0 }) { v =>
+            v.row("header", ui.Box { h: .Fixed(56.0), align: .Center }) { v =>
+                v.text("title", if s.french { "Bibliothèque" } else { "Library" }, v.style(label(ink, 30.0, ui.FACE_BOLD)))
+                v.spacer("space", .Fill, .Fixed(1.0))
+                v.row("medium", ui.Box { style: chip, w: .Hug }) { v =>
+                    v.text("name", if s.french { "Musique" } else { "Music" }, v.style(label(accent, 15.0, ui.FACE_SEMIBOLD)))
+                }
+            }
+            v.row("section", ui.Box { align: .Center }) { v =>
+                v.text("playlist", if s.french { "Sur la route" } else { "On the road" }, strong)
+                v.spacer("space", .Fill, .Fixed(1.0))
+                if s.model.tracks(s.playlist) is .Some(rows) {
+                    let count = rows.len()
+                    v.text("count", if s.french { "$count titres" } else { "$count tracks" }, minor)
+                }
+            }
+            v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+                v.col("tracks", ui.Box { gap: 4.0 }) { v =>
+                    if s.model.tracks(s.playlist) is .Some(rows) {
+                        for row in rows {
+                            let key = row.entry.key()
+                            v.row("track-$key", ui.Box { style: row_style, gap: 12.0, align: .Center }) { v =>
+                                music_track(s, mut v, row.track, ink, muted, false)
+                            }
+                        }
+                    }
+                }
+            }
+            if s.model.selected() is .Some(entry) {
+                if s.model.queued_track(entry) is .Some(track) {
+                    v.row("player", ui.Box { style: player, gap: 8.0, align: .Center }) { v =>
+                        music_track(s, mut v, track, ink, ink, true)
+                        let play = v.style(ui.Style {
+                            bg: .Some(accent), color: .Some(paper), radius: 24.0, font: ui.Font.sized(14.0, ui.FACE_BOLD),
+                            text_align: .Some(.Center), pad: ui.Insets.xy(0.0, 15.0)
+                        })
+                        v.button_box("transport", if s.model.active().is_some() { "Pause" } else if s.french { "Lire" } else { "Play" },
+                            .Fixed(70.0), .Fixed(48.0), play, .Transport)
+                    }
+                }
+            }
+            v.row("nav", ui.Box { h: .Fixed(64.0), align: .Center }) { v =>
+                destination(mut v, "home", "house", if s.french { "Accueil" } else { "Home" }, muted, ui.Color.clear())
+                destination(mut v, "explore", "safari", if s.french { "Explorer" } else { "Explore" }, muted, ui.Color.clear())
+                destination(mut v, "library", "books.vertical.fill", if s.french { "Bibliothèque" } else { "Library" }, accent, soft)
+            }
+        }
+    }
+}
+
+priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicoule.Recording, ink: ui.Color, muted: ui.Color, player: bool) {
+    let .Some(info) = s.model.track_info(track) else { return }
+    let unavailable = app.availability(s.catalog, .Track(track)) == .Unavailable
+    let tint = if unavailable { muted } else { ink }
+    let image = v.style(ui.Style { bg: .Some(muted.with_alpha(0.14)), radius: 14.0, clip_children: true })
+    v.stack("art", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), style: image }) { v =>
+        let art = if info.artwork == .Some(2) { s.coast } else { s.cover }
+        if info.artwork.is_some() && !art.is_none() {
+            v.image("cover", ui.Size { w: 52.0, h: 52.0 }, art)
+        } else {
+            v.col("missing", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                v.text("note", "♪", v.style(label(muted, 24.0, ui.FACE_REGULAR)))
+            }
+        }
+    }
+    v.col("meta", ui.Box { w: .Fill, gap: 3.0 }) { v =>
+        v.text_box("title", info.title, .Fill, .Hug, v.style(label(tint, 16.0, ui.FACE_SEMIBOLD)))
+        v.text_box("artist", info.artist, .Fill, .Hug, v.style(label(muted, 14.0, ui.FACE_REGULAR)))
+        if unavailable && !player {
+            v.text("status", if s.french { "Indisponible" } else { "Unavailable" }, v.style(label(muted, 12.0, ui.FACE_SEMIBOLD)))
+        }
+    }
+    let labels = if s.french { FavoriteLabels { add: "Ajouter aux favoris", remove: "Retirer des favoris" } }
+        else { FavoriteLabels { add: "Add to favorites", remove: "Remove from favorites" } }
+    favorite_toggle(mut v, "fav", s.model.is_favorite(.Track(track)), labels, if s.light { .Light } else { .Dark }, MusicAction.Favorite(track))
+}
+
+/// Destination previews until the other screens are connected.
+priv fn destination(mut v: ui.View<MusicAction>, key: str, icon: str, name: str, tint: ui.Color, bg: ui.Color) {
+    v.col(key, ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { v =>
+        let indicator = v.style(ui.Style { bg: .Some(bg), radius: 16.0 })
+        v.col("pill", ui.Box { w: .Fixed(64.0), h: .Fixed(32.0), style: indicator, align: .Center, justify: .Center }) { v =>
+            v.decorative()
+            v.system_symbol("icon", icon, 22.0, 20.0, 2u8, .Color(tint))
+        }
+        v.text("label", name, v.style(label(tint, 13.0, ui.FACE_SEMIBOLD)))
+    }
+}

@@ -38,7 +38,7 @@ Model recording, cut and edition identity from the start. Add medium-specific fi
 - [Artists and albums](../core/music.blood) have separate identities and ordered tracklists. [Playlist actions](../app/playlists.blood) include creation, rename, deletion, batch additions and adding a whole album. [Availability](../app/availability_tests.blood) reflects the device catalog without mutating saved state.
 - [Queue tests](../core/queue_tests.blood) cover moves, removal, reversible shuffle, repeat and stale events. [Application tests](../app/transport_tests.blood) exercise delayed failures without a decoder.
 - The [storage adapter](../storage/checkpoint.blood) writes versioned library and session data. The [restart probe](../probes/storage/README.md) exercises clean exit, interrupted writes, future versions and malformed payloads on macOS. Migrations, Android storage, metadata caching and performance at scale remain open.
-- Next, verify a compact Library layout with missing artwork and unavailable recordings. Connect playback requests to an asynchronous backend. [Controlled events](../app/backend_tests.blood) cover reversed seek acknowledgments and failures on retired loads.
+- The compact Library probe covers missing artwork and unavailable recordings. Connect playback requests to an asynchronous backend. [Controlled events](../app/backend_tests.blood) cover reversed seek acknowledgments and failures on retired loads.
 - The [M2 stages](#m2-stages) track the rendering trial and visual review independently.
 
 ## M1 scenarios
@@ -66,9 +66,9 @@ The optional Android bridge exposed three localized buttons and chapter text to 
 | --- | --- |
 | M2.0b · Blood upgrade trial | Complete. [Upstream trial](../probes/render/README.md#upstream-trial) confirmed automatic text wrapping. Keep 0.0.19 until a release or a blocking issue warrants a migration. |
 | M2.1 · Application boundary | Complete in memory. [Headless tests](../app/application_tests.blood) recreate playlist rows during playback and [save items independently of favorites](../app/save_tests.blood). |
-| M2.2 · Art direction | In progress. Review one [Material 3 Expressive layout](UI.md#art-direction-under-review) in Zinc and Graphite on mobile, then adapt it to desktop. Agree on a direction before building the screen. |
-| M2.3 · Components | The [favorite probe](../probes/render/favorite_tests.blood) checks pointer input, keyboard focus, duplicate rows and localized semantics in a headless scene. Native icon rendering and visual review remain open. |
-| M2.4 · Library | Connect the screen to the in-memory core on Android and macOS. Toggle a favorite and verify that every occurrence updates. |
+| M2.2 · Art direction | In progress. Review one [Material 3 Expressive layout](UI.md#art-direction-under-review) in Zinc and Graphite on mobile, then adapt it to desktop. Review the offscreen Blood captures before expanding the layout. |
+| M2.3 · Components | The [favorite probe](../probes/render/favorite_tests.blood) checks pointer input, keyboard focus, duplicate rows and localized semantics in a headless scene. Metal captures include the heart. Android icon rendering and visual review remain open. |
+| M2.4 · Library | The [compact scene](../probes/render/library.blood) uses the in-memory application on offscreen Metal. [Input tests](../probes/render/library_tests.blood) cover shared favorites, focus after deletion and pause/resume. Live macOS and Android integration remain open. |
 
 ## Release criteria
 

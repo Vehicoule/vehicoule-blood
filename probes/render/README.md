@@ -50,3 +50,9 @@ Tested Vehicoule `8313f64` against [Blood f3deca8c](https://github.com/anomalyco
 - **Build.** Checks, native tests, both Wasm probes, offscreen Metal and decoded video passed. All four Android builds initially rejected an NDK header outside the UI package. Blood [discovers compiler headers](https://github.com/anomalyco/blood/blob/f3deca8c604d8f4a3f60a7b20d682126fbcb5818/compiler/emit/native/probe/paths.blood) relative to a compiler in a `bin` directory. All four built with `android/cc` copied to a temporary `bin/cc`, sibling `lib/clang` and `include` linked to the NDK LLVM distribution's `lib/clang` and `sysroot/usr/include`, and `BLOOD_CC` set to that copy.
 
 For a repeat trial, build `blood.drive.main` from the candidate and use it to seal a fresh standard store with `build --std-store`. Select it with `BLOOD_STD_STORE`. Both compilers report 0.0.19, so verify their build IDs (release `54f5e63e`, trial `a8c66256`). In a disposable checkout, replace direct `.Blood` dependencies with `.Git` sources at the same revision and package paths. Run `blood pkg lock` in both UI probes and verify every locked commit before running `./dev setup`.
+
+## Compact Library review
+
+Run `./dev test render` on macOS to also produce `.blood/library-{graphite,zinc}-{en,fr}.png` at 412 × 800 points. The [scene](library.blood) reads a seeded in-memory application and device catalog. The two Solstice rows and mini-player share one favorite. The second cover uses a square crop of the sea fixture. Sillage has no available source.
+
+The [input test](library_tests.blood) drives the same scene with a fake shell. It removes the first occurrence through the application while the second has focus, then replaces the scene. The transport changes model state only. Navigation and the media label are visual references. The Android entry point still runs the original diagnostics.

@@ -61,10 +61,37 @@ pub fn main() -> u8 {
             for french in [false, true] {
                 let theme = if light { "zinc" } else { "graphite" }
                 let locale = if french { "fr" } else { "en" }
+                let library = capture_library(light, french, ".blood/library-$theme-$locale.png")
+                if library != 0 { return library }
                 let status = capture(light, french, ".blood/$theme-$locale.png", [])
                 if status != 0 { return status }
             }
         }
         0
     }
+}
+
+priv fn capture_library(light: bool, french: bool, path: str) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(412.0, 800.0, "Library", if light { .Light } else { .Dark }, .Headless {})
+    if !sh.is_open() { return 30 }
+    defer sh.close()
+    let rgba = cover_rgba()
+    let cover = sh.upload_image(rgba.view_of(), 144, 144)
+    if cover.is_none() { return 31 }
+    defer sh.release_image(cover)
+    let sea = sea_at(1, false)
+    let square = Vec.with_capacity<u8>(180 * 180 * 4)
+    for y in 0..180 {
+        let start = (y * 320 + 16) * 4
+        for byte in sea.view_of()[start..start + 180 * 4] { square.push(byte) }
+    }
+    let coast = sh.upload_image(square.view_of(), 180, 180)
+    if coast.is_none() { return 31 }
+    defer sh.release_image(coast)
+    let sample = music_fixture(light, french, cover, coast) catch { vehicoule.SourceConflict { .. } => return 32 }
+    let scene = ui.Scene.open<MusicAction>(128, 412.0, 800.0)
+    let kind = scene.step_host(sample, mut sh)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    if !sh.screenshot(path) { return 33 }
+    0
 }

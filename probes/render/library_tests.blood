@@ -1,0 +1,56 @@
+namespace rendercheck
+
+priv fn music_fav(parent: ui.Id) -> ui.Id { parent.child("fav").child("action") }
+
+priv fn music_click(mut w: ui.Scene<MusicAction>, mut s: MusicLibrary, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input(mut s, ui.Input.Down { x, y })
+    w.input(mut s, ui.Input.Up { x, y })
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+}
+
+test "library rows and player share favorites across input, deletion and view recreation" {
+    let image = ui.ImageId { raw: 1 }
+    let s = music_fixture(false, true, image, image)?
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<MusicAction>(128, 412.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+    let root = ui.key("music")
+    let rows = root.child("scroll").child("tracks")
+    let a = music_fav(rows.child("track-1"))
+    let b = music_fav(rows.child("track-4"))
+    let player = music_fav(root.child("player"))
+    let current = s.model.active()
+    assert current.is_some()
+    music_click(mut w, mut s, mut sh, a)
+    for id in [a, b, player] { assert w.a11y.speak(id) == "Ajouter aux favoris, button" }
+    music_click(mut w, mut s, mut sh, player)
+    for id in [a, b, player] { assert w.a11y.speak(id) == "Retirer des favoris, button, selected" }
+    for _ in 0..8 {
+        if w.focused() == b { break }
+        w.input(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} })
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+    }
+    assert w.focused() == b
+    let .Some(tracks) = s.model.tracks(s.playlist) else { fail NotFound {} }
+    let entry = tracks[0].entry
+    let _ = s.model.remove_entry(s.playlist, entry)
+    s.french = false
+    w.invalidate()
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+    assert w.rect_of(a).is_none() && w.focused() == b
+    w.input(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+    let fresh = ui.Scene.open<MusicAction>(128, 390.0, 760.0)
+    let _ = fresh.step(s, mut sh, ui.OutlineText {})
+    assert fresh.a11y.speak(player) == "Add to favorites, button"
+    assert fresh.a11y.speak(b) == "Add to favorites, button"
+    assert s.model.active() == current
+    let button = root.child("player").child("transport")
+    music_click(mut fresh, mut s, mut sh, button)
+    assert s.model.active().is_none()
+    music_click(mut fresh, mut s, mut sh, button)
+    assert s.model.active().is_some() && s.model.active() != current
+}

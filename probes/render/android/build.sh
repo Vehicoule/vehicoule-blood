@@ -24,15 +24,15 @@ else
     KEYTOOL=$(command -v keytool) || fail "keytool not found (set JAVA_HOME)"
 fi
 for x in blood zip unzip; do command -v "$x" >/dev/null 2>&1 || fail "$x not found on PATH"; done
-for x in package.lock android/AndroidManifest.xml; do [ -f "$x" ] || fail "required file not found: $x"; done
+for x in ../../package.lock android/AndroidManifest.xml; do [ -f "$x" ] || fail "required file not found: $x"; done
 
 lock_hash() {
     awk -v want="$1" '$1 == "name:" { n=$2; gsub(/"/, "", n) }
-        $1 == "hash:" && n == want && $2 ~ /^"blake3:/ { h=$2; sub(/^"blake3:/, "", h); sub(/"$/, "", h); print h; exit }' package.lock
+        $1 == "hash:" && n == want && $2 ~ /^"blake3:/ { h=$2; sub(/^"blake3:/, "", h); sub(/"$/, "", h); print h; exit }' ../../package.lock
 }
 UI_HASH=$(lock_hash ui); UI_ANDROID_HASH=$(lock_hash ui.android)
 [ -n "$UI_HASH" ] && [ -n "$UI_ANDROID_HASH" ] || fail "package.lock lacks ui or ui.android"
-UI_PKG="$PWD/.blood/pkgs/$UI_HASH"; UI_ANDROID_PKG="$PWD/.blood/pkgs/$UI_ANDROID_HASH"
+UI_PKG="$PWD/../../.blood/pkgs/$UI_HASH"; UI_ANDROID_PKG="$PWD/../../.blood/pkgs/$UI_ANDROID_HASH"
 for x in "$UI_PKG" "$UI_ANDROID_PKG"; do [ -d "$x" ] || fail "pinned package not fetched at $x"; done
 [ -f "$UI_ANDROID_PKG/AndroidApp.h" ] || fail "AndroidApp.h missing in pinned ui.android package"
 
