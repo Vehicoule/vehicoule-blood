@@ -1,0 +1,107 @@
+#!/bin/sh
+# Cross-builds the Blood bridge cdylib for Android (arm64, API 28+) with the
+# pinned Blood 0.0.19 toolchain and a pinned local NDK, then checks the
+# exported ABI of the result. No device or emulator is involved; the .so is
+# inspected on the host only. Temp files are cleaned up.
+#
+# Blood 0.0.19 accepts exactly one Android target: aarch64-linux-android
+# (aliases android-arm64, aarch64-unknown-linux-android28), fixed at API 28.
+# staticlib is not supported for Android, and 32-bit arm targets are refused.
+# The NDK clang must be r28 or newer: r27 rejects Blood's LLVM IR
+# (use of undefined value '@llvm.fshr.i64').
+set -eu
+# With an output directory, stage both libraries for a debug jniLibs source set.
+if [ "$#" -gt 1 ]; then echo "usage: $0 [new-jniLibs-directory]" >&2; exit 2; fi
+stage=
+if [ "$#" = 1 ]; then
+    case "$1" in
+        /*) stage=$1 ;;
+        *) stage=$PWD/$1 ;;
+    esac
+    if [ -e "$stage" ]; then echo "output already exists: $stage" >&2; exit 1; fi
+fi
+cd "$(dirname "$0")"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+# Pinned NDK. ANDROID_NDK_HOME wins when set; otherwise use the pinned
+# version under the standard SDK directory. Blood also scans that directory
+# on its own, but pinning here keeps the llvm-nm/llvm-readelf used for the
+# ABI check on the same toolchain as the build.
+ndk_pinned="$HOME/Library/Android/sdk/ndk/30.0.16248370"
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+    if [ ! -d "$ndk_pinned" ]; then
+        echo "error: pinned NDK not found at $ndk_pinned" >&2
+        echo "install it or set ANDROID_NDK_HOME to an NDK r28+ directory" >&2
+        exit 1
+    fi
+    ANDROID_NDK_HOME=$ndk_pinned
+    export ANDROID_NDK_HOME
+fi
+ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+nm_bin="${LLVM_NM:-$ndk_bin/llvm-nm}"
+readelf_bin="${LLVM_READELF:-$ndk_bin/llvm-readelf}"
+if [ ! -x "$nm_bin" ] || [ ! -x "$readelf_bin" ]; then
+    echo "error: no llvm-nm/llvm-readelf under $ndk_bin" >&2
+    echo "ANDROID_NDK_HOME must point at a complete NDK r28+ directory" >&2
+    exit 1
+fi
+
+blood build bridgeprobe.open_session --emit cdylib --emit-header "$out/probe.h" \
+    --target aarch64-linux-android -o "$out/libvehicoule_blood.so"
+
+# ABI check 1: the artifact is an arm64 ELF shared object linked against
+# bionic (libc.so / libdl.so with the LIBC symbol version).
+"$readelf_bin" -h "$out/libvehicoule_blood.so" > "$out/header.txt"
+grep -q 'Class:.*ELF64' "$out/header.txt"
+grep -q 'Type:.*DYN' "$out/header.txt"
+grep -q 'Machine:.*AArch64' "$out/header.txt"
+"$readelf_bin" -d "$out/libvehicoule_blood.so" > "$out/dynamic.txt"
+grep -q 'Shared library: \[libc.so\]' "$out/dynamic.txt"
+grep -q 'Shared library: \[libdl.so\]' "$out/dynamic.txt"
+
+# ABI check 2: the dynamic symbol table exports exactly the four probe
+# entry points plus the five cdylib runtime helpers declared in probe.h,
+# and nothing else.
+"$nm_bin" -D --defined-only "$out/libvehicoule_blood.so" > "$out/symbols.txt"
+expected="blood_cdylib_last_trap blood_last_trap_code blood_last_trap_msg blood_thread_enter blood_thread_leave vc_close vc_favorite vc_open vc_snapshot"
+actual=$(awk '$2 == "T" { print $3 }' "$out/symbols.txt" | sort | tr '\n' ' ' | sed 's/ $//')
+want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')
+if [ "$actual" != "$want" ]; then
+    echo "error: exported ABI mismatch" >&2
+    echo "expected: $want" >&2
+    echo "actual:   $actual" >&2
+    exit 1
+fi
+
+# ABI check 3: the generated header declares the four probe entry points.
+for sym in vc_open vc_favorite vc_close vc_snapshot; do
+    grep -q "extern .*$sym(" "$out/probe.h" || {
+        echo "error: probe.h does not declare $sym" >&2
+        exit 1
+    }
+done
+
+# Link the native owner thread against the exact generated header and
+# Android soname. No macOS loader paths may enter the staged dependency.
+owner="$out/libvehicoule_owner.so"
+"$ndk_bin/aarch64-linux-android28-clang" -shared -fPIC -std=c11 \
+    -Wall -Wextra -Wpedantic -Werror -I"$out" async.c "$out/libvehicoule_blood.so" \
+    -Wl,-z,defs,-soname,libvehicoule_owner.so -o "$owner"
+"$readelf_bin" -d "$owner" > "$out/owner.txt"
+grep -Fq 'Shared library: [libvehicoule_blood.so]' "$out/owner.txt"
+"$nm_bin" -D --defined-only "$owner" > "$out/owner-symbols.txt"
+for sym in vca_start vca_favorite vca_stop; do
+    grep -q " T $sym$" "$out/owner-symbols.txt"
+done
+for lib in "$out/libvehicoule_blood.so" "$owner"; do
+    "$readelf_bin" -lW "$lib" > "$out/loads.txt"
+    awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }' "$out/loads.txt"
+done
+if [ -n "$stage" ]; then
+    mkdir "$stage"
+    mkdir "$stage/arm64-v8a"
+    cp "$out/libvehicoule_blood.so" "$owner" "$stage/arm64-v8a/"
+fi
+
+echo "ok: Android arm64 cdylib built and ABI checked ($actual)"
