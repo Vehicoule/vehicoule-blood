@@ -6,7 +6,9 @@ Follow the [development setup](README.md#development). Automated tests run witho
 
 | Area | Entry point | Command |
 | --- | --- | --- |
-| Library, sources and sessions | [Scenarios](docs/PLAN.md#m1-scenarios) | `./dev test core` |
+| Library, sources and sessions | [Scenarios](docs/archive/PLAN.md#m1-scenarios) | `./dev test core` |
+| Application actions | [Application](app/) | `./dev test app` |
+| Checkpoint and restart | [Storage](probes/storage/) | `./dev test storage` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
 | Native rendering and input | [macOS and Android](probes/render/README.md) | `./dev test render` |
 | H.264 and subtitles | [Nine-frame fixture](probes/render/README.md#h264-fixture) | `./dev test video`, `./dev build android-video` |
@@ -23,7 +25,7 @@ Include the commit, platform, steps to reproduce, expected behavior and actual r
 
 ## Submit a change
 
-Keep each patch focused on one behavior. For a fix, add a test that reproduces the failure. For a shared interface change, explain which [user journey](docs/PLAN.md#release-criteria) needs it.
+Keep each patch focused on one behavior. For a fix, add a test that reproduces the failure. For a shared interface change, explain which [user journey](docs/VISION.md) needs it.
 
 Write code, documentation and commits in English. Run `./dev check` and `./dev test`. Describe the result and any gaps in coverage. Include [device captures](docs/UI.md#visual-review) for visual changes and comparable measurements for performance claims.
 

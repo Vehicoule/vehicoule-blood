@@ -4,7 +4,9 @@ Vehicoule is a streaming-first app for music, video and books, built in [Blood](
 
 One library should follow you across providers and devices. Save a track once, stream it from an available source or play your own copy. Keep your playlists and progress when a source changes. Local files and offline downloads are optional.
 
-**In development.** The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. [Rendering and input](docs/PLAN.md#m2-qualification) are under test on macOS and Android. There is no installable app yet. Cross-device sync is planned. Web support is experimental.
+**[Core-first roadmap](docs/ROADMAP.md) · [Current status](docs/STATUS.md) · [Product goals](docs/VISION.md)**
+
+The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. The macOS and Android [rendering experiments](docs/archive/PLAN.md#m2-qualification) are frozen. There is no installable app yet. Cross-device sync is planned. Web support is experimental.
 
 ## Development
 

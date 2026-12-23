@@ -2,7 +2,7 @@
 
 This review compares the Rust and Flutter checkout at `fdbb0820` with the Blood baseline at `1da3a38` and the playlist changes described below. It covers source and tests. The old application was not run for this review. Paths in the reference column are relative to the old checkout.
 
-The music client is the reference for interaction and failure handling. Video and books still need their own end-to-end scenarios. The [roadmap](PLAN.md) tracks delivery.
+The music client is the reference for interaction and failure handling. Video and books still need their own end-to-end scenarios. The [roadmap](ROADMAP.md) tracks delivery.
 
 ## Behavior to preserve
 
@@ -14,7 +14,7 @@ The music client is the reference for interaction and failure handling. Video an
 | `crates/vehicoule-core/src/playback/coordinator.rs`, `apps/flutter/lib/playback_clock.dart` | Playback requests can fail. A delayed seek rejection must never undo a newer seek. | Blood identifies loads and rejects late samples. Separate requested and confirmed playback when adding a backend. Test two seeks on one load with reversed replies. |
 | `crates/vehicoule-core/src/playback/resolver.rs`, `downloads.rs` | Resolve again after access changes. Keep partial downloads unavailable and support cancellation. | [Catalog](../core/catalog.blood) trusts linked files and downloads. The host must verify availability, unlink revoked handles and try a remaining source without deleting the saved item. |
 | `crates/vehicoule-core/src/snapshots.rs`, `apps/flutter/lib/home/home_controller.dart` | Progress updates stay local. An older refresh cannot replace newer results. | [Application](../app/application.blood) reports changes by identity. Add request generations when remote reads land. Test switching media during a pending refresh. |
-| `apps/flutter/lib/shell/compact_shell.dart`, `expanded_shell.dart`, `home/music_home.dart` | Retain media selection, destination, featured artwork, grouped rows and a reachable mini-player. | Share typed actions and selection across layouts. Leave navigation history and focus to the view. Start with the [compact review](UI.md#art-direction-under-review). |
+| `apps/flutter/lib/shell/compact_shell.dart`, `expanded_shell.dart`, `home/music_home.dart` | Retain media selection, destination, featured artwork, grouped rows and a reachable mini-player. | Share typed actions and selection across layouts. Leave navigation history and focus to the view. Revisit [layout ideas](UI.md#art-direction-under-review) in M7. |
 
 ## Suggested implementation order
 

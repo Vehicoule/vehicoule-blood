@@ -1,3 +1,5 @@
+> Deferred to M7–M8. Keep as design research. The Library prototype was rejected. See the [roadmap](ROADMAP.md).
+
 # Material 3 Expressive controls for Library
 
 These are sample frame dimensions from the imported Material 3 Design Kit. Fit the layout to available space and font scale. In particular, allow track titles and artist credits to wrap and keep the favorite target reachable.

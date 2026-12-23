@@ -1,12 +1,16 @@
 # Architecture
 
-The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` and `./dev check app` also scan public signatures for `std.sys` and `std.os` dependencies.
+The [Blood core](../core/) runs the [original scenarios](archive/PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` and `./dev check app` also scan public signatures for `std.sys` and `std.os` dependencies.
 
-## Application boundary (M2.1)
+## Application boundary
 
 The [workspace](../workspace.blood) keeps core and app free of host capabilities. The storage adapter and its diagnostic depend on the core and have explicit filesystem access. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
 
 Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
+
+### Planned clients
+
+The temporary Flutter shell and the eventual Blood UI must call the same application operations. Keep transport handles, allocation, event delivery and cancellation in the bridge. Neither Dart nor the provider host owns a second library or queue. Test the bridge before committing to an ABI.
 
 ## Library
 

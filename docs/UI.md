@@ -1,3 +1,5 @@
+> Deferred to M7–M8. Keep as design research. The Library prototype was rejected. See the [roadmap](ROADMAP.md).
+
 # User interface
 
 Make playback or reading the primary action. Show the source and make saving and downloading separate choices. If a stream becomes unavailable, keep the item visible and offer another verified source when available.

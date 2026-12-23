@@ -1,6 +1,6 @@
 # Decisions
 
-Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a decision changes, link the entry that replaces it.
+Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a decision changes, link the entry that replaces it.
 
 ## Accepted
 
@@ -16,8 +16,8 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D11 | Plan for cross-device sync. Separate saved state from device access now. | A track may be available from different sources on each device. |
 | D12 | Keep the selected music entry and its position. Store video progress by cut and reading progress by edition and layout. | Pausing or watching video preserves music progress. Selecting B and then returning to A starts A at zero. Alternate cuts and translations can have different positions. |
 | D13 | Issue a new load for each playback attempt and restore paused. | Delayed events from a previous attempt must never advance the queue. |
-| D14 | Keep the [application boundary](ARCHITECTURE.md#application-boundary-m21) independent of the UI toolkit. | Views can be replaced and workflows tested without a renderer. |
-| D15 | Build [controls](UI.md#blood-components) as screens need them. Defer decorative motion. | Input, accessibility and navigation come first. |
+| D14 | Keep the [application boundary](ARCHITECTURE.md#application-boundary) independent of the UI toolkit. | Views can be replaced and workflows tested without a renderer. |
+| D15 | Superseded by D29 for sequencing. Build [controls](UI.md#blood-components) as screens need them. Defer decorative motion. | Input, accessibility and navigation come first. |
 | D16 | Use direct application methods and return changes keyed by item, playlist or load. | A view can refresh affected rows or time controls without copying state or subscribing to a global event stream. |
 | D17 | Identify playlist occurrences separately from recordings and playback queue entries. | Removing a duplicate must preserve other rows, favorites and the active load. |
 | D18 | Deliver the first complete user journey in music while preserving cut and edition identities. | One stream, save and restart exercises the application, provider and storage boundaries early. |
@@ -25,16 +25,20 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D23 | Copy the current album track order when adding it to a playlist. | Updated album metadata or a revised tracklist must preserve user edits, duplicate rows and the queue. |
 | D24 | Scope queue identities to a session and keep original order during shuffle. | Unshuffling restores the user’s order with membership edits preserved. Delayed actions cannot target a new duplicate. |
 | D25 | Restore persisted sessions paused with a fresh host session ID. | Keep progress and occurrence serials without accepting callbacks from the previous process. |
+| D26 | Complete the headless domain across all media before product UI work. Version the public contract and allow internal fixes. | The Rust and Dart reference has gaps. Require scenario evidence before adopting behavior. |
+| D27 | Use the existing Flutter shell as the first integration client, subject to an early bridge trial. | Exercise real workflows without building two new interfaces. |
+| D28 | Retain Wasm as the provider artifact format. Keep the contract, kernel and trust implementation in the plugin repository. | Existing guests, signed releases and offline fixtures can be reused. Runtime selection remains open under D06. |
+| D29 | Qualify a small Blood component catalogue before assembling new screens. Freeze current rendering and web probes as diagnostics. | The rejected Library layout demonstrated input and state sharing only. |
 
 ## Under evaluation
 
 | ID | Candidate | Evidence needed |
 | --- | --- | --- |
 | D05 | Android NativeActivity with Vulkan | The [probes](../probes/render/README.md) require a Vulkan image pass and a managed accessibility bridge on Blood 0.0.19. Verify TalkBack, lifecycle and frame pacing on hardware before choosing the host. |
-| D06 | Wasm for independently updated providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
+| D06 | Runtime and adapter for Wasm providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
 | D07 | Web client | Verify browser rendering, storage, background audio and provider access under CORS. |
 | D20 | SQLite behind a versioned storage adapter | Verify transactions, migrations, indexed search, interrupted writes and a two-process restore on supported hosts. |
 | D21 | Blood audio, Media3, libmpv or dedicated decoders | Compare format support, background controls, time to first audio, CPU and package size with the same workload. |
 | D22 | Cross-device transport and conflict resolution | Preserve offline edits and stable identity without sharing device grants. Decide account policy before choosing a service. |
 
-Book renderers and the [sync design](PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.
+Book renderers and the [sync design](archive/PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.
