@@ -1,28 +1,26 @@
 # Architecture
 
-Proposed boundaries for the [M1 scenarios](PLAN.md#m1-scenarios). The core is still in design.
+The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` also scans public signatures for `std.sys` and `std.os` dependencies.
 
 ## Library
 
-| Concept | Example | What depends on it |
-| --- | --- | --- |
-| Library item | A saved recording | Favorites and playlist references |
-| Edition or version | A film cut or book translation | Compatible playback or reading progress |
-| Source | A provider entry, local file or completed download | Availability and access on this device |
-| Queue entry | The second occurrence of a track | Selection and reordering |
-| Load | One attempt to play an entry | Which backend events the session accepts |
+[Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows. A search result can play before anyone saves it.
 
-A search result can play before it is saved. Saving creates or reuses a stable library identity. Link sources only when they represent the same content. Matching titles alone are insufficient. If all sources disappear, keep the saved item and show it as unavailable.
+Fixtures supply [canonical IDs](../core/identity.blood). Link sources only after establishing equivalence. Titles alone are insufficient.
 
-Separate portable library state from device access. A phone may have a downloaded album while a laptop can only stream it. Both should recognize the album. File paths, access grants, temporary stream URLs and cache entries stay on the device.
+- Give live takes and remasters separate recording IDs by default.
+- Share video progress across audio tracks on the same timeline. Give a different cut its own ID.
+- Give translations and incompatible text revisions separate edition IDs.
+
+[Catalog](../core/catalog.blood) belongs to one device. Each source maps to one item. A completed download takes priority, followed by the first usable source in link order. Streams require an enabled provider. Losing every source leaves the saved item intact. Keep paths, grants, stream URLs and caches on the device.
 
 ## Sessions and views
 
-- The library owns saved changes. A favorite updates the list and player from one write. An older page cannot undo it.
-- The playback session owns queue order, active load and transport state. It survives window recreation. Ignore events from previous loads.
-- The reader stores a passage locator for reflowable text and a page identity for fixed layouts. Audio and video use time positions.
-- Views own focus, gestures and layout. Keep I/O off the drawing thread. Position updates should redraw only visible time controls.
-- Platform adapters handle files, audio focus, system controls, decoding and surfaces. Keep library and playback policy in Blood.
+[Sessions](../core/sessions.blood) keeps one active music or video load. The host assigns a fresh session ID to each new queue. Entries and loads carry this ID so callbacks cannot cross sessions. An entry identifies a slot in the append-only music queue. Each play attempt gets a fresh load, even for the same entry. Accept position and end events only for that load. An end event returns `Ignored`, `Stopped` or `Advanced` with the next playback request. Video pauses music until explicit resume. Moving a session into a checkpoint preserves progress and the load counter. Restoration always starts paused.
+
+[Reading](../core/reading.blood) can proceed alongside playback. Reflowable text uses a section and UTF-8 byte offset within that section. Fixed pages belong to a specific layout of an edition.
+
+Keep the session alive across window recreation. Views own focus, gestures and layout. Position updates should redraw only visible time controls. Platform adapters handle files, audio focus, system controls, decoding and surfaces off the drawing thread.
 
 ## Providers
 

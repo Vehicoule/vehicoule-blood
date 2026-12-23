@@ -6,11 +6,14 @@ Follow the [development setup](README.md#development). You can run every current
 
 | Area | Entry point | Command |
 | --- | --- | --- |
+| Library, sources and sessions | [Scenarios](docs/PLAN.md#m1-scenarios) | `./dev test core` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
 | UI interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
 | Wasm plugin imports | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
 
 Try `./dev test web --verbose`. It clicks the button and verifies that “Play” and “Lire” change to “Pause” in native and Wasm builds. Both runs are headless.
+
+From `core/`, run `blood test -k retries --seeds 256` for late playback events or `blood bench` to measure position updates and playlist reads. Reproduce a failing seed with `--seed N`.
 
 ## Report a bug
 

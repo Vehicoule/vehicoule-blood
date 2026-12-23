@@ -7,13 +7,15 @@ Users should be able to search an enabled provider, start watching, listening or
 | Milestone | Status | Exit criteria |
 | --- | --- | --- |
 | M0 · Developer tools | Complete on Apple Silicon | Clean setup, checks and tests pass inside and outside the Nix shell. |
-| M1 · Library and sessions | Next | Pass the [scenarios below](#m1-scenarios) with deterministic fixtures and simulated restarts. |
-| M2 · Rendering and input | Planned | Verify artwork, video with subtitles and reflowable text on Android and macOS. Complete [visual review](UI.md#visual-review). |
+| M1 · Library and sessions | Complete in memory | Pass the [scenarios below](#m1-scenarios) with deterministic fixtures and simulated restarts. |
+| M2 · Rendering and input | Next | Verify artwork, video with subtitles and reflowable text on Android and macOS. Complete [visual review](UI.md#visual-review). |
 | M3 · Streaming and local playback | Planned | Open a remote item in each medium, switch to an available local copy and resume after restart. Test real providers, decoders and readers. |
 | M4 · Feature completion | Planned | Meet the release criteria for each medium. Exercise a mixed library of 10,000 items during import and scrolling. |
 | M5 · Distribution | Planned | Verify release builds on Android, macOS, Windows and Linux. Document performance, migration and remaining platform gaps. |
 
 ## M1 scenarios
+
+Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover sources and devices. [Session tests](../core/sessions_tests.blood) simulate backend events, pagination changes and restart.
 
 1. **One recording, three sources.** Save a streamed track. Link a second provider and a matching local file. Disable the first provider. The track remains in the library once, with its favorite and playlist entries intact. A live recording stays separate.
 2. **Duplicate queue entries.** Queue the same track twice, skip to the second entry and deliver a late end event for the first. Playback stays on the second entry. Both rows reflect the same favorite.
@@ -35,6 +37,8 @@ For all three, verify search, source attribution, tracked folders, offline downl
 The goal is to save on one device and resume on another. M1 tests [portable state](ARCHITECTURE.md#library). Transport, account requirements, conflict resolution and delivery timing remain open.
 
 ## Performance checks
+
+The [core budget](../core/perf_tests.blood) allows no heap allocations or buffer copies when reading sources and favorites for a loaded playlist. Tests use 1,000 entries. Run `blood bench` in `core/` for 10,000. Import, rendering and scrolling need separate measurements.
 
 Compare release builds on the same device and workload across at least three runs. Measure time to first playback or page, interruptions, missed frames, peak memory and idle CPU. Report package size at equivalent functionality.
 
