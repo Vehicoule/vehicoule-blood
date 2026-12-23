@@ -2,9 +2,12 @@ namespace providerprobe
 
 extern service Fixture {
     fn live_enabled() -> i64 = "live_enabled"
+    fn trust_dir(mut out: [u8]) -> i64 = "trust_dir"
     fn invoke(input: [u8], mut out: [u8]) -> i64 = "read_fixture"
     fn open() -> u64 = "session_open"
+    fn open_trust(dir: [u8], offline: i64) -> u64 = "session_open_trust"
     fn activate(session: u64, plugin: [u8]) -> i64 = "session_activate"
+    fn reactivate(session: u64, plugin: [u8]) -> i64 = "session_reactivate"
     fn deactivate(session: u64, plugin: [u8]) -> i64 = "session_deactivate"
     fn call(session: u64, input: [u8], mut out: [u8]) -> i64 = "session_invoke"
     fn close(session: u64) -> i64 = "session_close"
@@ -14,8 +17,14 @@ pub fn main() -> u8 {
     provide { Fixture, std.mem.Arena } {
         let mode = Fixture.live_enabled()
         let out = std.slice.new<u8>(1048576, 0)
-        if mode == 2 { return check_search(0, mut out, true) }
+        if mode == 2 { return check_search(0, mut out, true, false) }
         if mode == 1 { return run_lyrics(0, mut out, true) }
+        if mode >= 3 && mode <= 6 {
+            let path_buf = std.slice.new<u8>(4096, 0)
+            let path_len = Fixture.trust_dir(mut path_buf)
+            if path_len <= 0 || path_len.to_u64() > path_buf.len() { return 53 }
+            return run_trust_mode(path_buf[0..path_len.to_u64()], mode, mut out)
+        }
         let session = Fixture.open()
         if session == 0 { return 5 }
         let code = run_offline(session, mut out)
@@ -26,12 +35,67 @@ pub fn main() -> u8 {
     }
 }
 
+pub fn trust_check(dir: [u8], mode: i64) -> u8 needs { Fixture, std.mem.Arena } {
+    let out = std.slice.new<u8>(1048576, 0)
+    run_trust_mode(dir, mode, mut out)
+}
+
+priv fn run_trust_mode(dir: [u8], mode: i64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
+    if mode == 3 {
+        let session = Fixture.open_trust(dir, 0)
+        if session == 0 { return 54 }
+        let code = run_offline(session, mut out)
+        let closed = Fixture.close(session)
+        if code != 0 { return code }
+        if closed != 0 { return 55 }
+        return 0
+    }
+    if mode == 4 {
+        let session = Fixture.open_trust(dir, 1)
+        if session == 0 { return 56 }
+        let code = run_restored(session, mut out)
+        let closed = Fixture.close(session)
+        if code != 0 { return code }
+        if closed != 0 { return 57 }
+        return 0
+    }
+    if mode == 5 || mode == 6 {
+        let session = Fixture.open_trust(dir, 1)
+        if session == 0 { return 58 }
+        let expected = if mode == 6 { -10 } else { -9 }
+        let code = run_refused(session, mut out, expected)
+        let closed = Fixture.close(session)
+        if code != 0 { return code }
+        if closed != 0 { return 59 }
+        return 0
+    }
+    60
+}
+
 priv fn run_offline(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
     if Fixture.call(session, "lyrics", mut out) != -7 { return 41 }
     if Fixture.activate(session, "org.vehicoule.lrclib") != 0 { return 42 }
     let code = run_lyrics(session, mut out, false)
     if code != 0 { return code }
-    check_search(session, mut out, false)
+    check_search(session, mut out, false, false)
+}
+
+priv fn run_restored(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
+    if Fixture.call(session, "lyrics", mut out) != -7 { return 61 }
+    if Fixture.call(session, "search", mut out) != -7 { return 62 }
+    if Fixture.activate(session, "org.vehicoule.lrclib") != -3 { return 63 }
+    if Fixture.reactivate(session, "org.vehicoule.lrclib") != 0 { return 64 }
+    let code = run_lyrics(session, mut out, false)
+    if code != 0 { return code }
+    check_search(session, mut out, false, true)
+}
+
+priv fn run_refused(session: u64, mut out: [u8], expected: i64) -> u8 needs { Fixture } {
+    if Fixture.reactivate(session, "org.vehicoule.lrclib") != expected { return 65 }
+    if Fixture.reactivate(session, "org.vehicoule.ytm") != expected { return 66 }
+    if Fixture.call(session, "lyrics", mut out) != -7 { return 67 }
+    if Fixture.call(session, "search", mut out) != -7 { return 68 }
+    0
 }
 
 priv fn run_lyrics(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture, std.mem.Arena } {
@@ -76,8 +140,8 @@ priv fn run_lyrics(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixt
     0
 }
 
-priv fn check_search(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture } {
-    return search_and_resolve(session, mut out, online) catch {
+priv fn check_search(session: u64, mut out: [u8], online: bool, restored: bool) -> u8 needs { Fixture } {
+    return search_and_resolve(session, mut out, online, restored) catch {
         vehicoule.BindConflict.PluginBound { .. } => return 31
         vehicoule.BindConflict.ProviderBound { .. } => return 31
         vehicoule.BindConflict.MediaBound { .. } => return 31
@@ -92,7 +156,7 @@ priv fn check_search(session: u64, mut out: [u8], online: bool) -> u8 needs { Fi
 
 // An explicit fixture binding represents a previously identified recording.
 // Other search hits remain available for independent matching.
-priv fn search_and_resolve(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
+priv fn search_and_resolve(session: u64, mut out: [u8], online: bool, restored: bool) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
     let plugin = "org.vehicoule.ytm"
     let ytm = vehicoule.Provider { id: 2 }
     let track: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
@@ -106,7 +170,12 @@ priv fn search_and_resolve(session: u64, mut out: [u8], online: bool) -> u8 need
     let .Some(request) = search.begin([ytm], 5) else { return 20 }
     if !online {
         if Fixture.call(session, "search", mut out) != -7 { return 44 }
-        if Fixture.activate(session, plugin) != 0 { return 45 }
+        let activated = if restored {
+            Fixture.reactivate(session, plugin)
+        } else {
+            Fixture.activate(session, plugin)
+        }
+        if activated != 0 { return 45 }
     }
     let n = if online {
         Fixture.invoke("live-search", mut out)
@@ -150,7 +219,12 @@ priv fn search_and_resolve(session: u64, mut out: [u8], online: bool) -> u8 need
         if Fixture.call(session, "lyrics", mut out) <= 0 { return 48 }
         catalog.set_enabled(ytm, true)
         if catalog.resolve(track).is_none() { return 49 }
-        if Fixture.activate(session, plugin) != 0 { return 50 }
+        let reactivated = if restored {
+            Fixture.reactivate(session, plugin)
+        } else {
+            Fixture.activate(session, plugin)
+        }
+        if reactivated != 0 { return 50 }
         let again = Fixture.call(session, media, mut out)
         if again <= 0 || again.to_u64() > out.len() { return 51 }
         if std.bytes.to_str(out[0..again.to_u64()])? != media { return 52 }

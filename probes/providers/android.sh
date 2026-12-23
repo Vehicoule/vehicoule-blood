@@ -63,7 +63,7 @@ grep -q 'Machine:.*AArch64' "$out/header.txt" || fail "expected an AArch64 binar
 grep -Fq 'Shared library: [libc.so]' "$out/dynamic.txt" || fail "libc.so is not linked"
 grep -Fq 'Shared library: [libdl.so]' "$out/dynamic.txt" || fail "libdl.so is not linked"
 "$nm" -D --defined-only "$so" > "$out/symbols.txt"
-for sym in fixture_invoke fixture_session_open fixture_session_activate fixture_session_deactivate fixture_session_invoke fixture_session_close; do
+for sym in fixture_invoke fixture_session_open fixture_session_open_trust fixture_session_activate fixture_session_reactivate fixture_session_deactivate fixture_session_invoke fixture_session_close; do
     grep -Eq "[[:space:]]T[[:space:]]${sym}\$" "$out/symbols.txt" ||
         fail "$sym is not exported"
 done

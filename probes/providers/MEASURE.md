@@ -29,15 +29,15 @@ These observations exclude live network latency, Flutter, playback and Android. 
 
 ## Android 14 emulator, arm64
 
-Build with `sh probes/providers/device.sh` and launch `org.vehicoule.providercheck` in a fresh process. On 2026-12-23, the debug-signed APK with the reusable session C ABI (`fixture_session_*`) was 9,618,151 bytes. The worker times JNI and Blood library loading separately. The first call includes lazy loading of the Rust adapter. Each run opens one `PluginRuntime`, verifies the signed catalogue once, activates LRCLIB and YTM, runs warm repeated lyrics, search, resolution, native YTM deactivation refusal with LRCLIB slot isolation, YTM reactivation and session teardown.
+Build with `sh probes/providers/device.sh` and launch `org.vehicoule.providercheck` in a fresh process. On 2026-12-23, the debug-signed APK with the reusable session and persisted-trust C ABI (`fixture_session_*`) was 9,650,919 bytes. The worker times JNI and Blood library loading separately. The first call includes lazy loading of the Rust adapter. Each timed run opens one `PluginRuntime`, verifies the signed catalogue once, activates LRCLIB and YTM, runs warm repeated lyrics, search, resolution, native YTM deactivation refusal with LRCLIB slot isolation, YTM reactivation and session teardown. After the six timed runs, launch 1 persists trust state into app-private storage (`vc_provider_trust_check`, mode 3); launches 2 and 3 reactivate both guests offline without online verification (mode 4) and verify fail-closed refusal on missing, corrupt and tampered SHA-256 copies (modes 5 and 6).
 
-Three fresh process launches on 2026-12-23 passed all 18 runs. Times use System.nanoTime. Peak RSS uses getrusage(RUSAGE_SELF) and includes Android, Java and shared mappings.
+Three fresh process launches on 2026-12-23 passed all 18 timed runs plus cross-launch persisted trust. Times use System.nanoTime. Peak RSS uses getrusage(RUSAGE_SELF) and includes Android, Java and shared mappings.
 
-| Launch | JNI load (ms) | First scenario (ms) | Median of next five (ms) | Peak RSS (KiB) |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 3.419 | 53.360 | 42.333 | 114472 |
-| 2 | 1.062 | 38.131 | 45.315 | 114056 |
-| 3 | 1.177 | 84.347 | 48.186 | 113880 |
+| Launch | JNI load (ms) | First scenario (ms) | Median of next five (ms) | Peak RSS (KiB) | Persisted trust step |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1 (PID 26119) | 1.141 | 82.979 | 40.570 | 114756 | Installed on disk |
+| 2 (PID 26359) | 3.336 | 34.692 | 28.178 | 113976 | Restored offline + 3 refusals OK |
+| 3 (PID 26501) | 4.258 | 36.156 | 26.211 | 114120 | Restored offline + 3 refusals OK |
 
 The measurements exclude app startup and network latency. They do not isolate guest memory or predict physical device performance. The macOS driver measures individual operations, so its timings have a different scope.
 

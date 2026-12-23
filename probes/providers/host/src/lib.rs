@@ -1,14 +1,17 @@
 //! Signed guest experiment. host.sh builds only from archived sibling pins.
 //! Trust materials, verified guests and recorded fixtures are embedded at compile time
 //! via `include_bytes!` from the isolated git archive. Network access requires both the live feature and the explicit live command.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vehicoule_contract::{
     LyricsInput, LyricsOutput, ResolveInput, ResolveOutput, SearchInput, SearchOutput,
 };
 use vehicoule_egress::{EgressError, EgressRequest, EgressResponse};
-use vehicoule_plugins_host::{HostError, HttpTransport, Limits, PluginRuntime, VerifiedIndex};
+use vehicoule_plugins_host::{
+    HostError, HttpTransport, Limits, PluginRuntime, ReactivationOutcome, VerifiedIndex,
+};
 
 // Public trust materials only: Ed25519 public keys, never private key material.
 static TRUST_ANCHOR: &[u8] =
@@ -29,11 +32,20 @@ static YTM_FIXTURE: &[u8] =
     include_bytes!("../../../../../vehicoule-plugins/conformance/fixtures/ytm/recorded.json");
 
 const MAX_COMMAND_BYTES: u64 = 64;
+#[cfg(not(feature = "live"))]
+const MAX_PATH_BYTES: u64 = 4096;
 const MAX_OUTPUT_BYTES: u64 = 1_048_576;
 
 struct FixtureSession {
     runtime: PluginRuntime,
-    index: VerifiedIndex,
+    index: Option<VerifiedIndex>,
+    trust_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct InstalledSlot {
+    version: String,
+    sha256: String,
 }
 
 enum SessionError {
@@ -58,6 +70,29 @@ fn embedded_wasm(plugin_id: &str) -> Result<&'static [u8], String> {
         "org.vehicoule.ytm" => Ok(YTM_WASM),
         _ => Err("no embedded guest for catalogue entry".into()),
     }
+}
+
+fn installed_slot_path(dir: &Path, plugin_id: &str) -> Result<PathBuf, String> {
+    let _ = embedded_wasm(plugin_id)?;
+    Ok(dir.join(format!("{plugin_id}.installed.json")))
+}
+
+fn write_installed_slot(
+    dir: &Path,
+    plugin_id: &str,
+    version: &str,
+    sha256: &str,
+) -> Result<(), String> {
+    let target = installed_slot_path(dir, plugin_id)?;
+    let tmp = dir.join(format!("{plugin_id}.installed.tmp"));
+    let payload = serde_json::to_vec(&InstalledSlot {
+        version: version.to_string(),
+        sha256: sha256.to_string(),
+    })
+    .map_err(|e| format!("encode installed slot failed: {e}"))?;
+    std::fs::write(&tmp, &payload).map_err(|e| format!("write installed slot failed: {e}"))?;
+    std::fs::rename(&tmp, &target).map_err(|e| format!("rename installed slot failed: {e}"))?;
+    Ok(())
 }
 
 fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, SessionError> {
@@ -145,7 +180,28 @@ fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, S
 impl FixtureSession {
     #[cfg(any(test, not(feature = "live")))]
     fn open_verified() -> Result<Self, String> {
-        let runtime = PluginRuntime::new(Limits::default());
+        Self::open_with_trust(None, false)
+    }
+
+    #[cfg(any(test, not(feature = "live")))]
+    fn open_with_trust(trust_dir: Option<PathBuf>, offline: bool) -> Result<Self, String> {
+        if !offline {
+            if let Some(ref dir) = trust_dir {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("create trust dir failed: {e}"))?;
+            }
+        }
+        let runtime = match &trust_dir {
+            Some(dir) => PluginRuntime::with_trust_dir(Limits::default(), Some(dir.clone())),
+            None => PluginRuntime::new(Limits::default()),
+        };
+        if offline {
+            return Ok(Self {
+                runtime,
+                index: None,
+                trust_dir,
+            });
+        }
         let now = time::OffsetDateTime::now_utc();
         let verification = runtime
             .verify_catalog(TRUST_ANCHOR, &[KEYS], INDEX, now)
@@ -159,7 +215,8 @@ impl FixtureSession {
         );
         Ok(Self {
             runtime,
-            index: verification.index,
+            index: Some(verification.index),
+            trust_dir,
         })
     }
 }
@@ -186,8 +243,50 @@ pub unsafe extern "C" fn fixture_session_open() -> u64 {
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by `fixture_session_open`, used on one thread at a time.
-/// `plugin` must be readable for `len` UTF-8 bytes.
+/// Opens a trust-dir backed session. `offline == 0` verifies the pinned catalogue and persists
+/// trust state into `dir`; `offline == 1` skips online verification for `fixture_session_reactivate`.
+/// `dir` must be readable for `len` UTF-8 bytes. Returns 0 on invalid arguments, failure or live builds.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_open_trust(
+    dir: *const u8,
+    len: u64,
+    offline: i64,
+) -> u64 {
+    #[cfg(feature = "live")]
+    {
+        let _ = (dir, len, offline);
+        eprintln!("Fixture failed: live build refuses fixture commands");
+        return 0;
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        if dir.is_null() || len == 0 || len > MAX_PATH_BYTES || (offline != 0 && offline != 1) {
+            return 0;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(dir, len as usize) };
+        let Ok(path_str) = std::str::from_utf8(raw) else {
+            return 0;
+        };
+        if path_str.is_empty() || path_str.contains('\0') {
+            return 0;
+        }
+        let trust_dir = PathBuf::from(path_str);
+        match std::panic::catch_unwind(move || {
+            FixtureSession::open_with_trust(Some(trust_dir), offline == 1)
+        }) {
+            Ok(Ok(session)) => Box::into_raw(Box::new(session)) as u64,
+            Ok(Err(err)) => {
+                eprintln!("Session open_trust failed: {err}");
+                0
+            }
+            Err(_) => 0,
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open` or `fixture_session_open_trust`,
+/// used on one thread at a time. `plugin` must be readable for `len` UTF-8 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn fixture_session_activate(
     handle: u64,
@@ -203,10 +302,14 @@ pub unsafe extern "C" fn fixture_session_activate(
         return -1;
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+        let index = session
+            .index
+            .as_ref()
+            .ok_or_else(|| "offline session has no verified catalogue".to_string())?;
         let wasm = embedded_wasm(plugin_id)?;
         let manifest = session
             .runtime
-            .activate(&session.index, plugin_id, wasm)
+            .activate(index, plugin_id, wasm)
             .map_err(|e| format!("activate failed: {e}"))?;
         if !session.runtime.is_active(plugin_id)
             || !session
@@ -215,6 +318,15 @@ pub unsafe extern "C" fn fixture_session_activate(
                 .is_some_and(|grant| !grant.is_revoked())
         {
             return Err("activation left plugin inactive or revoked".into());
+        }
+        if let Some(ref dir) = session.trust_dir {
+            let entry = index
+                .payload()
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .ok_or_else(|| "activated guest absent from verified catalogue".to_string())?;
+            write_installed_slot(dir, plugin_id, &entry.version, &entry.sha256)?;
         }
         eprintln!("session activated: {} {}", manifest.id, manifest.version);
         Ok(())
@@ -229,8 +341,90 @@ pub unsafe extern "C" fn fixture_session_activate(
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by `fixture_session_open`, used on one thread at a time.
-/// `plugin` must be readable for `len` UTF-8 bytes.
+/// `handle` must be a live handle returned by `fixture_session_open_trust`, used on one thread at
+/// a time. `plugin` must be readable for `len` UTF-8 bytes.
+/// Returns 0 on active reactivation, -9 on fail-closed eviction/missing state, -1 invalid args,
+/// -3 host error, -4 panic.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_reactivate(
+    handle: u64,
+    plugin: *const u8,
+    len: u64,
+) -> i64 {
+    if handle == 0 || plugin.is_null() || len == 0 || len > MAX_COMMAND_BYTES {
+        return -1;
+    }
+    let session = unsafe { &*(handle as *const FixtureSession) };
+    let raw = unsafe { std::slice::from_raw_parts(plugin, len as usize) };
+    let Ok(plugin_id) = std::str::from_utf8(raw) else {
+        return -1;
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<i64, String> {
+        let dir = session
+            .trust_dir
+            .as_ref()
+            .ok_or_else(|| "session has no persisted trust directory".to_string())?;
+        let wasm = embedded_wasm(plugin_id)?;
+        let slot_path = installed_slot_path(dir, plugin_id)?;
+        let Ok(slot_bytes) = std::fs::read(&slot_path) else {
+            return Ok(-9);
+        };
+        let Ok(slot) = serde_json::from_slice::<InstalledSlot>(&slot_bytes) else {
+            return Ok(-9);
+        };
+        let mut evicted = Vec::new();
+        match session.runtime.reactivate_persisted(
+            TRUST_ANCHOR,
+            &[KEYS],
+            INDEX,
+            plugin_id,
+            &slot.version,
+            &slot.sha256,
+            wasm,
+            &mut evicted,
+        ) {
+            Ok(
+                ReactivationOutcome::Active { manifest }
+                | ReactivationOutcome::ActiveWithUpdate { manifest, .. },
+            ) => {
+                if !session.runtime.is_active(plugin_id)
+                    || !session
+                        .runtime
+                        .grant_for(plugin_id)
+                        .is_some_and(|grant| !grant.is_revoked())
+                {
+                    return Err("reactivation left plugin inactive or revoked".into());
+                }
+                eprintln!("session reactivated: {} {}", manifest.id, manifest.version);
+                Ok(0)
+            }
+            Ok(ReactivationOutcome::Evicted { .. }) => {
+                if session.runtime.is_active(plugin_id) {
+                    return Err("evicted plugin remained active".into());
+                }
+                Ok(-9)
+            }
+            Err(HostError::BadSignature(_) | HostError::Trust { .. }) => {
+                if session.runtime.is_active(plugin_id) {
+                    return Err("tampered plugin remained active".into());
+                }
+                Ok(-10)
+            }
+            Err(e) => Err(format!("reactivate_persisted failed: {e}")),
+        }
+    })) {
+        Ok(Ok(code)) => code,
+        Ok(Err(err)) => {
+            eprintln!("Session reactivate failed: {err}");
+            -3
+        }
+        Err(_) => -4,
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open` or `fixture_session_open_trust`,
+/// used on one thread at a time. `plugin` must be readable for `len` UTF-8 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn fixture_session_deactivate(
     handle: u64,

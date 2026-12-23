@@ -220,3 +220,136 @@ fn reactivate_persisted_refuses_corrupt_trust_state() {
         Err(HostError::NotInstalled(id)) if id == LRCLIB_ID
     ));
 }
+
+#[test]
+fn session_abi_persists_trust_reactivates_offline_and_refuses_tamper() {
+    let trust_dir = TempTrustDir::new("session-abi");
+    let dir_bytes = trust_dir.path().to_string_lossy().into_owned();
+    #[cfg(feature = "live")]
+    unsafe {
+        assert_eq!(
+            fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 0),
+            0
+        );
+        assert_eq!(
+            fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 1),
+            0
+        );
+    }
+
+    let lrclib = b"org.vehicoule.lrclib";
+    let ytm = b"org.vehicoule.ytm";
+    let mut buf = vec![0u8; 1_048_576];
+
+    // Phase 1: verified session persists trust state and installed slot metadata.
+    let h1 = Box::into_raw(Box::new(
+        FixtureSession::open_with_trust(Some(trust_dir.path()), false)
+            .expect("verified trust session opens"),
+    )) as u64;
+    unsafe {
+        assert_eq!(
+            fixture_session_activate(h1, lrclib.as_ptr(), lrclib.len() as u64),
+            0
+        );
+        assert_eq!(
+            fixture_session_activate(h1, ytm.as_ptr(), ytm.len() as u64),
+            0
+        );
+        assert!(
+            fixture_session_invoke(h1, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64)
+                > 0
+        );
+        assert_eq!(fixture_session_close(h1), 0);
+    }
+    assert!(!trust_state_files(&trust_dir.path()).is_empty());
+
+    // Phase 2: fresh offline session reactivates both guests without online catalogue verification.
+    let h2 = Box::into_raw(Box::new(
+        FixtureSession::open_with_trust(Some(trust_dir.path()), true)
+            .expect("offline trust session opens"),
+    )) as u64;
+    unsafe {
+        // Online-only activate must fail on an offline session.
+        assert_eq!(
+            fixture_session_activate(h2, lrclib.as_ptr(), lrclib.len() as u64),
+            -3
+        );
+        assert_eq!(
+            fixture_session_invoke(h2, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -7
+        );
+        assert_eq!(
+            fixture_session_reactivate(h2, lrclib.as_ptr(), lrclib.len() as u64),
+            0
+        );
+        assert_eq!(
+            fixture_session_reactivate(h2, ytm.as_ptr(), ytm.len() as u64),
+            0
+        );
+        assert!(
+            fixture_session_invoke(h2, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64)
+                > 0
+        );
+        assert_eq!(
+            fixture_session_invoke(
+                h2,
+                b"BSTsnWoslP4".as_ptr(),
+                11,
+                buf.as_mut_ptr(),
+                buf.len() as u64
+            ),
+            11
+        );
+        assert_eq!(fixture_session_close(h2), 0);
+    }
+
+    // Phase 3: tampered installed SHA-256 fails closed (-9) and leaves slot inactive (-7).
+    let lrclib_slot = installed_slot_path(&trust_dir.path(), LRCLIB_ID).unwrap();
+    let original_slot = std::fs::read(&lrclib_slot).unwrap();
+    std::fs::write(
+        &lrclib_slot,
+        br#"{"version":"0.3.0","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    )
+    .unwrap();
+    let h3 = Box::into_raw(Box::new(
+        FixtureSession::open_with_trust(Some(trust_dir.path()), true)
+            .expect("offline trust session opens"),
+    )) as u64;
+    unsafe {
+        assert_eq!(
+            fixture_session_reactivate(h3, lrclib.as_ptr(), lrclib.len() as u64),
+            -10
+        );
+        assert_eq!(
+            fixture_session_invoke(h3, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -7
+        );
+        assert_eq!(fixture_session_close(h3), 0);
+    }
+    std::fs::write(&lrclib_slot, &original_slot).unwrap();
+
+    // Phase 4: corrupt persisted trust state fails closed (-9) for both guests.
+    for path in trust_state_files(&trust_dir.path()) {
+        std::fs::write(&path, b"{ invalid trust state").unwrap();
+    }
+    let h4 = Box::into_raw(Box::new(
+        FixtureSession::open_with_trust(Some(trust_dir.path()), true)
+            .expect("offline trust session opens"),
+    )) as u64;
+    unsafe {
+        assert_eq!(
+            fixture_session_reactivate(h4, lrclib.as_ptr(), lrclib.len() as u64),
+            -9
+        );
+        assert_eq!(
+            fixture_session_reactivate(h4, ytm.as_ptr(), ytm.len() as u64),
+            -9
+        );
+        assert_eq!(
+            fixture_session_invoke(h4, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -7
+        );
+        assert_eq!(fixture_session_close(h4), 0);
+    }
+}
+

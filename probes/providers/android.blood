@@ -2,3 +2,8 @@ namespace providerprobe
 
 @export("vc_provider_check")
 pub fn android_check() -> u8 { main() }
+
+@export("vc_provider_trust_check")
+pub fn android_trust_check(dir: [u8], mode: i64) -> u8 {
+    provide { Fixture, std.mem.Arena } { trust_check(dir, mode) }
+}
