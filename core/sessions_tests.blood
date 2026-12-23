@@ -161,3 +161,13 @@ test "replacing a queue rejects foreign entries and callbacks with matching coun
     assert fresh.ended(a.load) == .Ignored
     assert fresh.active() == .Some(b)
 }
+
+test "the first video progress event records zero exactly once" {
+    let sessions = Sessions.new(2)
+    let cut = Cut { id: 8 }
+    let playback = sessions.play_video(cut)
+    assert sessions.video_ms(cut).is_none()
+    assert sessions.position(playback.load, 0)
+    assert sessions.video_ms(cut) == .Some(0)
+    assert !sessions.position(playback.load, 0)
+}

@@ -35,7 +35,7 @@ The optional Android bridge exposed three localized buttons and chapter text to 
 | Stage | Outcome |
 | --- | --- |
 | M2.0b · Blood upgrade trial | Complete. [Upstream trial](../probes/render/README.md#upstream-trial) confirmed automatic text wrapping. Keep 0.0.19 until a release or a blocking issue warrants a migration. |
-| M2.1 · Application boundary | Test a library action without a renderer and retain session state across view recreation. |
+| M2.1 · Application boundary | Complete in memory. [Headless tests](../app/application_tests.blood) recreate playlist rows during playback and [save items independently of favorites](../app/save_tests.blood). |
 | M2.2 · Art direction | Compare mobile and desktop layouts in Zinc and Graphite. Agree on a direction before building the screen. |
 | M2.3 · Components | Build the [Blood controls](UI.md#blood-components) the first screen needs. Verify input, labels and focus. |
 | M2.4 · Library | Connect the screen to the in-memory core on Android and macOS. Toggle a favorite and verify that every occurrence updates. |
@@ -56,11 +56,11 @@ The goal is to save on one device and resume on another. M1 tests [portable stat
 
 ## Code size
 
-Track nonblank source lines by module. Count tests, probes and developer tools separately from product code. Exclude generated files and dependencies. Use growth to spot duplicated work and review how many modules a feature touches. There is no line limit.
+Run `./dev stats` to count nonblank tracked source lines by module. Count tests, probes and developer tools separately from product code. Exclude generated files and dependencies. Use growth to spot duplicated work and review how many modules a feature touches. There is no line limit.
 
 ## Performance checks
 
-The [core budget](../core/perf_tests.blood) allows no heap allocations or buffer copies when reading sources and favorites for a loaded playlist. Tests use 1,000 entries. Run `blood bench` in `core/` for 10,000. Import, rendering and scrolling need separate measurements.
+The [core budget](../core/perf_tests.blood) allows no heap allocations or buffer copies when reading sources and favorites for a loaded playlist. Tests use 1,000 entries. Run `./dev bench` for 10,000 rows. The application measures favorite lookups. The core playlist benchmark also resolves sources. Import, rendering and scrolling need separate measurements.
 
 Compare release builds on the same device and workload across at least three runs. Measure time to first playback or page, interruptions, missed frames, peak memory and idle CPU. Report package size at equivalent functionality.
 

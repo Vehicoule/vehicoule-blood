@@ -1,0 +1,102 @@
+namespace app
+
+@derive(Copy)
+priv struct Row {
+    slot: u64
+    item: vehicoule.Item
+}
+
+priv fn row(app: Application, playlist: vehicoule.Playlist, slot: u64) -> Row fails { NotFound } {
+    let .Some(tracks) = app.tracks(playlist) else { fail NotFound {} }
+    if slot >= tracks.len() { fail NotFound {} }
+    Row { slot, item: .Track(tracks[slot]) }
+}
+
+test "a favorite survives view replacement while a duplicate keeps playing" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 8 }
+    let track = vehicoule.Recording { id: 3 }
+    library.append(playlist, track)
+    library.append(playlist, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let first = sessions.enqueue(track)
+    let second = sessions.enqueue(track)
+    let .Some(old) = sessions.play_music(first) else { fail NotFound {} }
+    let .Some(current) = sessions.play_music(second) else { fail NotFound {} }
+    let app = Application.new(move library, move sessions)
+    let result: vehicoule.Item = .Track(track)
+    {
+        let visible = row(app, playlist, 0)?
+        assert !app.is_favorite(visible.item)
+        assert app.set_favorite(visible.item, true) == .Favorite(result)
+    }
+    assert app.active() == .Some(current)
+    let .Some(playing) = app.playing_item() else { fail NotFound {} }
+    assert playing == result && app.is_favorite(playing)
+    assert app.position(old.load, 900) == .None
+    assert app.position(current.load, 150) == .Position(current.load)
+    assert app.position(current.load, 150) == .None
+    assert app.set_favorite(result, true) == .None
+    let a = row(app, playlist, 0)?
+    let b = row(app, playlist, 1)?
+    assert a.slot != b.slot && app.is_favorite(a.item) && app.is_favorite(b.item)
+    assert app.is_favorite(result) && !app.is_favorite(.Album(track.id))
+    let .Some(restored) = app.active() else { fail NotFound {} }
+    assert restored.playing == .Music(second) && restored.load == current.load && restored.position_ms == 150
+    assert app.set_favorite(b.item, false) == .Favorite(result)
+    assert !app.is_favorite(a.item) && !app.is_favorite(result)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn favorite_count(app: Application, playlist: vehicoule.Playlist) -> u64 {
+    let .Some(tracks) = app.tracks(playlist) else { return 0 }
+    let count = 0u64
+    for track in tracks {
+        if app.is_favorite(.Track(track)) { count += 1 }
+    }
+    count
+}
+
+test "reading application rows borrows the playlist" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    for i in 0..1_000 { library.append(playlist, vehicoule.Recording { id: i % 2 }) }
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let _ = app.set_favorite(.Track(vehicoule.Recording { id: 1 }), true)
+    assert favorite_count(app, playlist) == 500
+}
+
+pub fn bench_favorites_10k(mut b: std.perf.Bencher) -> u64 {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    for i in 0..10_000 {
+        let track = vehicoule.Recording { id: i }
+        library.append(playlist, track)
+        if i % 2 == 0 { library.set_favorite(.Track(track), true) }
+    }
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let total = 0u64
+    while b.step() {
+        let count = favorite_count(app, playlist)
+        assert count == 5_000
+        total += count
+    }
+    total
+}
+
+test "paused and replaced loads cannot refresh time controls" {
+    let cut = vehicoule.Cut { id: 2 }
+    let old = vehicoule.Sessions.new(10)
+    let retired = old.play_video(cut)
+    old.pause()
+    let paused = Application.new(vehicoule.Library.new(), move old)
+    assert paused.playing_item().is_none()
+    assert paused.position(retired.load, 12) == .None
+    let fresh = vehicoule.Sessions.new(11)
+    let current = fresh.play_video(cut)
+    let app = Application.new(vehicoule.Library.new(), move fresh)
+    assert app.playing_item() == .Some(.Video(cut))
+    assert app.position(retired.load, 12) == .None
+    assert app.active() == .Some(current)
+    assert app.position(current.load, 12) == .Position(current.load)
+}

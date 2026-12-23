@@ -129,12 +129,20 @@ priv fn Sessions.playing_for(s: Sessions, load: Load) -> Option<Playing> {
     s.active
 }
 
-pub fn Sessions.position(mut s: Sessions, load: Load, ms: u64) {
+/// True only if this event changed the active position.
+pub fn Sessions.position(mut s: Sessions, load: Load, ms: u64) -> bool {
     match s.playing_for(load) {
-        .Some(.Music(_)) => s.state.music_ms = ms
-        .Some(.Video(cut)) => s.state.videos.insert(cut, ms)
-        .None => return
+        .Some(.Music(_)) => {
+            if s.state.music_ms == ms { return false }
+            s.state.music_ms = ms
+        }
+        .Some(.Video(cut)) => {
+            if s.video_ms(cut) == .Some(ms) { return false }
+            s.state.videos.insert(cut, ms)
+        }
+        .None => return false
     }
+    true
 }
 
 /// A natural end advances music once. Finishing video never auto-resumes music.

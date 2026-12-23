@@ -1,0 +1,47 @@
+namespace app
+
+test "save is idempotent and independent of favorite and playback" {
+    let song = vehicoule.Recording { id: 1 }
+    let track: vehicoule.Item = .Track(song)
+    let album: vehicoule.Item = .Album(42)
+    let unsaved: vehicoule.Item = .Track(vehicoule.Recording { id: 99 })
+
+    // Start playback before handing sessions to the app.
+    let sessions = vehicoule.Sessions.new(1)
+    let entry = sessions.enqueue(song)
+    let .Some(before) = sessions.play_music(entry) else { fail NotFound {} }
+    let app = Application.new(vehicoule.Library.new(), move sessions)
+
+    // Idempotence: only the first insert reports Saved.
+    assert app.save(track) == .Saved(track)
+    assert app.save(track) == .None
+    assert app.save(album) == .Saved(album)
+    assert app.save(album) == .None
+    assert app.items().len() == 2
+
+    // Favorite is independent: saving does not favorite, and favoriting
+    // does not require saving. items() lists saved items only.
+    assert !app.is_favorite(track)
+    assert app.set_favorite(unsaved, true) == .Favorite(unsaved)
+    assert app.is_favorite(unsaved)
+    assert app.set_favorite(track, true) == .Favorite(track)
+    assert app.is_favorite(track)
+    assert app.items().len() == 2
+
+    // Playback is independent: saving and favoriting leave the active
+    // load and its position untouched.
+    assert app.active() == .Some(before)
+    assert app.position(before.load, 5_000) == .Position(before.load)
+    let .Some(after) = app.active() else { fail NotFound {} }
+    assert after.position_ms == 5_000
+    assert after.load == before.load
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn saved_count(app: Application) -> u64 { app.items().len() }
+
+test "saved items can be read without copying" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    for i in 0..1_000 { let _ = app.save(.Album(i)) }
+    assert saved_count(app) == 1_000
+}

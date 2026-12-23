@@ -18,6 +18,7 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D13 | Issue a new load for each playback attempt and restore paused. | Delayed events from a previous attempt must never advance the queue. |
 | D14 | Keep the [application boundary](ARCHITECTURE.md#application-boundary-m21) independent of the UI toolkit. | Views can be replaced and workflows tested without a renderer. |
 | D15 | Build [controls](UI.md#blood-components) as screens need them. Defer decorative motion. | Input, accessibility and navigation come first. |
+| D16 | Use direct application methods and return changes keyed by item or load. | A view can refresh affected rows or time controls without copying state or subscribing to a global event stream. |
 
 ## Under evaluation
 

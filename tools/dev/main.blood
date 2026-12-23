@@ -1,13 +1,15 @@
 namespace dev
 
-priv const TARGETS: [str; 5] = ["dev", "core", "web", "wasm", "render"]
+priv const TARGETS: [str; 6] = ["dev", "core", "app", "web", "wasm", "render"]
 
 priv const USAGE: str = """
 Usage: ./dev <command> [target] [--json] [--verbose]
   doctor                            Check Blood, Node and Wasm tools
   setup                             Verify tools and fetch locked dependencies
-  check [dev|core|web|wasm|render]  Check types and lint project sources
-  test  [dev|core|web|wasm|render]  Run tests (select render for Metal on macOS)
+  check [dev|core|app|web|wasm|render]  Check types and lint project sources
+  test  [dev|core|app|web|wasm|render]  Run tests (select render for Metal on macOS)
+  stats                             Count nonblank tracked source lines
+  bench                             Run core and application benchmarks
   test video                        Decode the H.264 fixture and check Metal pixels
   build android                     Package the ARM64 rendering probe
   build android-textures            Try the experimental Vulkan image pass
@@ -32,7 +34,7 @@ priv fn is_target(arg: str) -> bool {
 }
 
 priv fn parse(args: Vec<str>) -> Option<Request> {
-    let actions: Vec<str> = ["doctor", "setup", "test", "check", "build"]
+    let actions: Vec<str> = ["doctor", "setup", "test", "check", "build", "stats", "bench"]
     let r = Request { action: "" }
     for arg in args {
         if arg == "--json" { r.json = true }
@@ -66,6 +68,14 @@ priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
 
 priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
     let steps: Vec<Step> = []
+    if r.action == "stats" {
+        steps.push(step("stats", "../..", "git", ["ls-files", "-z", "--", "core", "app", "tools", "probes", "dev"]))
+        return steps
+    }
+    if r.action == "bench" {
+        steps.push(step("bench", "../..", "blood", ["bench"]))
+        return steps
+    }
     if r.action == "test" && r.target == "video" {
         steps.push(step("render.decode", "../../probes/render", "sh", ["fixture.sh", "--metal"]))
         return steps
@@ -96,9 +106,18 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
     }
     for target in TARGETS {
         if r.target != "" && target != r.target { continue }
+        if target == "core" || target == "app" {
+            if r.action == "check" {
+                steps.push(step("$target.check", "../..", "blood", ["check", target.clone()]))
+                steps.push(step("$target.lint", "../..", "blood", ["lint", target.clone()]))
+                steps.push(step("$target.api", "../..", "blood", ["map", "--sig", target.clone()]))
+            } else {
+                steps.push(step("$target.native", "../..", "blood", ["test", target.clone()]))
+            }
+            continue
+        }
         let cwd = match target {
             "dev" => "."
-            "core" => "../../core"
             _ => "../../probes/$target"
         }
         if r.action == "check" {
@@ -109,9 +128,6 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
                 _ => ["lint"]
             }
             steps.push(step("$target.lint", cwd, "blood", move files))
-            if target == "core" {
-                steps.push(step("core.api", cwd, "blood", ["map", "--sig"]))
-            }
         } else {
             if target != "wasm" {
                 steps.push(step("$target.native", cwd, "blood", ["test"]))
@@ -137,7 +153,7 @@ priv struct Report {
 
 // Package caps constrain the root that provides services. Check the library API too.
 priv fn api_problem(signatures: str) -> str {
-    if !signatures.contains("pub fn ") { return "No public core functions found" }
+    if !signatures.contains("pub fn ") { return "No public functions found" }
     for line in signatures.lines() {
         if line.contains("std.sys.") || line.contains("std.os.") {
             return "Keep host services in adapters. Found ${line.trim()}"
@@ -160,29 +176,36 @@ priv fn version_problem(name: str, version: str) -> str {
     ""
 }
 
-priv fn execute(s: Step, r: Request) -> Report needs { std.sys.Process } {
+priv fn execute(s: Step, r: Request) -> Report needs { std.sys.Process, std.sys.Fs } {
     let retry = "./dev ${r.action}"
     if r.target != "" { retry.push(" ${r.target}") }
     retry.push(" --verbose")
     let result = std.sys.Process.run_status(s.cmd) catch {
         err => return Report { step: s.name.clone(), ok: false, detail: "${s.cmd.program} $err", retry: move retry }
     }
+    if s.name == "stats" && result.status is .Code(0) && !result.timed_out {
+        let detail = stats(result.stdout) catch {
+            std.sys.IoError { .. } => return Report { step: "stats", ok: false, detail: "Cannot read tracked source", retry: move retry }
+            std.Malformed { .. } => return Report { step: "stats", ok: false, detail: "Unable to read a tracked source as UTF-8", retry: move retry }
+        }
+        return Report { step: "stats", ok: true, detail: move detail, retry: "" }
+    }
     let log = "${result.stdout}\n${result.stderr}".trim()
     let problem = if !(result.status is .Code(0)) { "" }
-    else if s.name == "core.api" { api_problem(result.stdout) }
+    else if s.name.ends_with(".api") { api_problem(result.stdout) }
     else { version_problem(s.name, log) }
     let ok = result.status is .Code(0) && !result.timed_out && problem == ""
-    let detail = if s.name == "core.api" && problem != "" && !r.verbose {
+    let detail = if s.name.ends_with(".api") && problem != "" && !r.verbose {
         problem.clone()
     } else if !ok {
         if problem != "" { "$problem\n$log" } else { "${result.status}\n$log" }
-    } else if r.verbose { log.clone() }
+    } else if r.verbose || r.action == "bench" { log.clone() }
     else if !s.name.contains(".") { log.lines().get_cloned(0) ?? "" }
     else { "" }
     Report { step: s.name.clone(), ok: ok, detail: move detail, retry: if ok { "" } else { move retry } }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" {
         std.sys.Stdio.write_out("$USAGE\n")?
         return 0
@@ -212,88 +235,5 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("$err")
             1
         } }
-    }
-}
-
-test "reject invalid targets and multiple verbs" {
-    assert parse(["test", "../web"]).is_none()
-    assert parse(["setup", "web"]).is_none()
-    assert parse(["test", "check"]).is_none()
-    assert parse(["--json"]).is_none()
-}
-
-test "reject incompatible tool versions" {
-    assert version_problem("node", "v") != ""
-    assert version_problem("node", "v20.4.1") != ""
-    assert version_problem("node", "v22.0.0") == ""
-    assert version_problem("blood", "blood 0.0.190 (other)") != ""
-}
-
-test "web runs native and Wasm while the provider only runs in Wasm" {
-    provide { std.sys.Host } {
-        let .Some(r) = parse(["test", "--json", "web"]) else {
-            assert false
-            return
-        }
-        assert r.json
-        let web = plan(r)
-        assert web.len() == 2
-        assert web[0].name == "web.native"
-        assert web[1].name == "web.wasm"
-        let guest = plan(Request { action: "test", target: "wasm" })
-        assert guest.len() == 1
-        assert guest[0].name == "wasm.wasm"
-    }
-}
-
-test "core runs natively in both focused and full plans" {
-    provide { std.sys.Host } {
-        let .Some(r) = parse(["test", "core"]) else { fail NotFound {} }
-        let focused = plan(r)
-        assert focused.len() == 1
-        assert focused[0].name == "core.native"
-        let all = plan(Request { action: "test" })
-        assert all.len() == 6
-        assert all[1].name == focused[0].name
-        let checks = plan(Request { action: "check", target: "core" })
-        assert checks.len() == 3
-        assert checks[0].name == "core.check"
-        assert checks[1].name == "core.lint"
-        assert checks[2].name == "core.api"
-    }
-}
-
-test "core API rejects host services and missing signatures" {
-    assert api_problem("pub fn track() -> u64") == ""
-    assert api_problem("pub fn read() needs { std.sys.Fs }") != ""
-    assert api_problem("pub fn open() -> std.os.Fd") != ""
-    assert api_problem("") != ""
-}
-
-test "render tests require no Android SDK and packaging is explicit" {
-    provide { std.sys.Host } {
-        assert parse(["build"]).is_none()
-        assert parse(["test", "android"]).is_none()
-        assert parse(["build", "core"]).is_none()
-        let .Some(build) = parse(["build", "android"]) else { fail NotFound {} }
-        let apk = plan(build)
-        assert apk.len() == 1 && apk[0].name == "render.apk"
-        let .Some(experiment) = parse(["build", "android-textures"]) else { fail NotFound {} }
-        let variant = plan(experiment)
-        assert variant.len() == 1 && variant[0].name == "render.textures"
-        assert variant[0].cmd.args[1] == "--textures"
-        let .Some(access) = parse(["build", "android-access"]) else { fail NotFound {} }
-        assert plan(access)[0].cmd.args[1] == "--access"
-        let .Some(video) = parse(["build", "android-video"]) else { fail NotFound {} }
-        let clip = plan(video)
-        assert clip.len() == 1 && clip[0].name == "render.video"
-        assert clip[0].cmd.args[1] == "--video"
-        let .Some(metal) = parse(["test", "video"]) else { fail NotFound {} }
-        assert plan(metal)[0].name == "render.decode"
-        assert parse(["check", "video"]).is_none()
-        let tests = plan(Request { action: "test", target: "render" })
-        assert tests[0].name == "render.native"
-        if std.os.target() is .MacOs { assert tests[1].name == "render.metal" }
-        else { assert tests.len() == 1 }
     }
 }

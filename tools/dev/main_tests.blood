@@ -1,0 +1,109 @@
+namespace dev
+
+test "reject invalid targets and multiple verbs" {
+    assert parse(["test", "../web"]).is_none()
+    assert parse(["setup", "web"]).is_none()
+    assert parse(["test", "check"]).is_none()
+    assert parse(["--json"]).is_none()
+}
+
+test "reject incompatible tool versions" {
+    assert version_problem("node", "v") != ""
+    assert version_problem("node", "v20.4.1") != ""
+    assert version_problem("node", "v22.0.0") == ""
+    assert version_problem("blood", "blood 0.0.190 (other)") != ""
+}
+
+test "web runs native and Wasm while the provider only runs in Wasm" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "--json", "web"]) else {
+            assert false
+            return
+        }
+        assert r.json
+        let web = plan(r)
+        assert web.len() == 2
+        assert web[0].name == "web.native"
+        assert web[1].name == "web.wasm"
+        let guest = plan(Request { action: "test", target: "wasm" })
+        assert guest.len() == 1
+        assert guest[0].name == "wasm.wasm"
+    }
+}
+
+test "core runs natively in both focused and full plans" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "core"]) else { fail NotFound {} }
+        let focused = plan(r)
+        assert focused.len() == 1
+        assert focused[0].name == "core.native"
+        let all = plan(Request { action: "test" })
+        assert all.len() == 7
+        assert all[1].name == focused[0].name
+        assert all[2].name == "app.native"
+        let app = plan(Request { action: "check", target: "app" })
+        assert app.len() == 3 && app[2].name == "app.api"
+        for s in app { assert s.cmd.args.contains("app") }
+        let checks = plan(Request { action: "check", target: "core" })
+        assert checks.len() == 3
+        assert checks[0].name == "core.check"
+        assert checks[1].name == "core.lint"
+        assert checks[2].name == "core.api"
+    }
+}
+
+test "core API rejects host services and missing signatures" {
+    assert api_problem("pub fn track() -> u64") == ""
+    assert api_problem("pub fn read() needs { std.sys.Fs }") != ""
+    assert api_problem("pub fn open() -> std.os.Fd") != ""
+    assert api_problem("") != ""
+}
+
+test "render tests require no Android SDK and packaging is explicit" {
+    provide { std.sys.Host } {
+        assert parse(["build"]).is_none()
+        assert parse(["test", "android"]).is_none()
+        assert parse(["build", "core"]).is_none()
+        let .Some(build) = parse(["build", "android"]) else { fail NotFound {} }
+        let apk = plan(build)
+        assert apk.len() == 1 && apk[0].name == "render.apk"
+        let .Some(experiment) = parse(["build", "android-textures"]) else { fail NotFound {} }
+        let variant = plan(experiment)
+        assert variant.len() == 1 && variant[0].name == "render.textures"
+        assert variant[0].cmd.args[1] == "--textures"
+        let .Some(access) = parse(["build", "android-access"]) else { fail NotFound {} }
+        assert plan(access)[0].cmd.args[1] == "--access"
+        let .Some(video) = parse(["build", "android-video"]) else { fail NotFound {} }
+        let clip = plan(video)
+        assert clip.len() == 1 && clip[0].name == "render.video"
+        assert clip[0].cmd.args[1] == "--video"
+        let .Some(metal) = parse(["test", "video"]) else { fail NotFound {} }
+        assert plan(metal)[0].name == "render.decode"
+        assert parse(["check", "video"]).is_none()
+        let tests = plan(Request { action: "test", target: "render" })
+        assert tests[0].name == "render.native"
+        if std.os.target() is .MacOs { assert tests[1].name == "render.metal" }
+        else { assert tests.len() == 1 }
+    }
+}
+
+test "workspace reports reject targets and accept JSON" {
+    provide { std.sys.Host } {
+        for action in ["stats", "bench"] {
+            assert parse([action.clone(), "core"]).is_none()
+            let .Some(r) = parse([action.clone(), "--json"]) else { fail NotFound {} }
+            let steps = plan(r)
+            assert steps.len() == 1 && steps[0].name == action && r.json
+        }
+    }
+}
+
+test "stats separate test files and omit dependencies and generated sources" {
+    assert source_group("app/a name.blood") == "app"
+    assert source_group("app/a_tests.blood") == "app tests"
+    assert source_group("probes/render/android/cc") == "probes"
+    assert source_group("core/generated/example.blood") == ""
+    assert source_group("app/package.lock") == ""
+    assert source_group("tools/vendor/a.c") == ""
+    assert source_group(".agents/skills/a.blood") == ""
+}

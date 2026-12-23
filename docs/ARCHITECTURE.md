@@ -1,12 +1,12 @@
 # Architecture
 
-The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` also scans public signatures for `std.sys` and `std.os` dependencies.
+The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` and `./dev check app` also scan public signatures for `std.sys` and `std.os` dependencies.
 
 ## Application boundary (M2.1)
 
-Keep the core independent of windows, UI packages and platform APIs. The application coordinates commands, reads and adapter events through typed Blood calls. A view can be replaced without migrating library or session state.
+The [workspace](../workspace.blood) contains two packages with no host capabilities. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
 
-For example, a row requests a favorite change by item ID. The library stores the change once. Each visible occurrence reads the same result and retains its own focus. Exercise that path in a headless test before wiring up the screen.
+Call typed methods and use the returned `Change` to choose what to refresh. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
 
 ## Library
 
