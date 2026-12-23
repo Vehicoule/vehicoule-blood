@@ -16,6 +16,7 @@ case " $* " in
         for unit in native_activity vulkan_android vulkan_text_android text_android text_atlas_android bootstrap_android; do
             set -- "$@" "$OUT/host/$unit.o"
         done
+        if [ "${PROBE_VIDEO:-0}" = 1 ]; then set -- "$@" -lmediandk; fi
         set -- "$@" -landroid -llog -lm -ldl ;;
 esac
 exec "$NDK_CC" "$@"

@@ -2,6 +2,7 @@
 # Compile optional Vulkan RGBA image experiment into "$OUT/host/vulkan_android.o".
 # Invoked from probes/render with OUT, NDK_CC, GLSLC, and UI_ANDROID_PKG set.
 set -eu
+PROBE_VIDEO=${PROBE_VIDEO:-0}
 
 fail() { echo "texture/prepare.sh: error: $*" >&2; exit 1; }
 [ -n "${OUT:-}" ] || fail "OUT is not set"
@@ -82,6 +83,22 @@ END {
 }' "$UI_ANDROID_PKG/host/vulkan_android.c" > "$WORK/vulkan_android_exp.c"
 
 "$NDK_CC" -std=c23 -Wall -Wextra -Werror -fPIC -O2 -fvisibility=hidden -c \
-    -I "$WORK" -I "$TEX_DIR" -I "$UI_ANDROID_PKG/host" -I "$OUT/include/android/host" \
+    -DPROBE_VIDEO="$PROBE_VIDEO" -I "$WORK" -I "$TEX_DIR" -I "$UI_ANDROID_PKG/host" -I "$OUT/include/android/host" \
     "$WORK/vulkan_android_exp.c" -o "$WORK/vulkan_android.o.tmp"
 mv -f "$WORK/vulkan_android.o.tmp" "$OUT/host/vulkan_android.o"
+
+if [ "$PROBE_VIDEO" = 1 ]; then
+    # The activity owns the asset manager. Fill staging before the first present.
+    awk '
+        { print }
+        $0 == "        BloodAndroidRenderer *r = ops.create(win, w_px, h_px, scale);" {
+            print "        extern void probe_load_clip(BloodAndroidRenderer *, AAssetManager *);"
+            print "        if (r != NULL && !host->destroyed && host->activity != NULL) probe_load_clip(r, host->activity->assetManager);"
+            matches++
+        }
+        END { if (matches != 1) exit 1 }
+    ' "$UI_ANDROID_PKG/host/native_activity.c" > "$WORK/native_activity_video.c"
+    "$NDK_CC" -std=c23 -Wall -Wextra -Werror -fPIC -O2 -fvisibility=hidden -c \
+        -I "$UI_ANDROID_PKG/host" -I "$OUT/include/android/host" \
+        "$WORK/native_activity_video.c" -o "$OUT/host/native_activity.o"
+fi

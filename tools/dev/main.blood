@@ -8,8 +8,10 @@ Usage: ./dev <command> [target] [--json] [--verbose]
   setup                             Verify tools and fetch locked dependencies
   check [dev|core|web|wasm|render]  Check types and lint project sources
   test  [dev|core|web|wasm|render]  Run tests (select render for Metal on macOS)
+  test video                        Decode the H.264 fixture and check Metal pixels
   build android                     Package the ARM64 rendering probe
   build android-textures            Try the experimental Vulkan image pass
+  build android-video               Decode the local H.264 fixture into Vulkan
   --json                            Emit one JSON result per step
   --verbose                         Include successful command output
 """
@@ -36,7 +38,9 @@ priv fn parse(args: Vec<str>) -> Option<Request> {
         else if arg == "--verbose" { r.verbose = true }
         else if r.action == "" && actions.contains(arg) {
             r.action = arg.clone()
-        } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures") {
+        } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures" || arg == "android-video") {
+            r.target = arg.clone()
+        } else if r.action == "test" && r.target == "" && arg == "video" {
             r.target = arg.clone()
         } else if (r.action == "check" || r.action == "test") && r.target == "" && is_target(arg) {
             r.target = arg.clone()
@@ -61,8 +65,14 @@ priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
 
 priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
     let steps: Vec<Step> = []
+    if r.action == "test" && r.target == "video" {
+        steps.push(step("render.decode", "../../probes/render", "sh", ["fixture.sh", "--metal"]))
+        return steps
+    }
     if r.action == "build" {
-        if r.target == "android-textures" {
+        if r.target == "android-video" {
+            steps.push(step("render.video", "../../probes/render", "sh", ["android/build.sh", "--video"]))
+        } else if r.target == "android-textures" {
             steps.push(step("render.textures", "../../probes/render", "sh", ["android/build.sh", "--textures"]))
         } else {
             steps.push(step("render.apk", "../../probes/render", "sh", ["android/build.sh"]))
@@ -269,6 +279,13 @@ test "render tests require no Android SDK and packaging is explicit" {
         let variant = plan(experiment)
         assert variant.len() == 1 && variant[0].name == "render.textures"
         assert variant[0].cmd.args[1] == "--textures"
+        let .Some(video) = parse(["build", "android-video"]) else { fail NotFound {} }
+        let clip = plan(video)
+        assert clip.len() == 1 && clip[0].name == "render.video"
+        assert clip[0].cmd.args[1] == "--video"
+        let .Some(metal) = parse(["test", "video"]) else { fail NotFound {} }
+        assert plan(metal)[0].name == "render.decode"
+        assert parse(["check", "video"]).is_none()
         let tests = plan(Request { action: "test", target: "render" })
         assert tests[0].name == "render.native"
         if std.os.target() is .MacOs { assert tests[1].name == "render.metal" }

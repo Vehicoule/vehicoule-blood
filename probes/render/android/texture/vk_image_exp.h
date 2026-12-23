@@ -40,7 +40,7 @@ struct BloodVkImageExp {
     uint8_t tex_slots[BLOOD_VK_TEXT_FRAMES][BLOOD_VK_IMG_MAX_INSTS];
     ImSlot slots[BLOOD_VK_IMG_SLOTS];
     ImageInst scratch[BLOOD_VK_IMG_MAX_INSTS];
-    bool any_ready, cover_uploaded;
+    bool cover_uploaded;
     uint32_t video_sample;
 };
 static void im_note_lost(VkResult rc, bool *lost) { if (rc == VK_ERROR_DEVICE_LOST && lost != NULL) *lost = true; }
@@ -56,11 +56,10 @@ static uint32_t im_find_mem(const VkPhysicalDeviceMemoryProperties *mp, uint32_t
     return fb;
 }
 static void im_destroy_buf(const BloodVkTextVk *vk, ImBuf *b) {
-    if (b->mem != VK_NULL_HANDLE) {
-        if (b->mapped != NULL) { vk->UnmapMemory(vk->device, b->mem); b->mapped = NULL; }
-        vk->FreeMemory(vk->device, b->mem, NULL); b->mem = VK_NULL_HANDLE;
-    }
-    if (b->buf != VK_NULL_HANDLE) { vk->DestroyBuffer(vk->device, b->buf, NULL); b->buf = VK_NULL_HANDLE; }
+    if (b->mapped != NULL) vk->UnmapMemory(vk->device, b->mem);
+    if (b->buf != VK_NULL_HANDLE) vk->DestroyBuffer(vk->device, b->buf, NULL);
+    if (b->mem != VK_NULL_HANDLE) vk->FreeMemory(vk->device, b->mem, NULL);
+    *b = (ImBuf){0};
 }
 static bool im_create_buf(const BloodVkTextVk *vk, VkDeviceSize sz, VkBufferUsageFlags usage, ImBuf *out, bool *lost) {
     const VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
@@ -79,8 +78,9 @@ static bool im_create_buf(const BloodVkTextVk *vk, VkDeviceSize sz, VkBufferUsag
     if ((rc = vk->BindBufferMemory(vk->device, buf, mem, 0u)) != VK_SUCCESS ||
         (rc = vk->MapMemory(vk->device, mem, 0u, sz, 0u, &mapped)) != VK_SUCCESS || mapped == NULL) {
         im_note_lost(rc, lost);
-        if (mem != VK_NULL_HANDLE) vk->FreeMemory(vk->device, mem, NULL);
-        vk->DestroyBuffer(vk->device, buf, NULL); return false;
+        vk->DestroyBuffer(vk->device, buf, NULL);
+        vk->FreeMemory(vk->device, mem, NULL);
+        return false;
     }
     *out = (ImBuf){ buf, mem, mapped };
     return true;
@@ -108,8 +108,9 @@ static bool im_create_slot(BloodVkImageExp *im, uint32_t idx, bool *lost) {
     }
     if ((rc = vk->BindImageMemory(vk->device, img, mem, 0u)) != VK_SUCCESS) {
         im_note_lost(rc, lost);
-        if (mem != VK_NULL_HANDLE) vk->FreeMemory(vk->device, mem, NULL);
-        vk->DestroyImage(vk->device, img, NULL); return false;
+        vk->DestroyImage(vk->device, img, NULL);
+        vk->FreeMemory(vk->device, mem, NULL);
+        return false;
     }
     const VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_SRGB, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u } };
     const VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = im->dpool, .descriptorSetCount = 1u, .pSetLayouts = &im->dsl };
@@ -122,12 +123,14 @@ static bool im_create_slot(BloodVkImageExp *im, uint32_t idx, bool *lost) {
     if ((rc = vk->AllocateDescriptorSets(vk->device, &dai, &desc)) != VK_SUCCESS) {
         im_note_lost(rc, lost);
         if (view != VK_NULL_HANDLE) vk->DestroyImageView(vk->device, view, NULL);
-        vk->FreeMemory(vk->device, mem, NULL); vk->DestroyImage(vk->device, img, NULL); return false;
+        vk->DestroyImage(vk->device, img, NULL);
+        vk->FreeMemory(vk->device, mem, NULL);
+        return false;
     }
     const VkDescriptorImageInfo dii = { im->sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     const VkWriteDescriptorSet wds = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = desc, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii };
     vk->UpdateDescriptorSets(vk->device, 1u, &wds, 0u, NULL);
-    im->slots[idx] = (ImSlot){ img, mem, view, desc, sp->w, sp->h, sp->staging_off, true };
+    im->slots[idx] = (ImSlot){ img, mem, view, desc, sp->w, sp->h, sp->staging_off, false };
     return true;
 }
 static bool blood_vk_image_exp_rebuild_pipeline(BloodVkImageExp *im, VkRenderPass rp, bool *lost) {
@@ -223,13 +226,17 @@ static BloodVkImageExp *blood_vk_image_exp_create(const BloodVkImageExpVk *vk, V
         const ImSpec *sp = &k_im_specs[i];
         // Written once, before queue submission. No CPU/GPU staging reuse race.
         uint32_t count = i == 0u ? 1u : 9u;
+#if PROBE_VIDEO
+        // The native host supplies the asset after renderer creation.
+        if (i == 1u) count = 0u;
+#endif
         for (uint32_t j = 0u; j < count; ++j) {
             uint8_t *dst = dst_base + sp->staging_off + j * sp->bytes;
             if (vehicoule_texels(sp->id + j, NULL, 0u) != sp->bytes ||
                 vehicoule_texels(sp->id + j, dst, sp->bytes) != sp->bytes) goto fail;
         }
         if (!im_create_slot(im, i, lost)) { if (lost != NULL && *lost) goto fail; continue; }
-        im->any_ready = true;
+        im->slots[i].ready = count > 0u;
     }
     if (rp != VK_NULL_HANDLE && !blood_vk_image_exp_rebuild_pipeline(im, rp, lost)) goto fail;
     return im;
@@ -244,7 +251,7 @@ static void blood_vk_image_exp_prepare(BloodVkImageExp *im, uint32_t frame_idx,
     memset(out, 0, sizeof(*out));
     if (im == NULL || im->pipeline == VK_NULL_HANDLE || frame_idx >= BLOOD_VK_TEXT_FRAMES) return;
     out->cover_upload = im->slots[0].ready && !im->cover_uploaded;
-    if (images == NULL || nm == 0u || !im->any_ready) return;
+    if (images == NULL || nm == 0u) return;
     uint32_t cap = nm > BLOOD_VK_IMG_MAX_INSTS ? BLOOD_VK_IMG_MAX_INSTS : nm, base_n = 0u, ov_n = 0u, out_n = 0u;
     ui_partition_images_banded(images, nm, fb_cn, im->scratch, cap, &base_n, NULL, NULL, &ov_n, NULL, NULL);
     VkImageGpu *dst = (VkImageGpu *)im->vbs[frame_idx].mapped;
@@ -332,3 +339,33 @@ static void blood_vk_image_exp_commit_submit(BloodVkImageExp *im, const BloodVkI
         __android_log_print(ANDROID_LOG_DEBUG, "VehicouleProbe", "submitted sample %u", im->video_sample);
     }
 }
+
+#if PROBE_VIDEO
+#include <android/asset_manager.h>
+#include <unistd.h>
+#include "decode.h"
+
+// Debug-only predecode. Do not retain activity resources or submit a partial clip.
+void probe_load_clip(BloodAndroidRenderer *r, AAssetManager *assets) {
+    BloodVkImageExp *im = r->img_pass;
+    if (im == NULL || im->slots[1].img == VK_NULL_HANDLE) return;
+    AAsset *clip = assets ? AAssetManager_open(assets, "sea.mp4", AASSET_MODE_RANDOM) : NULL;
+    off64_t start = 0, length = 0;
+    int fd = clip ? AAsset_openFileDescriptor64(clip, &start, &length) : -1;
+    uint8_t *frames = (uint8_t *)im->staging.mapped + k_im_specs[1].staging_off;
+    bool ok = fd >= 0 && probe_decode(fd, start, length, frames);
+    if (fd >= 0) close(fd);
+    if (clip) AAsset_close(clip);
+    // Each decoded image must contain the bright disc at its expected position.
+    for (unsigned i = 0; ok && i < 9u; ++i) {
+        const uint8_t *row = frames + i * k_im_specs[1].bytes + 69u * 320u * 4u;
+        const unsigned x = 96u + i * 16u;
+        // Two bright interior samples and dark neighbors reject a one-frame shift.
+        ok = row[(x - 12u) * 4u + 1u] > 190u && row[(x + 12u) * 4u + 1u] > 190u &&
+             row[(x - 32u) * 4u + 1u] < 170u && row[(x + 32u) * 4u + 1u] < 170u;
+    }
+    im->slots[1].ready = ok;
+    __android_log_print(ok ? ANDROID_LOG_DEBUG : ANDROID_LOG_ERROR, "VehicouleProbe",
+        "%s", ok ? "verified nine decoded frames" : "clip decode or pixels failed");
+}
+#endif

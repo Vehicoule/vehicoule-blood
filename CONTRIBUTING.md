@@ -9,6 +9,7 @@ Follow the [development setup](README.md#development). Automated tests run witho
 | Library, sources and sessions | [Scenarios](docs/PLAN.md#m1-scenarios) | `./dev test core` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
 | Native rendering and input | [macOS and Android](probes/render/README.md) | `./dev test render` |
+| H.264 and subtitles | [Nine-frame fixture](probes/render/README.md#h264-fixture) | `./dev test video`, `./dev build android-video` |
 | Web interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
 | Wasm plugin imports | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
 

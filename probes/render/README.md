@@ -1,12 +1,12 @@
 # Rendering and input probe
 
-The [same Blood scene](scene.blood) exercises cover art, a favorite icon, a subtitle over synthetic frames and a short chapter. This is a host diagnostic. It does not decode media or implement the product UI.
+The [same Blood scene](scene.blood) exercises cover art, a favorite icon, subtitles over a short sequence and a short chapter. This is a host diagnostic. It does not implement the product UI.
 
 Run `./dev setup` from the repository root, then `./dev test render`. Headless tests cover touch cancellation, keyboard focus, snapshot restoration, UTF-8 wrapping and a 10,000-row virtual list.
 
 ## macOS
 
-Only the focused command `./dev test render` opens an offscreen Metal surface on macOS. It uploads an RGBA cover and replaces a BGRA frame in the same external slot. [Pixel checks](pixels.blood) look for the moving sun, subtitle, heading, artwork and heart. The passage must grow when the text size increases. Captures go to `probes/render/.blood/{graphite,zinc}-{en,fr}.png`.
+The focused command `./dev test render` opens an offscreen Metal surface on macOS. It uploads an RGBA cover and replaces a BGRA frame eight times in the same external slot. [Pixel checks](pixels.blood) look for the moving sun, subtitle, heading, artwork and heart. The passage must grow when the text size increases. Captures go to `probes/render/.blood/{graphite,zinc}-{en,fr}.png`.
 
 ## Android
 
@@ -20,8 +20,17 @@ Blood 0.0.19 draws rounded rectangles and single-line text via Vulkan. Its [rend
 
 ### Optional Vulkan textures
 
-Run `./dev build android-textures` for `probes/render/.blood/android/texture/rendercheck.apk`. Both variants use the same application ID and debug key. Installing one replaces the other.
+Run `./dev build android-textures` for `probes/render/.blood/android/texture/rendercheck.apk`. All variants use the same application ID and debug key. Installing one replaces the previous build.
 
 The [build step](android/texture/prepare.sh) compiles two shaders and patches a generated copy of the pinned host. It fails if the expected insertion points change. The package cache and stock APK stay untouched.
 
 The pass stages a cover and nine synthetic RGBA frames during renderer creation. Changing themes drives a 10 fps sequence over 800 ms. The host overwrites a single video image after prior fragment reads and switches subtitle at 400 ms. The frame clock skips late samples and stops at the endpoint. Check the rounded corners, subtitle and sun position (left in Graphite, right in Zinc). Switch languages, enlarge the text and return from the background. The same settings and image should remain visible. This exercises composition only. Filter logcat by `VehicouleProbe` to check submitted samples in either direction and verify that transfers stop at rest. The log records queue submission, not display timing.
+
+### H.264 fixture
+
+Both commands require FFmpeg with libx264. The [fixture](fixture.sh) produces nine 320×180 frames at 10 fps with a moving disc. The second subtitle starts at sample five.
+
+- `./dev test video` decodes to BGRA with FFmpeg on macOS. Blood reads exactly nine frames, uploads them to one Metal slot and checks the rendered pixels after each update. Inspect `probes/render/.blood/decoded-metal.png`.
+- `./dev build android-video` packages the MP4 in `probes/render/.blood/android/video/rendercheck.apk`. MediaCodec decodes to an image reader. Check logcat for `VehicouleProbe: verified nine decoded frames`, then change themes in both directions. Missing video or a `VehicouleDecode` error means the check failed. There is no synthetic fallback.
+
+The Android probe predecodes this fixed clip during renderer creation and checks timestamps, plane bounds and disc positions before drawing. Its polling deadline cannot interrupt blocking codec calls. Production playback still needs off-thread decoding, bounded frame ownership, cancellation, audio synchronization and device measurements.

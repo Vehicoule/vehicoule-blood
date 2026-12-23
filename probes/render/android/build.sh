@@ -37,9 +37,15 @@ for x in "$UI_PKG" "$UI_ANDROID_PKG"; do [ -d "$x" ] || fail "pinned package not
 [ -f "$UI_ANDROID_PKG/AndroidApp.h" ] || fail "AndroidApp.h missing in pinned ui.android package"
 
 BASE="$PWD/.blood/android"
+export PROBE_VIDEO=0
 case "${1:-}" in
     "") OUT="$BASE" ;;
     --textures) OUT="$BASE/texture" ;;
+    --video)
+        OUT="$BASE/video"
+        mkdir -p "$OUT/assets"
+        sh fixture.sh "$OUT/assets/sea.mp4"
+        export PROBE_VIDEO=1 ;;
     *) fail "unexpected argument: $1" ;;
 esac
 SO="$OUT/lib/arm64-v8a/libprobe.so"
@@ -53,7 +59,7 @@ for unit in native_activity vulkan_android vulkan_text_android text_android text
     "$NDK_CC" -std=c23 -Wall -Wextra -Werror -fPIC -O2 -fvisibility=hidden -c \
         -I "$OUT/include/android/host" "$UI_ANDROID_PKG/host/$unit.c" -o "$OUT/host/$unit.o"
 done
-if [ "${1:-}" = --textures ]; then
+if [ -n "${1:-}" ]; then
     export UI_ANDROID_PKG
     GLSLC="$NDK/shader-tools/darwin-x86_64/glslc" sh android/texture/prepare.sh
 fi
@@ -87,6 +93,9 @@ rm -f "$UNSIGNED" "$ALIGNED" "$APK"
     --version-code 1 --version-name 1.0
 [ -s "$UNSIGNED" ] || fail "aapt2 produced no fresh unsigned APK"
 (cd "$OUT" && zip -X -0 "$UNSIGNED" lib/arm64-v8a/libprobe.so)
+if [ "$PROBE_VIDEO" = 1 ]; then
+    (cd "$OUT" && zip -X -0 "$UNSIGNED" assets/sea.mp4)
+fi
 [ -s "$UNSIGNED" ] || fail "zip produced no fresh unsigned APK"
 "$BT/zipalign" -f -P 16 4 "$UNSIGNED" "$ALIGNED"
 [ -s "$ALIGNED" ] || fail "zipalign produced no fresh aligned APK"

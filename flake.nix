@@ -20,7 +20,7 @@
       '';
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ blood llvm.clang llvm.lld pkgs.nodejs ];
+        packages = [ blood llvm.clang llvm.lld pkgs.nodejs pkgs.ffmpeg ];
         # Keep cross-target overrides local to the Wasm probe. Android uses its NDK.
         WASM_CC = "${llvm.clang-unwrapped}/bin/clang";
         WASM_LD = "${llvm.lld}/bin/wasm-ld";

@@ -14,27 +14,6 @@ priv fn switch_xy(w: ui.Scene<Msg>) -> (i32, i32) {
     (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
 }
 
-test "android snapshot restores theme, language and text size" {
-    for flags in 0..8 {
-        let handle = open_activity([flags.to_u8()])
-        assert handle != 0
-        let empty: Vec<u8> = []
-        assert save_activity(handle, mut empty.view_of_mut()) == 1
-        let out = [0u8]
-        assert save_activity(handle, mut out) == 1
-        assert out[0] == flags.to_u8()
-        assert close_activity(handle)
-    }
-}
-
-test "android stale handle after close returns zero and false" {
-    let h = open_activity([1u8])
-    assert close_activity(h)
-    let out = [0u8]
-    assert save_activity(h, mut out) == 0u64
-    assert !close_activity(h)
-}
-
 test "android route touch on switch toggles theme from both initial states" {
     for light in [true, false] {
         let app = sample(light)

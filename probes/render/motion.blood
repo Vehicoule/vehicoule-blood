@@ -1,5 +1,6 @@
 namespace rendercheck
 
+@derive(Copy)
 priv struct Motion {
     index: u32
     origin: u32 = 0

@@ -72,7 +72,7 @@ priv fn px_count(f: PxFrame, r: ui.Rect, pred: (u8, u8, u8) -> bool) -> u64 {
     hits
 }
 
-priv fn verify_pixels(sh: ui.Window, scene: ui.Scene<Msg>, late: bool, light: bool) -> u8 needs { ui.WindowHost } {
+priv fn verify_pixels(sh: ui.Window, scene: ui.Scene<Msg>, index: u32, light: bool) -> u8 needs { ui.WindowHost } {
     let sz = sh.pixel_size()
     if sz.is_empty() { return 10 }
     let total = sz.byte_len()
@@ -100,8 +100,8 @@ priv fn verify_pixels(sh: ui.Window, scene: ui.Scene<Msg>, late: bool, light: bo
     let .Some(fav_r) = px_rect(scene, album.child("favorite")) else { return 16 }
 
     // Moving sun in sea.blood: cx=96 on early frame, cx=224 on late frame.
-    let active_sun = px_sun_box(frame_r, if late { 224.0 } else { 96.0 })
-    let other_sun = px_sun_box(frame_r, if late { 96.0 } else { 224.0 })
+    let active_sun = px_sun_box(frame_r, 96.0 + index.to_f32() * 16.0)
+    let other_sun = px_sun_box(frame_r, if index >= 4 { 96.0 } else { 224.0 })
     let sun_hit = px_count(f, active_sun) { r, g, b => px_near(r, g, b, 255, 232, 172, 28) }
     if sun_hit < 128 { return 17 }
     let sun_old = px_count(f, other_sun) { r, g, b => px_near(r, g, b, 255, 232, 172, 28) }

@@ -24,9 +24,9 @@ Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover source
 
 ## M2 qualification
 
-The [render probe](../probes/render/README.md) shares one Blood scene between macOS and Android. Verify the pinned renderer first. Record any adapter or renderer changes separately. Synthetic frames exercise composition. Playback with a decoder and timed subtitles still needs verification.
+The [render probe](../probes/render/README.md) shares one Blood scene between macOS and Android. Keep the stock build as a control for renderer experiments.
 
-Offscreen Metal passed the pixel checks. On the Android 14 emulator, stock Blood 0.0.19 skipped images. The optional Vulkan pass displayed artwork and both synthetic frames with subtitles. Theme, language and text size survived backgrounding.
+Offscreen Metal passed pixel checks for repeated uploads and a nine-frame H.264 fixture decoded by FFmpeg. On the Android 14 emulator, stock Blood 0.0.19 skipped images. The optional Vulkan pass displayed artwork and MediaCodec frames with two subtitle cues. Theme, language and text size survived backgrounding. These probes preload the clip. Continuous playback and audio synchronization remain open.
 
 Before choosing the Android host, verify artwork, surface recreation, font scaling, TalkBack and touch on hardware. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
