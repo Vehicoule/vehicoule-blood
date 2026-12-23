@@ -426,3 +426,6 @@ pub fn Sessions.decode(data: str, session: u64) -> Sessions fails { InvalidSessi
     }
     move s
 }
+
+/// Export the load serial for correlation. Only Sessions can mint a Load.
+pub fn Load.serial_number(load: Load) -> u64 { load.serial }

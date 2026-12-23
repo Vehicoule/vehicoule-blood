@@ -9,7 +9,7 @@ priv fn mixed(id: u64) -> vehicoule.Item {
     }
 }
 
-priv fn save_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_large(path: str, dense: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let library = vehicoule.Library.new()
     let metadata = vehicoule.Metadata.new()
     for id in 0..10_000 {
@@ -23,11 +23,12 @@ priv fn save_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             })
         }
     }
-    storage.save(path, library, vehicoule.Sessions.new(1), metadata, vehicoule.History.new(0), storage.Resources.new())?
+    storage.save(path, library, vehicoule.Sessions.new(1), metadata, vehicoule.History.new(0), if dense { dense_resources()? } else { storage.Resources.new() })?
 }
 
-priv fn restore_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn restore_large(path: str, dense: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let state = storage.load(path, 2)?
+    if dense { check_dense(state.resources)? }
     let items = state.library.items()
     if items.len() != 10_000 { fail bsqlite.Error.Corrupt }
     for id in 0..items.len() {
@@ -49,8 +50,9 @@ priv fn mutate_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
 }
 
-priv fn verify_mutation(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn verify_mutation(path: str, dense: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let state = storage.load(path, 4)?
+    if dense { check_dense(state.resources)? }
     if state.library.items().len() != 10_000 || state.library.is_favorite(mixed(0)) ||
        !state.library.is_favorite(mixed(3)) { fail bsqlite.Error.Corrupt }
 }

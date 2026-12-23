@@ -154,6 +154,7 @@ function summarize(runs) {
   return summary
 }
 
+const dense = process.env.VEHICOULE_DENSE === "1"
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
@@ -175,12 +176,12 @@ async function main() {
     for (let index = 0; index < options.runs; index += 1) {
       const db = join(dir, `run-${index + 1}.db`)
       const startup = await measureProcess(binary, [], options.timeoutMs, 2)
-      const save = await measureProcess(binary, ['large', db], options.timeoutMs)
+      const save = await measureProcess(binary, [dense ? 'dense' : 'large', db], options.timeoutMs)
       const savedBytes = statSync(db).size
-      const reopen = await measureProcess(binary, ['reopen', db], options.timeoutMs)
+      const reopen = await measureProcess(binary, [dense ? 'dense_reopen' : 'reopen', db], options.timeoutMs)
       const reopenedBytes = statSync(db).size
       const mutate = await measureProcess(binary, ['mutate', db], options.timeoutMs)
-      await measureProcess(binary, ['mutated', db], options.timeoutMs)
+      await measureProcess(binary, [dense ? 'dense_mutated' : 'mutated', db], options.timeoutMs)
       runs.push({
         run: index + 1,
         startup,
@@ -203,6 +204,7 @@ async function main() {
     }
     console.log(JSON.stringify({
       databaseVersion: 4,
+      dense,
       build: 'release',
       itemCount: 10000,
       runCount: options.runs,

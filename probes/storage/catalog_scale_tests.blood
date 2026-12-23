@@ -1,0 +1,35 @@
+namespace storageprobe
+
+test "dense catalogue fixture matches its deterministic definition" {
+    let r = dense_resources()?
+    assert r.music.artist_ids().len() == 100
+    assert r.music.album_ids().len() == 2_500
+    check_dense(r)?
+}
+
+test "dense catalogue resources survive an encoded roundtrip" {
+    let r = dense_resources()?
+    let music_data = r.music.encode()
+    let books_data = r.books.encode()
+    let video_data = r.video.encode()
+    let streams_data = r.streams.encode_streams()
+    let settings_data = r.settings.encode()
+    let music = vehicoule.Music.decode(music_data)?
+    let books = vehicoule.Books.decode(books_data)?
+    let video = vehicoule.VideoCatalog.decode(video_data)?
+    let streams = vehicoule.Catalog.decode_streams(streams_data)?
+    let settings = vehicoule.DeviceSettings.decode(settings_data)?
+    let restored = storage.Resources {
+        music: move music,
+        books: move books,
+        video: move video,
+        streams: move streams,
+        settings: move settings
+    }
+    assert restored.music.encode() == music_data
+    assert restored.books.encode() == books_data
+    assert restored.video.encode() == video_data
+    assert restored.streams.encode_streams() == streams_data
+    assert restored.settings.encode() == settings_data
+    check_dense(restored)?
+}

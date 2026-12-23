@@ -1,0 +1,272 @@
+namespace app
+
+/// Maximum UTF-8 byte length accepted for one API v1 command envelope.
+pub const MAX_WIRE_COMMAND_BYTES: u64 = 4096
+
+/// Strict decoding failures at the wire boundary.
+@derive(Copy, Eq)
+pub enum WireDecodeError {
+    Malformed
+    TooLarge
+    UnsupportedVersion
+    UnknownField
+    DuplicateField
+    UnknownOp
+    Overflow
+}
+
+/// The attachment identity carried by application commands.
+@derive(Copy, Eq)
+pub struct WireClient {
+    pub session: u64
+    pub generation: u64
+}
+
+/// A load identity carried by seek and position commands.
+@derive(Copy, Eq)
+pub struct WireLoad {
+    pub session: u64
+    pub serial: u64
+}
+
+/// The item identity used by favorite.set.
+@derive(Copy, Eq)
+pub enum WireItem {
+    Track { id: u64 }
+    Album { id: u64 }
+    Video { id: u64 }
+    Book { id: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct WireFavoriteSet {
+    pub item: WireItem
+    pub value: bool
+}
+
+@derive(Copy, Eq)
+pub struct WireSeek {
+    pub load: WireLoad
+    pub target_ms: u64
+}
+
+@derive(Copy, Eq)
+pub struct WirePosition {
+    pub load: WireLoad
+    pub ms: u64
+    /// Untagged position samples are valid and remain distinct from tagged ones.
+    pub seek_serial: Option<u64>
+}
+
+/// A decoded API v1 operation and its typed arguments.
+@derive(Copy, Eq)
+pub enum WireOp {
+    Hello
+    Attach
+    FavoriteSet { args: WireFavoriteSet }
+    Seek { args: WireSeek }
+    Position { args: WirePosition }
+}
+
+/// A strictly decoded API v1 command. The version is always 1.
+@derive(Eq)
+pub struct WireCommand {
+    pub v: u64
+    pub id: u64
+    pub session: u64
+    pub client: Option<WireClient>
+    pub op: WireOp
+}
+
+priv fn wire_validate_object(c: std.json.Cursor, allowed: [str]) fails { std.json.Bad, WireDecodeError } {
+    if c.kind()? != .Object { fail WireDecodeError.Malformed }
+    let work = c
+    let seen: Vec<str> = []
+    loop {
+        let next = work.next_field()?
+        let .Some(field) = next else { break }
+        let key = field.key_str()?
+        let known = false
+        for candidate in allowed {
+            if key == candidate { known = true }
+        }
+        if !known { fail WireDecodeError.UnknownField }
+        if seen.contains(key) { fail WireDecodeError.DuplicateField }
+        seen.push(move key)
+    }
+}
+
+priv fn wire_required(c: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad, WireDecodeError } {
+    let .Some(value) = c.get_field(key)? else { fail WireDecodeError.Malformed }
+    value
+}
+
+priv fn wire_string(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    c.as_str()?
+}
+
+priv fn wire_bool(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    c.as_bool()?
+}
+
+priv fn wire_number_text(c: std.json.Cursor) -> str fails { std.json.Bad, WireDecodeError } {
+    if c.kind()? != .Number { fail WireDecodeError.Malformed }
+    let raw = c.raw()?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail WireDecodeError.Malformed
+    }
+}
+
+priv fn wire_version(c: std.json.Cursor) -> u64 fails { std.json.Bad, WireDecodeError } {
+    let text = wire_number_text(c)?
+    if text == "1" { return 1 }
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        fail WireDecodeError.Malformed
+    }
+    if text.starts_with("-") { fail WireDecodeError.UnsupportedVersion }
+    if text.is_empty() { fail WireDecodeError.Malformed }
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { fail WireDecodeError.Malformed }
+    }
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail WireDecodeError.Malformed
+        std.Overflow { .. } => fail WireDecodeError.Overflow
+    }
+    if value != 1 { fail WireDecodeError.UnsupportedVersion }
+    value
+}
+
+/// Parse the canonical decimal string representation required for every wire u64.
+priv fn wire_u64(c: std.json.Cursor) -> u64 fails { std.json.Bad, WireDecodeError } {
+    let text = wire_string(c)?
+    if text.is_empty() { fail WireDecodeError.Malformed }
+    if text.len() > 1 && text.byte(0) == '0' { fail WireDecodeError.Malformed }
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { fail WireDecodeError.Malformed }
+    }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail WireDecodeError.Malformed
+        std.Overflow { .. } => fail WireDecodeError.Overflow
+    }
+}
+
+priv fn wire_empty_object(c: std.json.Cursor) fails { std.json.Bad, WireDecodeError } {
+    if c.kind()? != .Object { fail WireDecodeError.Malformed }
+    let work = c
+    if work.next_field()? is .Some(_) { fail WireDecodeError.UnknownField }
+}
+
+priv fn wire_client(c: std.json.Cursor) -> WireClient fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["session", "generation"])?
+    WireClient {
+        session: wire_u64(wire_required(c, "session")?)?,
+        generation: wire_u64(wire_required(c, "generation")?)?
+    }
+}
+
+priv fn wire_load(c: std.json.Cursor) -> WireLoad fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["session", "serial"])?
+    WireLoad {
+        session: wire_u64(wire_required(c, "session")?)?,
+        serial: wire_u64(wire_required(c, "serial")?)?
+    }
+}
+
+priv fn wire_item(c: std.json.Cursor) -> WireItem fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["kind", "id"])?
+    let kind = wire_string(wire_required(c, "kind")?)?
+    let id = wire_u64(wire_required(c, "id")?)?
+    match kind {
+        "track" => .Track { id }
+        "album" => .Album { id }
+        "video" => .Video { id }
+        "book" => .Book { id }
+        _ => fail WireDecodeError.Malformed
+    }
+}
+
+priv fn wire_favorite_set(c: std.json.Cursor) -> WireFavoriteSet fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["item", "value"])?
+    WireFavoriteSet {
+        item: wire_item(wire_required(c, "item")?)?,
+        value: wire_bool(wire_required(c, "value")?)?
+    }
+}
+
+priv fn wire_seek(c: std.json.Cursor) -> WireSeek fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["load", "target_ms"])?
+    WireSeek {
+        load: wire_load(wire_required(c, "load")?)?,
+        target_ms: wire_u64(wire_required(c, "target_ms")?)?
+    }
+}
+
+priv fn wire_position(c: std.json.Cursor) -> WirePosition fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["load", "ms", "seek_serial"])?
+    let load = wire_load(wire_required(c, "load")?)?
+    let ms = wire_u64(wire_required(c, "ms")?)?
+    let serial_cursor = c.get_field("seek_serial")?
+    let seek_serial: Option<u64> = match serial_cursor {
+        .Some(value) => .Some(wire_u64(value)?),
+        .None => .None
+    }
+    WirePosition { load, ms, seek_serial }
+}
+
+priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
+    let version = wire_version(wire_required(c, "v")?)?
+    let kind = wire_string(wire_required(c, "kind")?)?
+    if kind != "command" { fail WireDecodeError.Malformed }
+    let id = wire_u64(wire_required(c, "id")?)?
+    let session = wire_u64(wire_required(c, "session")?)?
+    let op = wire_string(wire_required(c, "op")?)?
+    let args = wire_required(c, "args")?
+    let client_cursor = c.get_field("client")?
+
+    if op != "hello" && op != "attach" && op != "favorite.set" && op != "seek" && op != "position" {
+        fail WireDecodeError.UnknownOp
+    }
+    let client: Option<WireClient> = if op == "hello" || op == "attach" {
+        if client_cursor.is_some() { fail WireDecodeError.UnknownField }
+        .None
+    } else {
+        let .Some(value) = client_cursor else { fail WireDecodeError.Malformed }
+        .Some(wire_client(value)?)
+    }
+
+    let operation: WireOp = match op {
+        "hello" => {
+            wire_empty_object(args)?
+            .Hello
+        }
+        "attach" => {
+            wire_empty_object(args)?
+            .Attach
+        }
+        "favorite.set" => .FavoriteSet { args: wire_favorite_set(args)? },
+        "seek" => .Seek { args: wire_seek(args)? },
+        "position" => .Position { args: wire_position(args)? },
+        _ => fail WireDecodeError.UnknownOp
+    }
+    WireCommand { v: version, id, session, client, op: operation }
+}
+
+/// Decode one complete strict API v1 command without performing I/O or mutation.
+pub fn WireCommand.decode(data: str) -> WireCommand fails { WireDecodeError } {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { fail WireDecodeError.TooLarge }
+    let bytes = std.bytes.of_str(data)
+    let cursor = std.json.Cursor.new(bytes)
+    try {
+        let next = cursor.next_doc()?
+        let .Some(root) = next else { fail WireDecodeError.Malformed }
+        let command = wire_decode_cursor(root)?
+        if !cursor.at_end() { fail WireDecodeError.Malformed }
+        command
+    } catch {
+        std.json.Bad { .. } => fail WireDecodeError.Malformed
+        _ => ?
+    }
+}

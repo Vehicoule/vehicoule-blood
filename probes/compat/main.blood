@@ -1,0 +1,20 @@
+namespace compat
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let w = app.WireSession.new(app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    for data in std.os.args() {
+        if data == "prepare-playback" {
+            let entry = w.model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 1 }
+            for _ in 0..12 { let _ = w.model.play_music(entry) }
+            let .Some(p) = w.model.active() else { return 2 }
+            for _ in 0..4 { let _ = w.model.seek(p.load, 0) }
+            continue
+        }
+        for line in w.dispatch(data) { std.sys.Stdio.eprintln(line) }
+        if w.model.pending_seek() is .Some(token) {
+            let .Some(event) = w.confirm(token, token.target_ms) else { return 3 }
+            std.sys.Stdio.eprintln(event)
+        }
+    }
+    0
+}

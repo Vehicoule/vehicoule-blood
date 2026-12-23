@@ -1,0 +1,63 @@
+namespace app
+
+test "favorite changed and noop match API v1" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert wire_favorite_changed(7, 6, item) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"favorite\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}}"
+    assert wire_favorite_noop(7, 6) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null}"
+}
+
+test "typed refusals use their API v1 codes" {
+    assert wire_refused(7, 6, .StaleClient) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"refused\",\"refusal\":\"stale_client\"}"
+    assert wire_refused(8, 6, .StaleRevision).contains("\"refusal\":\"stale_revision\"")
+    assert wire_refused(9, 6, .StaleLoad).contains("\"refusal\":\"stale_load\"")
+    assert wire_refused(10, 6, .StaleRequest).contains("\"refusal\":\"stale_request\"")
+    assert wire_refused(11, 6, .MissingPlaylist).contains("\"refusal\":\"missing_playlist\"")
+}
+
+test "protocol errors omit absent identity and detail" {
+    let builder = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    builder.push("field", .Str { value: "valu" })
+    let detail = builder.finish()
+    assert wire_protocol_error(.Some(9), 6, .UnknownField, .Some(move detail)) == "{\"v\":1,\"kind\":\"error\",\"id\":\"9\",\"session\":\"6\",\"error\":\"unknown_field\",\"detail\":{\"field\":\"valu\"}}"
+    assert wire_protocol_error(.None, 6, .NotReady, .None) == "{\"v\":1,\"kind\":\"error\",\"session\":\"6\",\"error\":\"not_ready\"}"
+}
+
+test "protocol error detail uses strict JSON string escaping" {
+    let builder = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    builder.push("field", .Str { value: "quote\" slash\\ line\n tab\t é" })
+    let detail = builder.finish()
+    assert wire_protocol_error(.None, 0, .Malformed, .Some(move detail)) == "{\"v\":1,\"kind\":\"error\",\"session\":\"0\",\"error\":\"malformed\",\"detail\":{\"field\":\"quote\\\" slash\\\\ line\\n tab\\t é\"}}"
+}
+
+test "seek accepted matches API v1 and canonical u64 strings" {
+    assert wire_seek_accepted(8, 6, 6, 12, 90000, 5) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"},\"target_ms\":\"90000\",\"serial\":\"5\"}}"
+    assert wire_seek_accepted(std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX) == "{\"v\":1,\"kind\":\"result\",\"id\":\"18446744073709551615\",\"session\":\"18446744073709551615\",\"status\":\"applied\",\"change\":null,\"value\":{\"load\":{\"session\":\"18446744073709551615\",\"serial\":\"18446744073709551615\"},\"target_ms\":\"18446744073709551615\",\"serial\":\"18446744073709551615\"}}"
+}
+
+test "position event and applied result match API v1" {
+    assert wire_position_event(6, 12, 6, 12, 5) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"12\",\"change\":{\"kind\":\"position\",\"load\":{\"session\":\"6\",\"serial\":\"12\"},\"seek_serial\":\"5\"}}"
+    assert wire_position_applied(9, 6, 6, 12) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"position\",\"load\":{\"session\":\"6\",\"serial\":\"12\"}}}"
+    assert wire_position_noop(9, 6) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":null}"
+}
+
+test "all item kinds and zero use canonical wire identities" {
+    assert wire_favorite_changed(0, 0, .Album(0)) == "{\"v\":1,\"kind\":\"result\",\"id\":\"0\",\"session\":\"0\",\"status\":\"applied\",\"change\":{\"kind\":\"favorite\",\"item\":{\"kind\":\"album\",\"id\":\"0\"}}}"
+    assert wire_favorite_changed(1, 2, .Video(vehicoule.Cut { id: 3 })).contains("\"item\":{\"kind\":\"video\",\"id\":\"3\"}")
+    assert wire_favorite_changed(1, 2, .Book(vehicoule.Edition { id: 4 })).contains("\"item\":{\"kind\":\"book\",\"id\":\"4\"}")
+}
+
+test "wire attachment reads the current playback and favorite on reconnect" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6))
+    let first = model.attach()?
+    assert reply_attachment(2, first).contains("\"active\":null,\"playing\":null,\"favorite\":false")
+    let track = vehicoule.Recording { id: 42 }
+    let entry = model.enqueue(track)?
+    let .Some(p) = model.play_music(entry) else { assert false; return }
+    let _ = model.position(p.load, 800)
+    let _ = model.set_favorite(.Track(track), true)
+    let current = reply_attachment(3, model.attach()?)
+    assert current.contains("\"generation\":\"2\"")
+    assert current.contains("\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"position_ms\":\"800\"}")
+    assert current.contains("\"playing\":{\"kind\":\"track\",\"id\":\"42\"},\"favorite\":true")
+    assert reply_favorite_event(6, 1, .Track(track)).contains("\"seq\":\"1\",\"change\":{\"kind\":\"favorite\"")
+}

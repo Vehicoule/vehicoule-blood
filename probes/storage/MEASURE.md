@@ -34,6 +34,20 @@ Five release runs per schema on an Apple M5, macOS 27.3 arm64, 16 GiB RAM, Blood
 
 The mutation case includes a full load, one in-memory change, outgoing and existing state validation and a transactional rewrite. Keep this work off the frame path. These figures do not isolate the cost of the in-memory favorite action.
 
+## Dense v4 catalogue
+
+Run `VEHICOULE_DENSE=1 node probes/storage/measure.mjs --runs 5`. The [dense fixture](catalog_scale.blood) adds 2,500 albums, 100 artists, 7,500 occurrences, 2,500 editions, 1,250 films and 10,000 stream associations. Reopen and post-edit verification check the catalogue in separate processes.
+
+Five release runs on the same M5 produced a 3,231,744-byte database.
+
+| Operation | Median wall ms | Wall range ms | Maximum RSS bytes |
+| --- | ---: | ---: | ---: |
+| Save | 29.416 | 27.795–55.874 | 39944192 |
+| Reopen and verify | 9.171 | 8.799–11.505 | 31768576 |
+| Load, edit favorite and rewrite | 41.453 | 40.084–46.327 | 59965440 |
+
+The first startup sample took 217 ms. Subtracting that independent startup yields negative values. Use the raw wall measurements above. Coalesce progress writes off the UI thread and remeasure on devices.
+
 ## Limits
 
-The measurements cover one host with synthetic content. They do not establish an Android performance budget or exercise a full media catalogue. Recheck on target hardware before setting thresholds.
+The measurements cover one host with synthetic content. They do not establish an Android performance budget or include real media bytes. Recheck on target hardware before setting thresholds.

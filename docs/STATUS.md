@@ -1,11 +1,11 @@
 # Project status
 
-**M3 active.** M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
+**M4 active.** M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
 
 ## Working baseline
 
 - [Core](../core/) and [application](../app/) cover library actions, source choice, editable queues, shuffle, repeat, seek and progress with simulated backends.
-- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v4 restores the three catalogues, stream associations and device settings alongside history and recording details. Databases v1 through v3 upgrade on save. The [restart probe](../probes/storage/README.md) covers 30 scenarios, including damaged files, missing rows, foreign schemas and interrupted upgrades. Killing the engine during commit and power-loss recovery remain untested. The [macOS measurements](../probes/storage/MEASURE.md) cover 10,000 mixed items, restart and a favorite edit. Android storage remains open.
+- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v4 restores the three catalogues, stream associations and device settings alongside history and recording details. Databases v1 through v3 upgrade on save. The [restart probe](../probes/storage/README.md) covers 31 scenarios, including damaged files, missing rows, foreign schemas and interrupted upgrades. Killing the engine during commit and power-loss recovery remain untested. The [macOS measurements](../probes/storage/MEASURE.md) cover 10,000 mixed items, restart and a favorite edit. Android storage remains open.
 - [Rendering](../probes/render/) and [web](../probes/web/) stay in place for reproducibility. The Library visual was rejected. No production player or Blood provider integration has been demonstrated.
 - Manual music navigation, bounded LRC parsing, catalogue-checked video playback, track selection and bookmark editing work through Application with synthetic data. Checked playlist edits reject stale revisions across concurrent edits, recreation and session changes. Local file verification rejects retired callbacks and preserves canonical items on relink.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The actual Flutter shell and Android bridge remain open.
@@ -19,10 +19,16 @@
 - [Book navigation](../app/book_navigation_tests.blood) and [episode selection](../app/episode_navigation_tests.blood) cover stale views, layout boundaries, manual season changes and explicit cut choices.
 - [Client pages](../app/library_pages_tests.blood) reject stale continuations. [Playlist reconciliation](../app/playlist_sync_tests.blood) retains surviving local keys. [Merge tests](../core/playlist_merge_tests.blood) exercise 10,000 occurrences and conservative conflict rules. Host-supplied replica IDs and base revisions are still fixtures.
 
+## M3 exit evidence
+
+- Run `sh probes/bridge/replay.sh` for the [fixtures](../probes/bridge/fixtures/README.md). Dart checks every reply and four events from the Blood process. The transport is a controlled test harness.
+- [Dense catalogue measurements](../probes/storage/MEASURE.md#dense-v4-catalogue) include 10,000 mixed items and stream associations. A favorite edit with load and rewrite took 41.453 ms median on M5. Keep checkpoints off the UI thread.
+- Migration interruption tests simulate the SQL sequence. They do not inject a failure during the engine commit. Recovery UI and per-device storage measurements remain open.
+
 ## Next
 
-1. Verify the [API v1 proposal](core/api-v1.md) against executable compatibility fixtures.
-2. Evaluate full-checkpoint mutation costs before enabling frequent writes. Keep provider permissions, transport and local media verification in host adapters.
-3. Keep the [journey table](migration/parity.md) current. Actual Flutter lifecycle and asynchronous payload ownership belong to M4. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
+1. Connect the existing Flutter shell to the same Blood application on macOS and Android. Verify variable-size payload ownership, initial snapshot, changes, disposal, reconnect and restart with controlled providers.
+2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
+3. Keep the rendering and web probes frozen until M7.
 
 Use [verification commands](../CONTRIBUTING.md#find-the-relevant-test) and update this handoff when evidence changes.

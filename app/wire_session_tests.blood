@@ -1,0 +1,26 @@
+namespace app
+
+test "dispatch requires negotiation and does not let a foreign session consume request ids" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let attach = "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+    assert w.dispatch(attach)[0].contains("not_ready")
+    let hello = attach.replace("attach", "hello").replace("\"1\"", "\"2\"")
+    assert w.dispatch(hello.replace("\"6\"", "\"7\""))[0].contains("stale_client")
+    assert w.dispatch(hello)[0].contains("applied")
+    assert w.dispatch(hello)[0].contains("duplicate_request")
+    assert w.dispatch(attach.replace("\"1\"", "\"3\""))[0].contains("\"generation\":\"1\"")
+}
+
+test "only current backend confirmation emits a position event" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let entry = w.model.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(p) = w.model.play_music(entry) else { assert false; return }
+    let .Some(first) = w.model.seek(p.load, 12) else { assert false; return }
+    let .Some(second) = w.model.seek(p.load, 34) else { assert false; return }
+    assert w.confirm(first, 12).is_none()
+    let .Some(event) = w.confirm(second, 35) else { assert false; return }
+    assert event.contains("\"seq\":\"1\"") && event.contains("\"seek_serial\":\"2\"")
+    assert w.confirm(second, 36).is_none()
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.position_ms == 35
+}

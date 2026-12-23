@@ -42,9 +42,9 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         }
         "restore" | "updated" => check_state(path, mode == "updated")?
         "mutate" => mutate_large(path)?
-        "mutated" => verify_mutation(path)?
-        "large" => save_large(path)?
-        "reopen" => restore_large(path)?
+        "mutated" | "dense_mutated" => verify_mutation(path, mode == "dense_mutated")?
+        "large" | "dense" => save_large(path, mode == "dense")?
+        "reopen" | "dense_reopen" => restore_large(path, mode == "dense_reopen")?
         "v3" => install_v3(path)?
         "deleted" | "interrupted" => interrupt_upgrade(path, mode == "deleted")?
         "upgrade_v3" => upgrade_v3(path)?

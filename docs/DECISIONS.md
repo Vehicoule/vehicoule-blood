@@ -60,6 +60,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D58 | Navigate episodes manually in catalogue order. Ask for a cut when several are available, rechecking adjacency and ownership on selection. | Do not start a different episode automatically after an end event or stale selection. |
 | D59 | Add five versioned payloads in checkpoint v4. Restore stream identity and order with all providers disabled until host verification. | File handles, downloads, permissions and correction receipts expire on restart. Older versions upgrade in the same transaction as the replacement row. |
 | D60 | Keep language, theme, region and disabled providers device-local. Defaults for the headless adapter are English, system theme and world region. | Local opt-outs can restrict host permissions. A preference cannot grant access. Revisit locale selection during Flutter integration. |
+| D61 | Use [API v1 fixtures](core/api-v1.md) for Flutter compatibility. Encode u64 as canonical decimal strings and cap these control messages at 4096 bytes. | Preserve precision in Dart JSON. Guard request order per host session and recover via attachment snapshots. The M4 native transport must preserve these semantics. |
 
 ## Under evaluation
 

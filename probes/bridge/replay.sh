@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+(cd ../compat && blood build --dev -o "$out/compat")
+"${DART:-dart}" wire_test.dart
+"${DART:-dart}" replay.dart "$out/compat"

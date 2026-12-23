@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'garbage', 'truncated', 'zero_bytes', 'zero_version', 'future_payload', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'dense', 'migrate', 'upgrade', 'v3', 'garbage', 'truncated', 'zero_bytes', 'zero_version', 'future_payload', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')
@@ -54,6 +54,7 @@ try {
       run('restore')
     }
     if (phase === 'large') { run('reopen'); run('mutate'); run('mutated') }
+    if (phase === 'dense') { run('dense_reopen'); run('mutate'); run('dense_mutated') }
     if (phase === 'upgrade') run('upgraded')
     if (phase === 'migrate') run('migrated')
     if (['restore', 'migrate', 'upgrade', 'v3'].includes(phase)) run('schema')

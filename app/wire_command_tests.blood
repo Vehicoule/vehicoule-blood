@@ -1,0 +1,126 @@
+namespace app
+
+priv fn wire_error(data: str, expected: WireDecodeError) -> bool {
+    let result = try WireCommand.decode(data)
+    match result {
+        .Err(actual) => actual == expected,
+        .Ok(_) => false
+    }
+}
+
+priv fn wire_hello() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn wire_favorite() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"favorite.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}"
+}
+
+test "wire command decodes hello and attach with empty args and no client" {
+    let hello = WireCommand.decode(wire_hello())?
+    assert hello.v == 1 && hello.id == 7 && hello.session == 6
+    assert hello.client.is_none() && hello.op == .Hello
+
+    let attach_data = wire_hello().replace("\"op\":\"hello\"", "\"op\":\"attach\"")
+    let attach = WireCommand.decode(attach_data)?
+    assert attach.client.is_none() && attach.op == .Attach
+}
+
+test "wire command decodes favorite.set into typed item and client identities" {
+    let command = WireCommand.decode(wire_favorite())?
+    assert command.client == .Some(WireClient { session: 6, generation: 3 })
+    let .FavoriteSet { args } = command.op else { fail NotFound {} }
+    assert args.item == WireItem.Track { id: 42 }
+    assert args.value
+
+    for kind in ["album", "video", "book"] {
+        let expected: WireItem = match kind {
+            "album" => .Album { id: 42 }
+            "video" => .Video { id: 42 }
+            "book" => .Book { id: 42 }
+            _ => fail NotFound {}
+        }
+        let data = wire_favorite().replace("\"kind\":\"track\"", "\"kind\":\"${kind}\"")
+        let decoded = WireCommand.decode(data)?
+        let .FavoriteSet { args: decoded_args } = decoded.op else { fail NotFound {} }
+        assert decoded_args.item == expected
+    }
+}
+
+test "wire command decodes seek and tagged or untagged position" {
+    let seek_data = "{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"},\"target_ms\":\"90000\"}}"
+    let seek = WireCommand.decode(seek_data)?
+    let .Seek { args: seek_args } = seek.op else { fail NotFound {} }
+    assert seek_args.load == WireLoad { session: 6, serial: 12 }
+    assert seek_args.target_ms == 90000
+
+    let position_data = "{\"v\":1,\"kind\":\"command\",\"id\":\"9\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"position\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"},\"ms\":\"95000\",\"seek_serial\":\"5\"}}"
+    let position = WireCommand.decode(position_data)?
+    let .Position { args: position_args } = position.op else { fail NotFound {} }
+    assert position_args.load == seek_args.load && position_args.ms == 95000
+    assert position_args.seek_serial == .Some(5)
+
+    let untagged = WireCommand.decode(position_data.replace(",\"seek_serial\":\"5\"", ""))?
+    let .Position { args: untagged_args } = untagged.op else { fail NotFound {} }
+    assert untagged_args.seek_serial.is_none()
+}
+
+test "wire command accepts the full canonical u64 range" {
+    let data = wire_hello()
+        .replace("\"id\":\"7\"", "\"id\":\"18446744073709551615\"")
+        .replace("\"session\":\"6\"", "\"session\":\"0\"")
+    let command = WireCommand.decode(data)?
+    assert command.id == std.u64.MAX && command.session == 0
+}
+
+test "wire command rejects noncanonical and overflowing u64 strings" {
+    for bad in ["", "00", "01", "+1", "-1", " 1", "1 ", "1.0", "1e0", "abc"] {
+        let data = wire_hello().replace("\"id\":\"7\"", "\"id\":\"${bad}\"")
+        assert wire_error(data, WireDecodeError.Malformed)
+    }
+    let overflow = wire_hello().replace("\"id\":\"7\"", "\"id\":\"18446744073709551616\"")
+    assert wire_error(overflow, WireDecodeError.Overflow)
+}
+
+test "wire command enforces version kind operation and client shape" {
+    assert wire_error(wire_hello().replace("\"v\":1", "\"v\":2"), WireDecodeError.UnsupportedVersion)
+    assert wire_error(wire_hello().replace("\"v\":1", "\"v\":1.0"), WireDecodeError.Malformed)
+    assert wire_error(wire_hello().replace("\"v\":1", "\"v\":\"1\""), WireDecodeError.Malformed)
+    assert wire_error(wire_hello().replace("\"kind\":\"command\"", "\"kind\":\"result\""), WireDecodeError.Malformed)
+    assert wire_error(wire_hello().replace("\"op\":\"hello\"", "\"op\":\"unknown\""), WireDecodeError.UnknownOp)
+    assert wire_error(wire_hello().replace("\"args\":{}", "\"args\":{\"extra\":true}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_hello().replace("\"op\":\"hello\"", "\"op\":\"hello\",\"client\":{\"session\":\"6\",\"generation\":\"3\"}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_favorite().replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+}
+
+test "wire command rejects unknown and duplicate keys at every level" {
+    assert wire_error(wire_hello().replace("\"v\":1", "\"v\":1,\"extra\":0"), WireDecodeError.UnknownField)
+    assert wire_error(wire_hello().replace("\"id\":\"7\"", "\"id\":\"7\",\"id\":\"8\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_favorite().replace("\"generation\":\"3\"", "\"generation\":\"3\",\"generation\":\"4\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_favorite().replace("\"value\":true", "\"value\":true,\"value\":false"), WireDecodeError.DuplicateField)
+    assert wire_error(wire_favorite().replace("\"kind\":\"track\"", "\"kind\":\"track\",\"extra\":0"), WireDecodeError.UnknownField)
+}
+
+test "wire command rejects malformed JSON and trailing documents" {
+    for bad in ["", "not json", "[]", "{} {}"] {
+        assert wire_error(bad, WireDecodeError.Malformed)
+    }
+    assert wire_error("${wire_hello()} {}", WireDecodeError.Malformed)
+    assert wire_error(wire_favorite().replace("\"value\":true", "\"value\":1"), WireDecodeError.Malformed)
+    assert wire_error(wire_favorite().replace("\"kind\":\"track\"", "\"kind\":\"podcast\""), WireDecodeError.Malformed)
+}
+
+test "wire command leaves client session fencing to the application" {
+    let data = wire_favorite().replace("\"client\":{\"session\":\"6\"", "\"client\":{\"session\":\"99\"")
+    let command = WireCommand.decode(data)?
+    assert command.client == .Some(WireClient { session: 99, generation: 3 })
+}
+
+test "wire command enforces the byte bound before decoding" {
+    let valid = wire_hello()
+    let padding = MAX_WIRE_COMMAND_BYTES - valid.len()
+    let at_limit = "${valid}${std.text.repeat(" ", padding)}"
+    assert at_limit.len() == MAX_WIRE_COMMAND_BYTES
+    assert WireCommand.decode(at_limit)?.op == .Hello
+    assert wire_error("${valid}${std.text.repeat(" ", padding + 1)}", WireDecodeError.TooLarge)
+}

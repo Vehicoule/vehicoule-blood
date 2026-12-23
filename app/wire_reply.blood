@@ -1,0 +1,344 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum ReplyRefusal {
+    StaleClient
+    StaleRevision
+    StaleLoad
+    StaleRequest
+    MissingPlaylist
+}
+
+@derive(Copy, Eq)
+pub enum ReplyErrorCode {
+    Malformed
+    UnknownField
+    UnknownOp
+    UnsupportedVersion
+    NotReady
+    DuplicateRequest
+    StaleHandle
+    NotRunning
+}
+
+@derive(std.Json)
+priv struct ReplyItem {
+    kind: str
+    id: str
+}
+
+@derive(std.Json)
+priv struct ReplyLoad {
+    session: str
+    serial: str
+}
+
+@derive(std.Json)
+priv struct ReplyFavoriteChange {
+    kind: str
+    item: ReplyItem
+}
+
+@derive(std.Json)
+priv struct ReplyPositionChange {
+    kind: str
+    load: ReplyLoad
+    @std.Json(omit_empty)
+    seek_serial: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReplySeekValue {
+    load: ReplyLoad
+    target_ms: str
+    serial: str
+}
+
+@derive(std.Json)
+priv struct ReplyFavoriteResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyFavoriteChange
+}
+
+@derive(std.Json)
+priv struct ReplyNoopResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ReplyRefusalResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    refusal: str
+}
+
+@derive(std.Json)
+priv struct ReplyErrorEnvelope {
+    v: u64
+    kind: str
+    @std.Json(omit_empty)
+    id: Option<str>
+    session: str
+    error: str
+    @std.Json(omit_empty)
+    detail: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ReplySeekResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplySeekValue
+}
+
+@derive(std.Json)
+priv struct ReplyPositionEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPositionChange
+}
+
+@derive(std.Json)
+priv struct ReplyPositionResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPositionChange
+}
+
+priv fn reply_u64(value: u64) -> str {
+    let out = ""
+    out.push_u64(value)
+    out
+}
+
+priv fn reply_item(item: vehicoule.Item) -> ReplyItem {
+    match item {
+        .Track { recording } => ReplyItem { kind: "track", id: reply_u64(recording.id) }
+        .Album { id } => ReplyItem { kind: "album", id: reply_u64(id) }
+        .Video { cut } => ReplyItem { kind: "video", id: reply_u64(cut.id) }
+        .Book { edition } => ReplyItem { kind: "book", id: reply_u64(edition.id) }
+    }
+}
+
+priv fn reply_load(session: u64, serial: u64) -> ReplyLoad {
+    ReplyLoad { session: reply_u64(session), serial: reply_u64(serial) }
+}
+
+priv fn reply_position_change(load_session: u64, load_serial: u64, seek_serial: Option<u64>) -> ReplyPositionChange {
+    let wire_seek_serial: Option<str> = match seek_serial {
+        .Some(value) => .Some(reply_u64(value))
+        .None => .None
+    }
+    ReplyPositionChange {
+        kind: "position",
+        load: reply_load(load_session, load_serial),
+        seek_serial: wire_seek_serial
+    }
+}
+
+priv fn reply_noop(id: u64, session: u64) -> str {
+    std.json.encode(ReplyNoopResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: .None
+    })
+}
+
+priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
+    match refusal {
+        .StaleClient => "stale_client"
+        .StaleRevision => "stale_revision"
+        .StaleLoad => "stale_load"
+        .StaleRequest => "stale_request"
+        .MissingPlaylist => "missing_playlist"
+    }
+}
+
+priv fn reply_error_code(error: ReplyErrorCode) -> str {
+    match error {
+        .Malformed => "malformed"
+        .UnknownField => "unknown_field"
+        .UnknownOp => "unknown_op"
+        .UnsupportedVersion => "unsupported_version"
+        .NotReady => "not_ready"
+        .DuplicateRequest => "duplicate_request"
+        .StaleHandle => "stale_handle"
+        .NotRunning => "not_running"
+    }
+}
+
+pub fn wire_favorite_changed(id: u64, session: u64, item: vehicoule.Item) -> str {
+    std.json.encode(ReplyFavoriteResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: ReplyFavoriteChange { kind: "favorite", item: reply_item(item) }
+    })
+}
+
+pub fn wire_favorite_noop(id: u64, session: u64) -> str {
+    reply_noop(id, session)
+}
+
+pub fn wire_position_noop(id: u64, session: u64) -> str {
+    reply_noop(id, session)
+}
+
+pub fn wire_refused(id: u64, session: u64, refusal: ReplyRefusal) -> str {
+    std.json.encode(ReplyRefusalResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "refused",
+        refusal: reply_refusal_code(refusal)
+    })
+}
+
+pub fn wire_protocol_error(id: Option<u64>, session: u64, error: ReplyErrorCode, move detail: Option<std.json.Value>) -> str {
+    let wire_id: Option<str> = match id {
+        .Some(value) => .Some(reply_u64(value))
+        .None => .None
+    }
+    std.json.encode(ReplyErrorEnvelope {
+        v: 1,
+        kind: "error",
+        id: wire_id,
+        session: reply_u64(session),
+        error: reply_error_code(error),
+        detail: move detail
+    })
+}
+
+pub fn wire_seek_accepted(id: u64, session: u64, load_session: u64, load_serial: u64, target_ms: u64, seek_serial: u64) -> str {
+    std.json.encode(ReplySeekResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: .None,
+        value: ReplySeekValue {
+            load: reply_load(load_session, load_serial),
+            target_ms: reply_u64(target_ms),
+            serial: reply_u64(seek_serial)
+        }
+    })
+}
+
+pub fn wire_position_event(session: u64, seq: u64, load_session: u64, load_serial: u64, seek_serial: u64) -> str {
+    std.json.encode(ReplyPositionEvent {
+        v: 1,
+        kind: "event",
+        session: reply_u64(session),
+        seq: reply_u64(seq),
+        change: reply_position_change(load_session, load_serial, .Some(seek_serial))
+    })
+}
+
+pub fn wire_position_applied(id: u64, session: u64, load_session: u64, load_serial: u64) -> str {
+    std.json.encode(ReplyPositionResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: reply_position_change(load_session, load_serial, .None)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyClient {
+    session: str
+    generation: str
+}
+
+@derive(std.Json)
+priv struct ReplyActive {
+    load: ReplyLoad
+    position_ms: str
+}
+
+@derive(std.Json)
+priv struct ReplySnapshot {
+    client: ReplyClient
+    active: Option<ReplyActive>
+    playing: Option<ReplyItem>
+    favorite: bool
+}
+
+@derive(std.Json)
+priv struct ReplyAttachment {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplySnapshot
+}
+
+priv fn reply_attachment(id: u64, attachment: Attachment) -> str {
+    let session = attachment.client.session
+    let snapshot = attachment.snapshot
+    let active: Option<ReplyActive> = match snapshot.active {
+        .Some(p) => .Some(ReplyActive {
+            load: reply_load(session, p.load.serial_number()), position_ms: reply_u64(p.position_ms)
+        })
+        .None => .None
+    }
+    let playing: Option<ReplyItem> = match snapshot.playing {
+        .Some(item) => .Some(reply_item(item))
+        .None => .None
+    }
+    std.json.encode(ReplyAttachment {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplySnapshot {
+            client: ReplyClient { session: reply_u64(session), generation: reply_u64(attachment.client.generation) },
+            active: move active, playing: move playing, favorite: snapshot.favorite
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyFavoriteEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyFavoriteChange
+}
+
+priv fn reply_favorite_event(session: u64, seq: u64, item: vehicoule.Item) -> str {
+    std.json.encode(ReplyFavoriteEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: ReplyFavoriteChange { kind: "favorite", item: reply_item(item) }
+    })
+}

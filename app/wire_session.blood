@@ -1,0 +1,99 @@
+namespace app
+
+/// One command stream and one host-owned application per session.
+pub struct WireSession {
+    pub model: Application
+    priv ready: bool
+    priv last: Option<u64>
+    priv seq: u64
+}
+
+pub fn WireSession.new(move model: Application) -> WireSession {
+    WireSession { model: move model, ready: false, last: .None, seq: 0 }
+}
+
+priv fn command_id(data: str) -> u64 fails { std.json.Bad, WireDecodeError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(data))
+    let .Some(root) = c.next_doc()? else { fail WireDecodeError.Malformed }
+    wire_u64(wire_required(root, "id")?)?
+}
+
+priv fn wire_domain_item(item: WireItem) -> vehicoule.Item {
+    match item {
+        .Track(id) => .Track(vehicoule.Recording { id })
+        .Album(id) => .Album(id)
+        .Video(id) => .Video(vehicoule.Cut { id })
+        .Book(id) => .Book(vehicoule.Edition { id })
+    }
+}
+
+/// Return the reply first, followed by any immediate change notification.
+pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
+    let s = w.model.sessions.session_id()
+    let cmd = WireCommand.decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if cmd.op == .Hello {
+        w.ready = true
+        return [reply_noop(id, s)]
+    }
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    if cmd.op == .Attach {
+        let a = w.model.attach() catch { AttachmentExhausted { .. } => return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+        return [reply_attachment(id, a)]
+    }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    if cmd.op is .FavoriteSet(args) {
+        let item = wire_domain_item(args.item)
+        if w.model.set_favorite(item, args.value) == .None { return [reply_noop(id, s)] }
+        w.seq += 1
+        return [wire_favorite_changed(id, s, item), reply_favorite_event(s, w.seq, item)]
+    }
+    let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+    let serial = p.load.serial_number()
+    let current = WireLoad { session: s, serial }
+    if cmd.op is .Seek(args) {
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(token) = w.model.seek(p.load, args.target_ms) else { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+        return [wire_seek_accepted(id, s, s, serial, args.target_ms, token.serial)]
+    }
+    let .Position(sample) = cmd.op else { return [wire_protocol_error(.Some(id), s, .UnknownOp, .None)] }
+    if sample.load != current { return [wire_refused(id, s, .StaleLoad)] }
+    let change = if sample.seek_serial is .Some(tag) {
+        let .Some(token) = w.model.confirmed else { return [reply_noop(id, s)] }
+        if token.serial != tag { return [reply_noop(id, s)] }
+        w.model.position_after_seek(token, sample.ms)
+    } else { w.model.position(p.load, sample.ms) }
+    if change == .None { return [reply_noop(id, s)] }
+    w.seq += 1
+    let event = std.json.encode(ReplyPositionEvent {
+        v: 1, kind: "event", session: reply_u64(s), seq: reply_u64(w.seq),
+        change: reply_position_change(s, serial, .None)
+    })
+    [wire_position_applied(id, s, s, serial), move event]
+}
+
+pub fn WireSession.confirm(mut w: WireSession, token: Seek, actual_ms: u64) -> Option<str> {
+    if w.seq == std.u64.MAX || !w.model.finish_seek(token, .Some(actual_ms)) { return .None }
+    w.seq += 1
+    let s = w.model.sessions.session_id()
+    .Some(wire_position_event(s, w.seq, s, token.load.serial_number(), token.serial))
+}
