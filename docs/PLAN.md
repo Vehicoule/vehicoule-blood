@@ -30,11 +30,11 @@ Offscreen Metal passed pixel checks for repeated uploads and a nine-frame H.264 
 
 The optional Android bridge exposed three localized buttons and chapter text to the emulator. A test accessibility click changed the language. Verify TalkBack, system font scaling, surface recreation and touch on hardware before choosing the Android host. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
-### Next steps
+### M2 stages
 
 | Stage | Outcome |
 | --- | --- |
-| M2.0b · Blood upgrade trial | Run the same probes on an isolated upstream revision. Record which Android workarounds can be removed before changing the pin. |
+| M2.0b · Blood upgrade trial | Complete. [Upstream trial](../probes/render/README.md#upstream-trial) confirmed automatic text wrapping. Keep 0.0.19 until a release or a blocking issue warrants a migration. |
 | M2.1 · Application boundary | Test a library action without a renderer and retain session state across view recreation. |
 | M2.2 · Art direction | Compare mobile and desktop layouts in Zinc and Graphite. Agree on a direction before building the screen. |
 | M2.3 · Components | Build the [Blood controls](UI.md#blood-components) the first screen needs. Verify input, labels and focus. |
