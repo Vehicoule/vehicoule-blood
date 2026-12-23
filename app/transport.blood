@@ -1,5 +1,12 @@
 namespace app
 
+priv fn Application.retire_backend(mut app: Application) {
+    app.pending = .None
+    app.confirmed = .None
+    app.video = .None
+    app.lyrics = .None
+}
+
 pub fn Application.queue(app: Application) -> [vehicoule.Entry] from { app } {
     app.sessions.queue()
 }
@@ -18,7 +25,7 @@ pub fn Application.move_queued(mut app: Application, entry: vehicoule.Entry, bef
 
 pub fn Application.remove_queued(mut app: Application, entry: vehicoule.Entry) -> bool {
     if !app.sessions.remove_entry(entry) { return false }
-    if app.active().is_none() { app.pending = .None }
+    if app.active().is_none() { app.retire_backend() }
     true
 }
 
@@ -38,7 +45,7 @@ pub fn Application.selected(app: Application) -> Option<vehicoule.Entry> { app.s
 
 pub fn Application.play_music(mut app: Application, entry: vehicoule.Entry) -> Option<vehicoule.Playback> {
     let .Some(playback) = app.sessions.play_music(entry) else { return .None }
-    app.pending = .None
+    app.retire_backend()
     .Some(playback)
 }
 
@@ -46,14 +53,16 @@ pub fn Application.play_music(mut app: Application, entry: vehicoule.Entry) -> O
 pub fn Application.pause(mut app: Application, load: vehicoule.Load) -> bool {
     let .Some(current) = app.active() else { return false }
     if current.load != load { return false }
-    app.pending = .None
+    app.retire_backend()
     app.sessions.pause()
     true
 }
 
 pub fn Application.ended(mut app: Application, load: vehicoule.Load) -> vehicoule.EndResult {
     let result = app.sessions.ended(load)
-    if result != .Ignored { app.pending = .None }
+    if result != .Ignored {
+        app.retire_backend()
+    }
     result
 }
 
@@ -100,7 +109,8 @@ pub fn Application.position_after_seek(mut app: Application, request: Seek, ms: 
 
 pub fn Application.play_video(mut app: Application, cut: vehicoule.Cut) -> Option<vehicoule.Playback> {
     let .Some(playback) = app.sessions.play_video(cut) else { return .None }
-    app.pending = .None
+    app.retire_backend()
+    app.video = .Some(vehicoule.VideoTracks.new(playback.load, cut))
     .Some(playback)
 }
 

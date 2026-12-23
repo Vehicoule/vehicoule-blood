@@ -1,0 +1,233 @@
+namespace app
+
+// Tests for the manual next/previous commands in navigation.blood. Every
+// command carries the load the caller believes is playing: stale or foreign
+// loads, video playback and queue boundaries change nothing, including any
+// pending seek. Successful skips delegate to play_music for a fresh load.
+
+// Copy the effective order into an owned vector so the app can be edited next.
+priv fn queue_entries(app: Application) -> Vec<vehicoule.Entry> {
+    let out: Vec<vehicoule.Entry> = []
+    for e in app.queue() { out.push(e) }
+    out
+}
+
+test "manual skips walk occurrences in order, duplicates included" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(41))
+    let song = vehicoule.Recording { id: 4 }
+    let a = app.enqueue(song)?
+    let b = app.enqueue(song)?
+    let c = app.enqueue(song)?
+    assert a != b && b != c && a != c
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+    let _ = app.position(first.load, 500)
+
+    // Each occurrence is a distinct step even for the same recording.
+    let .Some(second) = app.next(first.load) else { fail NotFound {} }
+    assert second.playing == .Music(b) && second.load != first.load && second.position_ms == 0
+    assert app.queued_track(b) == .Some(song)
+    let .Some(third) = app.next(second.load) else { fail NotFound {} }
+    assert third.playing == .Music(c) && third.position_ms == 0
+
+    // Repeat is off: the last occurrence is a boundary that changes nothing.
+    assert app.next(third.load).is_none()
+    assert app.active() == .Some(third)
+    assert app.selected() == .Some(c)
+
+    // Previous walks back the same occurrences.
+    let .Some(back) = app.previous(third.load) else { fail NotFound {} }
+    assert back.playing == .Music(b)
+    let .Some(start) = app.previous(back.load) else { fail NotFound {} }
+    assert start.playing == .Music(a) && start.position_ms == 0
+    assert app.previous(start.load).is_none()
+    assert app.active() == .Some(start)
+}
+
+test "repeat one rests manual skips while repeat all wraps both directions" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(42))
+    let a = app.enqueue(vehicoule.Recording { id: 1 })?
+    let b = app.enqueue(vehicoule.Recording { id: 2 })?
+    assert app.set_repeat(.One)
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+
+    // Repeat one never restarts on a manual skip; it moves or stops.
+    let .Some(second) = app.next(first.load) else { fail NotFound {} }
+    assert second.playing == .Music(b)
+    assert app.next(second.load).is_none()
+    assert app.active() == .Some(second)
+    let .Some(back) = app.previous(second.load) else { fail NotFound {} }
+    assert back.playing == .Music(a)
+    assert app.previous(back.load).is_none()
+    assert app.active() == .Some(back)
+
+    // Repeat all wraps in both directions with fresh loads.
+    assert app.set_repeat(.All)
+    let .Some(wrapped) = app.previous(back.load) else { fail NotFound {} }
+    assert wrapped.playing == .Music(b) && wrapped.load != back.load
+    let .Some(forward) = app.next(wrapped.load) else { fail NotFound {} }
+    assert forward.playing == .Music(a) && forward.load != wrapped.load
+
+    // Natural ends still honor repeat one, unlike manual skips.
+    assert app.set_repeat(.One)
+    let .Some(last) = app.next(forward.load) else { fail NotFound {} }
+    assert last.playing == .Music(b)
+    assert app.next(last.load).is_none()
+    let .Advanced(replay) = app.ended(last.load) else { fail NotFound {} }
+    assert replay.playing == .Music(b) && replay.load != last.load
+}
+
+test "stale and foreign loads leave playback and pending seek unchanged" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(43))
+    let a = app.enqueue(vehicoule.Recording { id: 1 })?
+    let b = app.enqueue(vehicoule.Recording { id: 2 })?
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+    let .Some(current) = app.play_music(b) else { fail NotFound {} }
+    let .Some(request) = app.seek(current.load, 400) else { fail NotFound {} }
+
+    // The superseded load cannot skip, in either direction.
+    assert app.next(first.load).is_none()
+    assert app.previous(first.load).is_none()
+    assert app.active() == .Some(current)
+    assert app.pending_seek() == .Some(request)
+    assert app.selected() == .Some(b)
+
+    // A load from another session is foreign here.
+    let other = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(99))
+    let foreign_entry = other.enqueue(vehicoule.Recording { id: 7 })?
+    let .Some(foreign) = other.play_music(foreign_entry) else { fail NotFound {} }
+    assert app.next(foreign.load).is_none()
+    assert app.previous(foreign.load).is_none()
+    assert app.active() == .Some(current)
+    assert app.pending_seek() == .Some(request)
+
+    // A paused load is retired too; pausing retires the pending seek.
+    assert app.pause(current.load)
+    assert app.next(current.load).is_none()
+    assert app.previous(current.load).is_none()
+    assert app.active().is_none()
+    assert app.selected() == .Some(b)
+    assert app.pending_seek().is_none()
+
+    // A load retired by natural advancement cannot skip the new playback.
+    assert app.set_repeat(.All)
+    let .Some(resumed) = app.play_music(a) else { fail NotFound {} }
+    let .Advanced(advanced) = app.ended(resumed.load) else { fail NotFound {} }
+    assert advanced.playing == .Music(b)
+    assert app.next(resumed.load).is_none()
+    assert app.previous(resumed.load).is_none()
+    assert app.active() == .Some(advanced)
+}
+
+test "boundary skips leave playback and pending seek unchanged" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(44))
+    let only = app.enqueue(vehicoule.Recording { id: 3 })?
+    let .Some(playing) = app.play_music(only) else { fail NotFound {} }
+    let _ = app.position(playing.load, 250)
+    let .Some(request) = app.seek(playing.load, 800) else { fail NotFound {} }
+
+    // A single-occurrence queue with repeat off borders on both sides.
+    assert app.next(playing.load).is_none()
+    assert app.previous(playing.load).is_none()
+    let .Some(still) = app.active() else { fail NotFound {} }
+    assert still.load == playing.load && still.position_ms == 250
+    assert app.pending_seek() == .Some(request)
+    assert app.selected() == .Some(only)
+
+    // The untouched request still resolves on the same load.
+    assert app.finish_seek(request, .Some(800))
+    assert app.pending_seek().is_none()
+
+    // Repeat all wraps to the same occurrence with a fresh load; the
+    // delegated play_music retires the pending seek.
+    assert app.set_repeat(.All)
+    let .Some(late) = app.seek(playing.load, 900) else { fail NotFound {} }
+    let .Some(wrapped) = app.next(playing.load) else { fail NotFound {} }
+    assert wrapped.playing == .Music(only) && wrapped.load != playing.load
+    assert wrapped.position_ms == 800
+    assert app.pending_seek().is_none()
+    assert !app.finish_seek(late, .Some(900))
+}
+
+test "manual skips follow the effective shuffled order" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(45))
+    let a = app.enqueue(vehicoule.Recording { id: 1 })?
+    let _ = app.enqueue(vehicoule.Recording { id: 2 })?
+    let _ = app.enqueue(vehicoule.Recording { id: 3 })?
+    let _ = app.enqueue(vehicoule.Recording { id: 4 })?
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+    assert app.set_shuffle(true, 7)
+
+    // The selected occurrence stays first; skips walk the shuffled order.
+    let effective = queue_entries(app)
+    assert effective.len() == 4 && effective[0] == a
+    let .Some(second) = app.next(first.load) else { fail NotFound {} }
+    assert second.playing == .Music(effective[1]) && second.load != first.load
+    let .Some(third) = app.next(second.load) else { fail NotFound {} }
+    assert third.playing == .Music(effective[2])
+    let .Some(fourth) = app.next(third.load) else { fail NotFound {} }
+    assert fourth.playing == .Music(effective[3])
+    assert app.next(fourth.load).is_none()
+    let .Some(back) = app.previous(fourth.load) else { fail NotFound {} }
+    assert back.playing == .Music(effective[2])
+
+    // Removals while shuffled update the effective order that skips walk.
+    assert app.remove_queued(effective[1])
+    let reduced = queue_entries(app)
+    assert reduced.len() == 3 && reduced[0] == a
+    assert reduced[1] == effective[2] && reduced[2] == effective[3]
+    let .Some(skipped) = app.next(back.load) else { fail NotFound {} }
+    assert skipped.playing == .Music(effective[3])
+
+    // Disabling shuffle restores the canonical order for skips.
+    assert app.set_shuffle(false, 0)
+    let canonical = queue_entries(app)
+    assert canonical.len() == 3 && canonical[0] == a
+    let .Some(restarted) = app.play_music(a) else { fail NotFound {} }
+    let .Some(step1) = app.next(restarted.load) else { fail NotFound {} }
+    assert step1.playing == .Music(canonical[1])
+    let .Some(step2) = app.next(step1.load) else { fail NotFound {} }
+    assert step2.playing == .Music(canonical[2])
+    assert app.next(step2.load).is_none()
+    let .Some(stepback) = app.previous(step2.load) else { fail NotFound {} }
+    assert stepback.playing == .Music(canonical[1])
+}
+
+test "video playback and queue removal leave manual skips inert" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(46))
+    let a = app.enqueue(vehicoule.Recording { id: 1 })?
+    let b = app.enqueue(vehicoule.Recording { id: 2 })?
+    let .Some(music) = app.play_music(a) else { fail NotFound {} }
+    let _ = app.position(music.load, 300)
+    let .Some(video) = app.play_video(vehicoule.Cut { id: 9 }) else { fail NotFound {} }
+
+    // Skips target active music only; video ignores them in both directions.
+    assert app.next(video.load).is_none()
+    assert app.previous(video.load).is_none()
+    assert app.active() == .Some(video)
+    assert app.selected() == .Some(a)
+    assert app.sessions_view().music_ms() == 300
+    assert app.next(music.load).is_none()
+
+    // Finishing video never resumes music, so skips stay inert afterwards.
+    assert app.ended(video.load) == .Stopped
+    assert app.active().is_none()
+    assert app.next(video.load).is_none()
+    assert app.selected() == .Some(a)
+
+    // Removal drops exactly one occurrence from the order skips walk.
+    let c = app.enqueue(vehicoule.Recording { id: 3 })?
+    let .Some(playing) = app.play_music(b) else { fail NotFound {} }
+    assert app.remove_queued(a)
+    let remaining = queue_entries(app)
+    assert remaining.len() == 2 && remaining[0] == b && remaining[1] == c
+    assert app.previous(playing.load).is_none()
+    let .Some(forward) = app.next(playing.load) else { fail NotFound {} }
+    assert forward.playing == .Music(c)
+
+    // Removing the active occurrence retires its load and the selection.
+    assert app.remove_queued(c)
+    assert app.active().is_none()
+    assert app.selected().is_none()
+    assert app.next(forward.load).is_none()
+    assert app.previous(forward.load).is_none()
+}

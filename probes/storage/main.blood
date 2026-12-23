@@ -34,6 +34,16 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
             storage.save(path, state.library, state.sessions)?
         }
         "restore" | "updated" => check_state(path, mode == "updated")?
+        "migrate" => migrate_library(path)?
+        "migrated" => {
+            let state = storage.load(path, 9)?
+            let .Some(mark) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 7 }) else { fail bsqlite.Error.Corrupt }
+            let edition = vehicoule.Edition { id: 9 }
+            let place: vehicoule.BookmarkLocation = .Page { layout: vehicoule.Layout { edition, id: 8 }, page: 17 }
+            if mark.name != "Map" || mark.location != place { fail bsqlite.Error.Corrupt }
+            if state.library.items().len() != 1 || state.library.items()[0] != .Book(edition) { fail bsqlite.Error.Corrupt }
+            if state.sessions.encode() != initial_state()?.sessions.encode() { fail bsqlite.Error.Corrupt }
+        }
         "first" => {
             let db = bsqlite.Database.open_rw(path)?
             defer bsqlite.Database.close(move db)

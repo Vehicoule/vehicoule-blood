@@ -1,0 +1,155 @@
+namespace vehicoule
+
+priv fn expect_ids(b: Bookmarks, expected: [BookmarkId]) {
+    let ids = b.ids()
+    assert ids.len() == expected.len()
+    for i in 0..expected.len() { assert ids[i] == expected[i] }
+}
+
+priv fn expect_name(b: Bookmarks, id: BookmarkId, name: str) fails { NotFound } {
+    let .Some(bookmark) = b.get(id) else { fail NotFound {} }
+    assert bookmark.name == name
+}
+
+priv fn expect_location(b: Bookmarks, id: BookmarkId, location: BookmarkLocation) fails { NotFound } {
+    let .Some(bookmark) = b.get(id) else { fail NotFound {} }
+    assert bookmark.location == location
+}
+
+test "add stores named bookmarks and lists IDs in insertion order" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let first = BookmarkId { id: 1 }
+    let second = BookmarkId { id: 2 }
+    let third = BookmarkId { id: 3 }
+    assert b.add(first, "Intro", .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })
+    assert b.add(second, "Cover", .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })
+    assert b.add(third, "  Appendix  ", .Passage { edition: Edition { id: 8 }, passage: Passage { section: 0, offset: 0 } })
+    assert b.len() == 3
+    expect_ids(b, [first, second, third])
+    expect_name(b, first, "Intro")?
+    expect_name(b, third, "Appendix")?
+    expect_location(b, first, .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })?
+    expect_location(b, second, .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })?
+}
+
+test "blank names are rejected without changing state" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let id = BookmarkId { id: 1 }
+    assert !b.add(id, "", .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })
+    assert !b.add(id, "   ", .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })
+    assert b.len() == 0
+    expect_ids(b, [])
+    assert b.add(id, "Kept", .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })
+    assert !b.rename(id, "")
+    assert !b.rename(id, "   ")
+    expect_name(b, id, "Kept")?
+    expect_ids(b, [id])
+}
+
+test "a duplicate ID is rejected and keeps the original bookmark" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let id = BookmarkId { id: 1 }
+    let other = BookmarkId { id: 2 }
+    assert b.add(id, "First", .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })
+    assert !b.add(id, "Second", .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })
+    assert b.len() == 1
+    expect_name(b, id, "First")?
+    expect_location(b, id, .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })?
+    expect_ids(b, [id])
+    assert b.add(other, "Second", .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })
+    assert b.len() == 2
+    expect_ids(b, [id, other])
+}
+
+test "rename updates the name in place and repeating it is a no-op" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let first = BookmarkId { id: 1 }
+    let second = BookmarkId { id: 2 }
+    let third = BookmarkId { id: 3 }
+    assert b.add(first, "One", .Passage { edition: edition, passage: Passage { section: 1, offset: 0 } })
+    assert b.add(second, "Two", .Passage { edition: edition, passage: Passage { section: 2, offset: 0 } })
+    assert b.add(third, "Three", .Passage { edition: edition, passage: Passage { section: 3, offset: 0 } })
+    assert b.rename(second, "Second")
+    expect_name(b, second, "Second")?
+    expect_location(b, second, .Passage { edition: edition, passage: Passage { section: 2, offset: 0 } })?
+    expect_ids(b, [first, second, third])
+    assert !b.rename(second, "Second")
+    assert !b.rename(second, "  Second  ")
+    assert !b.rename(BookmarkId { id: 99 }, "Ghost")
+    assert b.len() == 3
+    expect_name(b, second, "Second")?
+    expect_ids(b, [first, second, third])
+}
+
+test "remove is idempotent and keeps the relative order of the rest" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let first = BookmarkId { id: 1 }
+    let second = BookmarkId { id: 2 }
+    let third = BookmarkId { id: 3 }
+    assert b.add(first, "One", .Passage { edition: edition, passage: Passage { section: 1, offset: 0 } })
+    assert b.add(second, "Two", .Passage { edition: edition, passage: Passage { section: 2, offset: 0 } })
+    assert b.add(third, "Three", .Passage { edition: edition, passage: Passage { section: 3, offset: 0 } })
+    assert b.remove(second)
+    assert b.len() == 2
+    assert b.get(second).is_none()
+    expect_ids(b, [first, third])
+    assert !b.remove(second)
+    assert !b.remove(BookmarkId { id: 99 })
+    assert b.len() == 2
+    expect_ids(b, [first, third])
+    assert b.add(second, "Two again", .Passage { edition: edition, passage: Passage { section: 2, offset: 0 } })
+    expect_ids(b, [first, third, second])
+}
+
+test "bookmarks at the same location stay independent" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 7 }
+    let shared = Passage { section: 4, offset: 8 }
+    let layout = Layout { edition: edition, id: 40 }
+    let first = BookmarkId { id: 1 }
+    let second = BookmarkId { id: 2 }
+    let third = BookmarkId { id: 3 }
+    let fourth = BookmarkId { id: 4 }
+    assert b.add(first, "A", .Passage { edition: edition, passage: shared })
+    assert b.add(second, "B", .Passage { edition: edition, passage: shared })
+    assert b.add(third, "P1", .Page { layout: layout, page: 5 })
+    assert b.add(fourth, "P2", .Page { layout: layout, page: 5 })
+    assert b.len() == 4
+    assert b.rename(first, "A renamed")
+    expect_name(b, first, "A renamed")?
+    expect_name(b, second, "B")?
+    expect_location(b, first, .Passage { edition: edition, passage: shared })?
+    expect_location(b, second, .Passage { edition: edition, passage: shared })?
+    assert b.remove(first)
+    assert b.remove(third)
+    assert b.len() == 2
+    expect_name(b, second, "B")?
+    expect_name(b, fourth, "P2")?
+    expect_location(b, second, .Passage { edition: edition, passage: shared })?
+    expect_location(b, fourth, .Page { layout: layout, page: 5 })?
+    expect_ids(b, [second, fourth])
+}
+
+test "passage and page locations keep edition and layout distinct" {
+    let b = Bookmarks.new()
+    let edition = Edition { id: 9 }
+    let other = Edition { id: 10 }
+    let reflow = BookmarkId { id: 1 }
+    let fixed = BookmarkId { id: 2 }
+    let translated = BookmarkId { id: 3 }
+    assert b.add(reflow, "Reflow", .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })
+    assert b.add(fixed, "Fixed", .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })
+    assert b.add(translated, "Translation", .Passage { edition: other, passage: Passage { section: 1, offset: 2 } })
+    expect_location(b, reflow, .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } })?
+    expect_location(b, fixed, .Page { layout: Layout { edition: edition, id: 40 }, page: 5 })?
+    expect_location(b, translated, .Passage { edition: other, passage: Passage { section: 1, offset: 2 } })?
+    let .Some(fixed_bookmark) = b.get(fixed) else { fail NotFound {} }
+    assert fixed_bookmark.location != .Page { layout: Layout { edition: other, id: 40 }, page: 5 }
+    assert fixed_bookmark.location != .Page { layout: Layout { edition: edition, id: 41 }, page: 5 }
+    assert fixed_bookmark.location != .Passage { edition: edition, passage: Passage { section: 1, offset: 2 } }
+}

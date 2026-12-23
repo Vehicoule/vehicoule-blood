@@ -1,0 +1,179 @@
+namespace vehicoule
+
+test "a fresh model scopes one load and cut and offers no tracks" {
+    let load = Load { session: 1, serial: 1 }
+    let cut = Cut { id: 7 }
+    let vt = VideoTracks.new(load, cut)
+    assert vt.load() == load
+    assert vt.cut() == cut
+    assert vt.audio_tracks().is_empty()
+    assert vt.subtitle_tracks().is_empty()
+    assert vt.audio_selection().is_none()
+    assert vt.subtitle_selection().is_none()
+    assert !vt.select_audio(load, AudioTrack { id: 1 })
+    assert !vt.select_subtitle(load, .Some(SubtitleTrack { id: 1 }))
+    assert !vt.select_subtitle(load, .None)
+}
+
+test "refresh offers tracks and selection picks among them" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let commentary = AudioTrack { id: 1 }
+    let original = AudioTrack { id: 2 }
+    let english = SubtitleTrack { id: 1 }
+    let french = SubtitleTrack { id: 2 }
+    assert vt.refresh(load, [commentary, original], [english, french])
+    assert vt.audio_tracks().len() == 2
+    assert vt.audio_tracks()[0] == commentary
+    assert vt.audio_tracks()[1] == original
+    assert vt.subtitle_tracks().len() == 2
+    assert vt.subtitle_tracks()[0] == english
+    assert vt.subtitle_tracks()[1] == french
+    assert vt.audio_selection().is_none()
+    assert vt.subtitle_selection().is_none()
+    assert vt.select_audio(load, original)
+    assert vt.audio_selection() == .Some(original)
+    assert vt.select_subtitle(load, .Some(french))
+    assert vt.subtitle_selection() == .Some(french)
+    assert !vt.select_audio(load, original)
+    assert !vt.select_subtitle(load, .Some(french))
+}
+
+test "a load without subtitles keeps them off and rejects subtitle tracks" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let track = AudioTrack { id: 1 }
+    assert vt.refresh(load, [track], [])
+    assert vt.subtitle_tracks().is_empty()
+    assert !vt.select_subtitle(load, .Some(SubtitleTrack { id: 1 }))
+    assert !vt.select_subtitle(load, .None)
+    assert vt.subtitle_selection().is_none()
+    assert vt.select_audio(load, track)
+    assert vt.audio_selection() == .Some(track)
+}
+
+test "selecting a track the load does not offer changes nothing" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let offered = AudioTrack { id: 1 }
+    assert vt.refresh(load, [offered], [SubtitleTrack { id: 1 }])
+    assert !vt.select_audio(load, AudioTrack { id: 2 })
+    assert vt.audio_selection().is_none()
+    assert !vt.select_subtitle(load, .Some(SubtitleTrack { id: 2 }))
+    assert vt.subtitle_selection().is_none()
+    assert vt.select_audio(load, offered)
+    assert !vt.select_audio(load, AudioTrack { id: 2 })
+    assert vt.audio_selection() == .Some(offered)
+    assert vt.audio_tracks().len() == 1
+    assert vt.subtitle_tracks().len() == 1
+}
+
+test "duplicate track IDs within a kind keep their first occurrence" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let first = AudioTrack { id: 1 }
+    let second = AudioTrack { id: 2 }
+    let sub = SubtitleTrack { id: 1 }
+    assert vt.refresh(load, [first, second, first, second], [sub, sub])
+    assert vt.audio_tracks().len() == 2
+    assert vt.audio_tracks()[0] == first
+    assert vt.audio_tracks()[1] == second
+    assert vt.subtitle_tracks().len() == 1
+    assert vt.subtitle_tracks()[0] == sub
+    // The same ID in the other kind is a different track.
+    assert vt.select_audio(load, first)
+    assert vt.select_subtitle(load, .Some(sub))
+    assert vt.audio_selection() == .Some(first)
+    assert vt.subtitle_selection() == .Some(sub)
+}
+
+test "operations tagged with a stale load change nothing" {
+    let load = Load { session: 1, serial: 1 }
+    let newer = Load { session: 1, serial: 2 }
+    let other_session = Load { session: 2, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let track = AudioTrack { id: 1 }
+    let sub = SubtitleTrack { id: 1 }
+    assert vt.refresh(load, [track], [sub])
+    assert vt.select_audio(load, track)
+    assert vt.select_subtitle(load, .Some(sub))
+    assert !vt.refresh(newer, [], [])
+    assert !vt.refresh(other_session, [AudioTrack { id: 9 }], [])
+    assert !vt.select_audio(newer, AudioTrack { id: 2 })
+    assert !vt.select_audio(other_session, track)
+    assert !vt.select_subtitle(newer, .None)
+    assert !vt.select_subtitle(other_session, .Some(SubtitleTrack { id: 9 }))
+    assert vt.load() == load
+    assert vt.audio_tracks().len() == 1
+    assert vt.audio_tracks()[0] == track
+    assert vt.subtitle_tracks().len() == 1
+    assert vt.subtitle_tracks()[0] == sub
+    assert vt.audio_selection() == .Some(track)
+    assert vt.subtitle_selection() == .Some(sub)
+}
+
+test "refresh keeps a surviving selection and resets a missing one" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let original = AudioTrack { id: 1 }
+    let commentary = AudioTrack { id: 2 }
+    let english = SubtitleTrack { id: 1 }
+    let french = SubtitleTrack { id: 2 }
+    assert vt.refresh(load, [original, commentary], [english, french])
+    assert vt.select_audio(load, commentary)
+    assert vt.select_subtitle(load, .Some(french))
+    assert vt.refresh(load, [commentary, original], [french, english])
+    assert vt.audio_selection() == .Some(commentary)
+    assert vt.subtitle_selection() == .Some(french)
+    assert vt.audio_tracks()[0] == commentary
+    assert vt.subtitle_tracks()[0] == french
+    assert vt.refresh(load, [original], [english])
+    assert vt.audio_selection().is_none()
+    assert vt.subtitle_selection().is_none()
+    assert vt.audio_tracks().len() == 1
+    assert vt.subtitle_tracks().len() == 1
+    assert vt.select_audio(load, original)
+    assert vt.select_subtitle(load, .Some(english))
+    assert vt.audio_selection() == .Some(original)
+    assert vt.subtitle_selection() == .Some(english)
+}
+
+test "subtitles turn off explicitly and back on" {
+    let load = Load { session: 1, serial: 1 }
+    let vt = VideoTracks.new(load, Cut { id: 7 })
+    let sub = SubtitleTrack { id: 1 }
+    assert vt.refresh(load, [AudioTrack { id: 1 }], [sub])
+    assert !vt.select_subtitle(load, .None)
+    assert vt.select_subtitle(load, .Some(sub))
+    assert vt.subtitle_selection() == .Some(sub)
+    assert vt.select_subtitle(load, .None)
+    assert vt.subtitle_selection().is_none()
+    assert !vt.select_subtitle(load, .None)
+    assert vt.select_subtitle(load, .Some(sub))
+    assert vt.subtitle_selection() == .Some(sub)
+}
+
+test "two loads and two cuts keep independent selections" {
+    let first_load = Load { session: 1, serial: 1 }
+    let second_load = Load { session: 1, serial: 2 }
+    let cut = Cut { id: 7 }
+    let a = VideoTracks.new(first_load, cut)
+    let b = VideoTracks.new(second_load, cut)
+    let track = AudioTrack { id: 1 }
+    let sub = SubtitleTrack { id: 1 }
+    assert a.refresh(first_load, [track], [sub])
+    assert b.refresh(second_load, [track], [sub])
+    assert a.select_audio(first_load, track)
+    assert a.select_subtitle(first_load, .Some(sub))
+    assert b.audio_selection().is_none()
+    assert b.subtitle_selection().is_none()
+    assert !b.select_audio(first_load, track)
+    assert !a.select_subtitle(second_load, .None)
+    assert a.subtitle_selection() == .Some(sub)
+    assert b.subtitle_selection().is_none()
+    let other_cut = VideoTracks.new(first_load, Cut { id: 8 })
+    assert other_cut.cut() == Cut { id: 8 }
+    assert other_cut.audio_tracks().is_empty()
+    assert !other_cut.select_audio(first_load, track)
+    assert a.audio_selection() == .Some(track)
+}

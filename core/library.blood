@@ -14,6 +14,7 @@ pub struct PlaylistRow {
 }
 
 pub struct Library {
+    pub bookmarks: Bookmarks
     priv serial: u64
     priv saved: Set<Item>
     priv favorites: Set<Item>
@@ -22,7 +23,7 @@ pub struct Library {
 }
 
 pub fn Library.new() -> Library {
-    Library { serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new(), playlist_names: Map.new() }
+    Library { bookmarks: Bookmarks.new(), serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new(), playlist_names: Map.new() }
 }
 
 pub fn Library.create_playlist(mut lib: Library, playlist: Playlist, move name: str) -> bool {

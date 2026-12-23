@@ -24,8 +24,30 @@ priv struct SnapshotPlaylist {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct LegacyLibrarySnapshot {
+    version: u64
+    serial: u64
+    saved: Vec<SnapshotItem>
+    favorites: Vec<SnapshotItem>
+    playlists: Vec<SnapshotPlaylist>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedBookmark {
+    id: u64
+    name: str
+    edition: u64
+    kind: str
+    anchor: u64
+    position: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LibrarySnapshot {
     version: u64
+    bookmarks: Vec<SavedBookmark>
     serial: u64
     saved: Vec<SnapshotItem>
     favorites: Vec<SnapshotItem>
@@ -75,8 +97,22 @@ pub fn Library.encode(lib: Library) -> str {
         let name: Option<str> = lib.playlist_names.lookup(p)
         playlists.push(SnapshotPlaylist { id: p.id, name: move name, rows: move rows })
     }
+    let bookmarks: Vec<SavedBookmark> = []
+    for key in lib.bookmarks.ids() {
+        let .Some(mark) = lib.bookmarks.get(key) else { continue }
+        match mark.location {
+            .Passage { edition, passage } => bookmarks.push(SavedBookmark {
+                id: key.id, name: mark.name.clone(), edition: edition.id, kind: "passage",
+                anchor: passage.section, position: passage.offset
+            })
+            .Page { layout, page } => bookmarks.push(SavedBookmark {
+                id: key.id, name: mark.name.clone(), edition: layout.edition.id, kind: "page",
+                anchor: layout.id, position: page
+            })
+        }
+    }
     std.json.encode(LibrarySnapshot {
-        version: 1,
+        version: 2, bookmarks: move bookmarks,
         serial: lib.serial,
         saved: move saved,
         favorites: move favorites,
@@ -88,8 +124,17 @@ pub fn Library.encode(lib: Library) -> str {
 /// versions, duplicate playlist or item IDs, duplicate or out-of-range entry
 /// serials, and unknown item kinds.
 pub fn Library.decode(data: str) -> Library fails { InvalidLibrarySnapshot } {
-    let snap: LibrarySnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidLibrarySnapshot {} }
-    if snap.version != 1 || snap.serial == std.u64.MAX { fail InvalidLibrarySnapshot {} }
+    let snap: LibrarySnapshot = std.json.decode(data) catch {
+        std.json.Bad { .. } => {
+            let old: LegacyLibrarySnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidLibrarySnapshot {} }
+            if old.version != 1 { fail InvalidLibrarySnapshot {} }
+            LibrarySnapshot {
+                version: 2, bookmarks: [], serial: old.serial, saved: move old.saved,
+                favorites: move old.favorites, playlists: move old.playlists
+            }
+        }
+    }
+    if snap.version != 2 || snap.serial == std.u64.MAX { fail InvalidLibrarySnapshot {} }
 
     let playlist_ids: Set<u64> = Set.new()
     let entry_serials: Set<u64> = Set.new()
@@ -116,6 +161,16 @@ pub fn Library.decode(data: str) -> Library fails { InvalidLibrarySnapshot } {
     }
 
     let lib = Library.new()
+    for mark in snap.bookmarks {
+        if mark.name.trim() != mark.name { fail InvalidLibrarySnapshot {} }
+        let edition = Edition { id: mark.edition }
+        let location: BookmarkLocation = match mark.kind {
+            "passage" => .Passage { edition, passage: Passage { section: mark.anchor, offset: mark.position } }
+            "page" => .Page { layout: Layout { edition, id: mark.anchor }, page: mark.position }
+            _ => fail InvalidLibrarySnapshot {}
+        }
+        if !lib.bookmarks.add(BookmarkId { id: mark.id }, mark.name.clone(), location) { fail InvalidLibrarySnapshot {} }
+    }
     lib.serial = snap.serial
     lib.saved = move saved_items
     lib.favorites = move favorite_items

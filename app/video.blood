@@ -1,0 +1,27 @@
+namespace app
+
+pub fn Application.video_tracks(app: Application) -> Option<view vehicoule.VideoTracks> from { app } {
+    if app.video is .Some(tracks) { return .Some(tracks) }
+    .None
+}
+
+pub fn Application.refresh_video_tracks(mut app: Application, load: vehicoule.Load, move audio: Vec<vehicoule.AudioTrack>, move subtitles: Vec<vehicoule.SubtitleTrack>) -> bool {
+    let .Some(tracks) = std.mem.take(mut app.video) else { return false }
+    let changed = tracks.refresh(load, move audio, move subtitles)
+    app.video = .Some(move tracks)
+    changed
+}
+
+pub fn Application.select_audio(mut app: Application, load: vehicoule.Load, track: vehicoule.AudioTrack) -> bool {
+    let .Some(tracks) = std.mem.take(mut app.video) else { return false }
+    let changed = tracks.select_audio(load, track)
+    app.video = .Some(move tracks)
+    changed
+}
+
+pub fn Application.select_subtitle(mut app: Application, load: vehicoule.Load, track: Option<vehicoule.SubtitleTrack>) -> bool {
+    let .Some(tracks) = std.mem.take(mut app.video) else { return false }
+    let changed = tracks.select_subtitle(load, track)
+    app.video = .Some(move tracks)
+    changed
+}

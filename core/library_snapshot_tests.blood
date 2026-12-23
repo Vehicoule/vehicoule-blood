@@ -129,8 +129,8 @@ test "snapshot decoder rejects malformed json and unsupported versions" {
     for bad in [
         "{}",
         "not json at all",
-        data.replace("\"version\":1", "\"version\":2"),
-        data.replace("\"version\":1", "\"version\":0")
+        data.replace("\"version\":2", "\"version\":3"),
+        data.replace("\"version\":2", "\"version\":0")
     ] {
         assert (try Library.decode(bad)).is_err()
     }
@@ -201,7 +201,7 @@ test "library rejects exhausted entry serials and invalid playlist names" {
         data.replace("\"Road\"", "\"\""),
         data.replace("\"Road\"", "\"   \""),
         data.replace("\"Road\"", "\" Road \""),
-        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        data.replace("\"version\":2", "\"version\":2,\"extra\":true"),
         data.replace("\"name\":", "\"extra\":42,\"name\":")
     ] {
         assert bad != data
@@ -223,4 +223,31 @@ test "entry exhaustion rejects the whole batch and keeps the final valid serial 
     let restored = Library.decode(lib.encode())?
     let .Some(rows) = restored.tracks(p) else { fail NotFound {} }
     assert rows.len() == 1
+}
+
+test "v1 upgrades without losing library data and v2 requires valid bookmarks" {
+    let legacy = "{\"version\":1,\"serial\":4,\"saved\":[{\"kind\":\"book\",\"id\":12}],\"favorites\":[],\"playlists\":[]}"
+    let library = Library.decode(legacy)?
+    assert library.bookmarks.len() == 0
+    assert (try Library.decode(legacy.replace("\"version\":1", "\"version\":2"))).is_err()
+    let edition = Edition { id: 12 }
+    let place: BookmarkLocation = .Passage { edition, passage: Passage { section: 3, offset: 75 } }
+    assert library.bookmarks.add(BookmarkId { id: 41 }, "Opening", place)
+    assert library.bookmarks.add(BookmarkId { id: 42 }, "Return", place)
+    let data = library.encode()
+    let restored = Library.decode(data)?
+    assert restored.items()[0] == .Book(edition)
+    assert restored.bookmarks.len() == 2
+    assert restored.encode() == data
+    for bad in [
+        data.replace("\"version\":2", "\"version\":1"),
+        data.replace("\"id\":42", "\"id\":41"),
+        data.replace("\"passage\"", "\"unknown\""),
+        data.replace("\"Return\"", "\" Return\""),
+        data.replace("\"Opening\"", "\"\""),
+        data.replace("\"anchor\":3", "\"anchor\":3,\"extra\":1")
+    ] {
+        assert bad != data
+        assert (try Library.decode(bad)).is_err()
+    }
 }

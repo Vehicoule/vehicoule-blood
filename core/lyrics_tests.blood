@@ -1,0 +1,236 @@
+namespace vehicoule
+
+test "empty timeline has no active line or word" {
+    let lyrics = Lyrics.new(Vec.new(), .None)
+    assert lyrics.lines().is_empty()
+    assert lyrics.language().is_none()
+    assert lyrics.line_at(0).is_none()
+    assert lyrics.line_at(std.u64.MAX).is_none()
+    assert lyrics.word_at(0).is_none()
+    let shifted = lyrics.shifted(1000)
+    assert shifted.lines().is_empty()
+    assert lyrics.lines().is_empty()
+}
+
+test "construction sorts lines stably and words stay with their line" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 1100, text: "x" })
+    words.push(LyricWord { start_ms: 1600, text: "y" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 2000, text: "b", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: move words })
+    lines.push(LyricLine { start_ms: 3000, text: "c", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    let ordered = lyrics.lines()
+    assert ordered.len() == 3
+    assert ordered[0].text == "a"
+    assert ordered[1].text == "b"
+    assert ordered[2].text == "c"
+    let .Some(w) = lyrics.word_at(1500) else { fail NotFound {} }
+    assert w.text == "x"
+}
+
+test "equal start times keep input order and the last one is active" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "first", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 1000, text: "second", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    let ordered = lyrics.lines()
+    assert ordered[0].text == "first"
+    assert ordered[1].text == "second"
+    assert lyrics.line_at(999).is_none()
+    let .Some(active) = lyrics.line_at(1000) else { fail NotFound {} }
+    assert active.text == "second"
+}
+
+test "lookup selects the last line started at or before the sample" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 2000, text: "b", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 3000, text: "c", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    assert lyrics.line_at(999).is_none()
+    let .Some(a) = lyrics.line_at(1000) else { fail NotFound {} }
+    assert a.text == "a"
+    let .Some(a_hold) = lyrics.line_at(1999) else { fail NotFound {} }
+    assert a_hold.text == "a"
+    let .Some(b) = lyrics.line_at(2000) else { fail NotFound {} }
+    assert b.text == "b"
+    let .Some(c) = lyrics.line_at(3000) else { fail NotFound {} }
+    assert c.text == "c"
+    let .Some(c_hold) = lyrics.line_at(9999) else { fail NotFound {} }
+    assert c_hold.text == "c"
+}
+
+test "word lookup stays inside the active line" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 1000, text: "hel" })
+    words.push(LyricWord { start_ms: 1500, text: "lo" })
+    let late = Vec.new<LyricWord>()
+    late.push(LyricWord { start_ms: 3500, text: "late" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "hello", words: move words })
+    lines.push(LyricLine { start_ms: 2000, text: "plain", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 3000, text: "tail", words: move late })
+    let lyrics = Lyrics.new(move lines, .None)
+    assert lyrics.word_at(999).is_none()
+    let .Some(w1) = lyrics.word_at(1000) else { fail NotFound {} }
+    assert w1.text == "hel"
+    let .Some(w2) = lyrics.word_at(1499) else { fail NotFound {} }
+    assert w2.text == "hel"
+    let .Some(w3) = lyrics.word_at(1500) else { fail NotFound {} }
+    assert w3.text == "lo"
+    let .Some(w4) = lyrics.word_at(1999) else { fail NotFound {} }
+    assert w4.text == "lo"
+    assert lyrics.word_at(2000).is_none()
+    assert lyrics.word_at(2500).is_none()
+    assert lyrics.word_at(3000).is_none()
+    let .Some(w5) = lyrics.word_at(3500) else { fail NotFound {} }
+    assert w5.text == "late"
+}
+
+test "words are sorted stably within their line" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 1600, text: "y" })
+    words.push(LyricWord { start_ms: 1100, text: "x" })
+    words.push(LyricWord { start_ms: 1100, text: "z" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: move words })
+    let lyrics = Lyrics.new(move lines, .None)
+    assert lyrics.lines()[0].words.len() == 3
+    assert lyrics.word_at(1099).is_none()
+    let .Some(w1) = lyrics.word_at(1100) else { fail NotFound {} }
+    assert w1.text == "z"
+    let .Some(w2) = lyrics.word_at(1500) else { fail NotFound {} }
+    assert w2.text == "z"
+    let .Some(w3) = lyrics.word_at(1600) else { fail NotFound {} }
+    assert w3.text == "y"
+}
+
+test "word times before their line start count as already started" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 500, text: "early" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: move words })
+    let lyrics = Lyrics.new(move lines, .None)
+    assert lyrics.word_at(999).is_none()
+    let .Some(w) = lyrics.word_at(1000) else { fail NotFound {} }
+    assert w.text == "early"
+}
+
+test "language metadata is optional and empty tags are dropped" {
+    let with_tag = Lyrics.new(Vec.new(), .Some("en"))
+    let .Some(tag) = with_tag.language() else { fail NotFound {} }
+    assert tag == "en"
+    let empty_tag = Lyrics.new(Vec.new(), .Some(""))
+    assert empty_tag.language().is_none()
+    let no_tag = Lyrics.new(Vec.new(), .None)
+    assert no_tag.language().is_none()
+}
+
+test "shifting returns a new timeline and leaves the original unchanged" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 1200, text: "x" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: move words })
+    lines.push(LyricLine { start_ms: 2000, text: "b", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .Some("fr"))
+    let shifted = lyrics.shifted(500)
+    assert shifted.line_at(1000).is_none()
+    let .Some(sa) = shifted.line_at(1500) else { fail NotFound {} }
+    assert sa.text == "a"
+    let .Some(sb) = shifted.line_at(2500) else { fail NotFound {} }
+    assert sb.text == "b"
+    assert shifted.word_at(1200).is_none()
+    let .Some(sw) = shifted.word_at(1700) else { fail NotFound {} }
+    assert sw.text == "x"
+    let .Some(tag) = shifted.language() else { fail NotFound {} }
+    assert tag == "fr"
+    let .Some(oa) = lyrics.line_at(1000) else { fail NotFound {} }
+    assert oa.text == "a"
+    let .Some(ow) = lyrics.word_at(1200) else { fail NotFound {} }
+    assert ow.text == "x"
+    let back = lyrics.shifted(-500)
+    let .Some(ba) = back.line_at(500) else { fail NotFound {} }
+    assert ba.text == "a"
+    let .Some(bb) = back.line_at(1500) else { fail NotFound {} }
+    assert bb.text == "b"
+    let .Some(bw) = back.word_at(700) else { fail NotFound {} }
+    assert bw.text == "x"
+}
+
+test "shifting saturates at zero and at the top of the range" {
+    let words = Vec.new<LyricWord>()
+    words.push(LyricWord { start_ms: 150, text: "x" })
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 100, text: "a", words: move words })
+    let lyrics = Lyrics.new(move lines, .None)
+    let down = lyrics.shifted(-250)
+    let .Some(da) = down.line_at(0) else { fail NotFound {} }
+    assert da.start_ms == 0
+    let .Some(dw) = down.word_at(0) else { fail NotFound {} }
+    assert dw.start_ms == 0
+    let top = Vec.new<LyricLine>()
+    top.push(LyricLine { start_ms: std.u64.MAX, text: "end", words: Vec.new() })
+    let high = Lyrics.new(move top, .None)
+    let up = high.shifted(std.i64.MAX)
+    let .Some(ua) = up.line_at(std.u64.MAX) else { fail NotFound {} }
+    assert ua.start_ms == std.u64.MAX
+    let near = Vec.new<LyricLine>()
+    near.push(LyricLine { start_ms: std.u64.MAX - 10, text: "near", words: Vec.new() })
+    let near_lyrics = Lyrics.new(move near, .None)
+    let capped = near_lyrics.shifted(20)
+    let .Some(ca) = capped.line_at(std.u64.MAX) else { fail NotFound {} }
+    assert ca.start_ms == std.u64.MAX
+    let low = Vec.new<LyricLine>()
+    low.push(LyricLine { start_ms: 1000, text: "a", words: Vec.new() })
+    let small = Lyrics.new(move low, .None)
+    let floor = small.shifted(std.i64.MIN)
+    let .Some(fa) = floor.line_at(0) else { fail NotFound {} }
+    assert fa.start_ms == 0
+}
+
+test "saturated shifts keep stable order among equal times" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 100, text: "a", words: Vec.new() })
+    lines.push(LyricLine { start_ms: 120, text: "b", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    let collapsed = lyrics.shifted(-200)
+    let ordered = collapsed.lines()
+    assert ordered[0].text == "a"
+    assert ordered[1].text == "b"
+    assert ordered[0].start_ms == 0
+    assert ordered[1].start_ms == 0
+    let .Some(active) = collapsed.line_at(0) else { fail NotFound {} }
+    assert active.text == "b"
+}
+
+test "zero shift rebuilds an equal timeline" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 1000, text: "a", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .Some("en"))
+    assert lyrics.shifted(0) == lyrics
+}
+
+test "lookup works at the top of the timestamp range" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 0, text: "start", words: Vec.new() })
+    lines.push(LyricLine { start_ms: std.u64.MAX, text: "end", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    let .Some(s) = lyrics.line_at(0) else { fail NotFound {} }
+    assert s.text == "start"
+    let .Some(m) = lyrics.line_at(std.u64.MAX - 1) else { fail NotFound {} }
+    assert m.text == "start"
+    let .Some(e) = lyrics.line_at(std.u64.MAX) else { fail NotFound {} }
+    assert e.text == "end"
+}
+
+test "lines with empty text and no words are valid" {
+    let lines = Vec.new<LyricLine>()
+    lines.push(LyricLine { start_ms: 500, text: "", words: Vec.new() })
+    let lyrics = Lyrics.new(move lines, .None)
+    assert lyrics.line_at(499).is_none()
+    let .Some(l) = lyrics.line_at(500) else { fail NotFound {} }
+    assert l.text == ""
+    assert lyrics.word_at(500).is_none()
+}

@@ -35,6 +35,9 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D33 | Require the last successful seek token for subsequent samples on the same load. | A load ID alone cannot distinguish samples captured on either side of a seek. |
 | D34 | A resumed download keeps its byte count and receives a fresh attempt ID. Verification publishes a unique source in the device catalog. | A paused worker can still produce callbacks after resume. Concurrent jobs must never revoke one another’s copies. |
 | D35 | Expose provisional search results and merge by provider priority with canonical item deduplication. | A slow provider should not hide usable results. The final ordering must be independent of callback timing. |
+| D36 | Store named bookmarks with the library. Keep the last reading location in the session. | Marking several passages must survive progress resets and reflow. Library JSON v2 reads v1 with an empty bookmark collection. |
+| D37 | Manual skips follow effective queue order while music is active. Only repeat-all wraps. | Users can leave a repeated track. At a boundary, preserve the current load and pending seek. |
+| D38 | Scope lyric timelines and video track choices to the current load. | An old response for the same recording or cut must never replace a new selection. |
 
 ## Under evaluation
 

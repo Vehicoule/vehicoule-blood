@@ -1,0 +1,93 @@
+namespace vehicoule
+
+/// One audio track offered by the current video load. Track IDs are unique
+/// only within a kind: an audio track and a subtitle track may share an ID.
+@derive(Copy, Eq)
+pub struct AudioTrack { pub id: u64 }
+
+/// One subtitle track offered by the current video load.
+@derive(Copy, Eq)
+pub struct SubtitleTrack { pub id: u64 }
+
+/// Audio and subtitle selection for one current video load and cut.
+/// Playback progress stays outside this model: Sessions owns the cut's
+/// timeline position, shared across audio tracks, and nothing here moves it.
+/// A new load or cut needs a new VideoTracks; operations tagged with any
+/// other load change nothing. The host supplies offered tracks through
+/// refresh; an empty list means the load offers none of that kind.
+pub struct VideoTracks {
+    priv load: Load
+    priv cut: Cut
+    priv audio: Vec<AudioTrack>
+    priv subtitles: Vec<SubtitleTrack>
+    priv audio_selection: Option<AudioTrack>
+    priv subtitle_selection: Option<SubtitleTrack>
+}
+
+pub fn VideoTracks.new(load: Load, cut: Cut) -> VideoTracks {
+    VideoTracks { load, cut, audio: [], subtitles: [], audio_selection: .None, subtitle_selection: .None }
+}
+
+pub fn VideoTracks.load(vt: VideoTracks) -> Load { vt.load }
+
+pub fn VideoTracks.cut(vt: VideoTracks) -> Cut { vt.cut }
+
+pub fn VideoTracks.audio_tracks(vt: VideoTracks) -> [AudioTrack] from { vt } { vt.audio.view_of() }
+
+pub fn VideoTracks.subtitle_tracks(vt: VideoTracks) -> [SubtitleTrack] from { vt } { vt.subtitles.view_of() }
+
+/// The selected audio track, or .None for the provider default.
+pub fn VideoTracks.audio_selection(vt: VideoTracks) -> Option<AudioTrack> { vt.audio_selection }
+
+/// The selected subtitle track, or .None when subtitles are off.
+pub fn VideoTracks.subtitle_selection(vt: VideoTracks) -> Option<SubtitleTrack> { vt.subtitle_selection }
+
+/// Replace the tracks the current load offers. Duplicate IDs within a kind
+/// keep their first occurrence. A selection the new lists still offer
+/// survives; a missing one resets to the default (audio) or off (subtitles).
+/// A stale load changes nothing and returns false.
+pub fn VideoTracks.refresh(mut vt: VideoTracks, load: Load, move audio: Vec<AudioTrack>, move subtitles: Vec<SubtitleTrack>) -> bool {
+    if load != vt.load { return false }
+    let unique_audio = Vec.with_capacity<AudioTrack>(audio.len())
+    for track in audio.view_of() {
+        if !unique_audio.contains(track) { unique_audio.push(track) }
+    }
+    let unique_subtitles = Vec.with_capacity<SubtitleTrack>(subtitles.len())
+    for track in subtitles.view_of() {
+        if !unique_subtitles.contains(track) { unique_subtitles.push(track) }
+    }
+    vt.audio = move unique_audio
+    vt.subtitles = move unique_subtitles
+    if vt.audio_selection is .Some(selected) {
+        if !vt.audio.contains(selected) { vt.audio_selection = .None }
+    }
+    if vt.subtitle_selection is .Some(selected) {
+        if !vt.subtitles.contains(selected) { vt.subtitle_selection = .None }
+    }
+    true
+}
+
+/// Select an offered audio track of the current load. A stale load, an
+/// unoffered track or a repeated selection changes nothing. True only when
+/// the selection changed.
+pub fn VideoTracks.select_audio(mut vt: VideoTracks, load: Load, track: AudioTrack) -> bool {
+    if load != vt.load { return false }
+    if !vt.audio.contains(track) { return false }
+    if vt.audio_selection == .Some(track) { return false }
+    vt.audio_selection = .Some(track)
+    true
+}
+
+/// Select an offered subtitle track, or .None to turn subtitles off. A stale
+/// load, an unoffered track or a repeated selection changes nothing; a load
+/// offering no subtitles rejects every track. True only when the selection
+/// changed.
+pub fn VideoTracks.select_subtitle(mut vt: VideoTracks, load: Load, track: Option<SubtitleTrack>) -> bool {
+    if load != vt.load { return false }
+    if track is .Some(selected) {
+        if !vt.subtitles.contains(selected) { return false }
+    }
+    if vt.subtitle_selection == track { return false }
+    vt.subtitle_selection = track
+    true
+}

@@ -2,6 +2,8 @@ namespace app
 
 /// The host keeps this state alive when a view or surface is replaced.
 pub struct Application {
+    priv lyrics: Option<vehicoule.Lyrics> = .None
+    priv video: Option<vehicoule.VideoTracks> = .None
     priv seek_serial: u64 = 0
     priv confirmed: Option<Seek> = .None
     priv pending: Option<Seek> = .None
@@ -11,7 +13,11 @@ pub struct Application {
 }
 
 pub fn Application.new(move library: vehicoule.Library, move sessions: vehicoule.Sessions) -> Application {
-    Application { metadata: vehicoule.Metadata.new(), library: move library, sessions: move sessions }
+    let video: Option<vehicoule.VideoTracks> = .None
+    if sessions.active() is .Some(current) {
+        if current.playing is .Video(cut) { video = .Some(vehicoule.VideoTracks.new(current.load, cut)) }
+    }
+    Application { video: move video, metadata: vehicoule.Metadata.new(), library: move library, sessions: move sessions }
 }
 
 /// Refresh only consumers of the returned identity. Repeated inputs are silent.
@@ -23,6 +29,8 @@ pub enum Change {
     Unsaved { item: vehicoule.Item }
     Favorite { item: vehicoule.Item }
     PlaylistEdited { playlist: vehicoule.Playlist }
+    LyricsChanged { load: vehicoule.Load }
+    BookmarkChanged { id: vehicoule.BookmarkId }
     PassageChanged { edition: vehicoule.Edition }
     PageChanged { layout: vehicoule.Layout }
     Position { load: vehicoule.Load }

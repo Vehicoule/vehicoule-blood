@@ -1,0 +1,48 @@
+namespace app
+
+// Manual next/previous commands for the active music occurrence, fenced by the
+// load the caller believes is playing. Skips walk the effective queue order
+// (shuffled when enabled) by occurrence, so duplicate recordings stay distinct
+// steps. Repeat One only restarts natural ends: manual skips treat it as Off,
+// while Repeat All wraps in both directions. A stale or foreign load, a video
+// playback, a paused session or a queue boundary returns None and leaves
+// playback and any pending seek unchanged. Fresh loads delegate to play_music.
+
+pub fn Application.next(mut app: Application, load: vehicoule.Load) -> Option<vehicoule.Playback> {
+    let .Some(target) = skip_target(app, load, true) else { return .None }
+    app.play_music(target)
+}
+
+pub fn Application.previous(mut app: Application, load: vehicoule.Load) -> Option<vehicoule.Playback> {
+    let .Some(target) = skip_target(app, load, false) else { return .None }
+    app.play_music(target)
+}
+
+priv fn skip_target(app: Application, load: vehicoule.Load, forward: bool) -> Option<vehicoule.Entry> {
+    let .Some(entry) = active_music(app, load) else { return .None }
+    let order = app.queue()
+    let .Some(i) = occurrence_index(order, entry) else { return .None }
+    if forward {
+        if i + 1 < order.len() { return .Some(order[i + 1]) }
+    } else {
+        if i > 0 { return .Some(order[i - 1]) }
+    }
+    if app.repeat() != .All { return .None }
+    if forward { .Some(order[0]) } else { .Some(order[order.len() - 1]) }
+}
+
+priv fn active_music(app: Application, load: vehicoule.Load) -> Option<vehicoule.Entry> {
+    let .Some(current) = app.active() else { return .None }
+    if current.load != load { return .None }
+    match current.playing {
+        .Music(entry) => .Some(entry),
+        .Video { .. } => .None
+    }
+}
+
+priv fn occurrence_index(order: [vehicoule.Entry], entry: vehicoule.Entry) -> Option<u64> {
+    for i in 0..order.len() {
+        if order[i] == entry { return .Some(i) }
+    }
+    .None
+}

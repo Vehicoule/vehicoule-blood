@@ -3,7 +3,7 @@
 Run `./dev setup` then `./dev test storage --verbose` from the repository root.
 This exercises [D20](../../docs/MIGRATION.md#storage-experiment-for-d20) with Blood 0.0.19 and bsqlite 0.1.0.
 
-The [runner](roundtrip.mjs) builds the probe in a temporary directory. Each case starts with a fresh database. A writer uses the [storage adapter](../../storage/checkpoint.blood) to save a real [domain fixture](domain.blood) with a favorite, a named playlist containing a duplicate, a shuffled queue with repeat enabled, video progress and a reading passage.
+The [runner](roundtrip.mjs) builds the probe in a temporary directory. Each case starts with a fresh database. A writer uses the [storage adapter](../../storage/checkpoint.blood) to save a real [domain fixture](domain.blood) with a favorite, a named playlist containing a duplicate, a shuffled queue with repeat enabled, video progress, a named bookmark and a distinct reading passage.
 
 A new process restores the complete checkpoint with a fresh session ID and checks that playback is paused. It disables shuffle, verifies the selected occurrence in original order and resumes explicitly. It then saves updated progress through the application's borrowed views and checks a second restore.
 
@@ -14,6 +14,8 @@ A new process restores the complete checkpoint with a fresh session ID and check
 | Killed after the adapter saves and closes | Present | First | 8,000 ms |
 
 The interrupted writer signals on stderr and blocks on stdin. The runner sends SIGKILL at that signal and waits for exit before starting the reader. A timeout fails the case. The runner cleans up the temporary directory.
+
+The migration case installs legacy library JSON v1, adds a bookmark, saves v2 and starts another process to verify the retained item, bookmark and unchanged session.
 
 Each case first checks that a missing database returns `NotFound`. One case interrupts initial schema creation and checks that a later save and restore succeed. Separate cases inject an unsupported version, malformed library or session JSON, multiple rows, a null payload, text and real versions, and a binary payload. Load and overwrite must return the expected error (`Unsupported` or `Corrupt`). The database file must remain byte-for-byte unchanged.
 

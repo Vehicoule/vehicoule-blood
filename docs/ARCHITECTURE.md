@@ -42,7 +42,15 @@ The [transport commands](../app/transport.blood) expose a borrowed queue to the 
 
 Keep the session alive across window recreation. Views own focus, gestures and layout. Position updates should redraw only visible time controls. Platform adapters handle files, audio focus, system controls, decoding and surfaces off the drawing thread.
 
+[Bookmarks](../core/bookmarks.blood) use caller-supplied stable IDs. The application adds, renames and removes them independently of reading progress. Two bookmarks can point at the same passage. Persist their insertion order and retain the edition or layout with every location.
+
+[Manual skips](../app/navigation.blood) require the active music load. Repeat-one applies to natural ends only. In a one-entry repeat-all queue a manual wrap reopens the same occurrence at the confirmed position. A paused or stale command is ignored.
+
+[Timed lyrics](../core/lyrics.blood) support optional word timestamps and signed offsets. A binary search selects the last line or word starting at or before the playhead. The [application](../app/lyrics.blood) rejects a retired load. [Video track choices](../app/video.blood) belong to one load and never move the cut's playhead. The host still needs to apply these choices to the decoder.
+
 ## Persistence
+
+Library JSON v2 adds a required bookmark array. A strict v1 reader upgrades legacy data in memory on load. The next explicit save writes v2. Session JSON and the database envelope remain at version 1.
 
 The host calls [storage.save](../storage/checkpoint.blood) with borrowed library and session views at an explicit checkpoint. The adapter writes both versioned JSON payloads in one bsqlite transaction. It decodes both outgoing payloads before opening the database and validates existing data before replacement. Reject unknown JSON fields. Bump the schema version when adding fields so older builds cannot silently drop them.
 

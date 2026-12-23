@@ -1,0 +1,101 @@
+namespace vehicoule
+
+/// One word of a lyric line with its own start time on the shared timeline,
+/// in milliseconds. Word times are absolute, like line times.
+@derive(Eq)
+pub struct LyricWord {
+    pub start_ms: u64
+    pub text: str
+}
+
+/// One timed line of a lyrics timeline. An empty `words` list means the line
+/// carries no per-word timings.
+@derive(Eq)
+pub struct LyricLine {
+    pub start_ms: u64
+    pub text: str
+    pub words: Vec<LyricWord>
+}
+
+/// An immutable timed lyrics timeline: lines sorted by start time plus an
+/// optional language tag. Lookup binary-searches the sorted lines instead of
+/// scanning them, so sampling during playback stays cheap on long lyrics.
+@derive(Eq)
+pub struct Lyrics {
+    priv lines: Vec<LyricLine>
+    priv language: Option<str>
+}
+
+/// Builds a timeline from lines in any order. Lines, and the words inside
+/// each line, are stably sorted by start time: equal timestamps keep their
+/// input order. An empty language tag is stored as no language.
+pub fn Lyrics.new(move lines: Vec<LyricLine>, language: Option<str>) -> Lyrics {
+    for line in mut lines {
+        line.words.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    }
+    lines.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    let tag: Option<str> = .None
+    if language is .Some(l) {
+        if !l.is_empty() { tag = .Some(l.clone()) }
+    }
+    Lyrics { lines: move lines, language: move tag }
+}
+
+/// The lines in timeline order.
+pub fn Lyrics.lines(m: Lyrics) -> [LyricLine] from { m } { m.lines.view_of() }
+
+/// The language tag, or None when the timeline has none.
+pub fn Lyrics.language(m: Lyrics) -> Option<str> {
+    if m.language is .Some(tag) { return .Some(tag.clone()) }
+    .None
+}
+
+/// The last line index whose start is <= `at_ms`, by binary search over the
+/// sorted lines. None before the first line and on an empty timeline.
+priv fn active_line_index(lines: [LyricLine], at_ms: u64) -> Option<u64> {
+    let end = std.slice.partition_point(lines, { line => line.start_ms <= at_ms })
+    if end == 0 { return .None }
+    .Some(end - 1)
+}
+
+/// The active line at `at_ms`: the last line whose start is <= `at_ms`, so an
+/// exact boundary selects the line starting there, and among equal starts the
+/// last in input order. None before the first line and on an empty timeline.
+pub fn Lyrics.line_at(m: Lyrics, at_ms: u64) -> Option<view LyricLine> from { m } {
+    let .Some(i) = active_line_index(m.lines.view_of(), at_ms) else { return .None }
+    m.lines.get_view(i)
+}
+
+/// The active word at `at_ms` inside the active line: the last word whose
+/// start is <= `at_ms`. None when no line is active, the active line has no
+/// word timings, or no word has started yet.
+pub fn Lyrics.word_at(m: Lyrics, at_ms: u64) -> Option<view LyricWord> from { m } {
+    let .Some(i) = active_line_index(m.lines.view_of(), at_ms) else { return .None }
+    let words = m.lines[i].words.view_of()
+    let end = std.slice.partition_point(words, { word => word.start_ms <= at_ms })
+    if end == 0 { return .None }
+    m.lines[i].words.get_view(end - 1)
+}
+
+/// Shifts one timestamp by `offset_ms`, saturating at 0 and `std.u64.MAX` so
+/// extreme offsets neither wrap nor trap.
+priv fn shift_time(start_ms: u64, offset_ms: i64) -> u64 {
+    if offset_ms >= 0 { return std.u64.saturating_add(start_ms, offset_ms.to_u64()) }
+    std.u64.saturating_sub(start_ms, offset_ms.unsigned_abs())
+}
+
+/// A new timeline with every line and word time shifted by `offset_ms`.
+/// Shifts saturate at 0 and `std.u64.MAX`; the original is unchanged.
+pub fn Lyrics.shifted(m: Lyrics, offset_ms: i64) -> Lyrics {
+    let lines = Vec.with_capacity<LyricLine>(m.lines.len())
+    for line in m.lines.view_of() {
+        let words = Vec.with_capacity<LyricWord>(line.words.len())
+        for word in line.words.view_of() {
+            words.push(LyricWord { start_ms: shift_time(word.start_ms, offset_ms), text: word.text.clone() })
+        }
+        lines.push(LyricLine { start_ms: shift_time(line.start_ms, offset_ms), text: line.text.clone(), words: move words })
+    }
+    let tag: Option<str> = .None
+    if m.language is .Some(l) { tag = .Some(l.clone()) }
+    Lyrics { lines: move lines, language: move tag }
+}
