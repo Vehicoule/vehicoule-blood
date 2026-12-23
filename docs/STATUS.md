@@ -76,17 +76,19 @@ The same APK passed [audio recovery](../probes/media/android/AudioCheck.java) on
 
 Run `sh probes/providers/device.sh` on macOS with the Android 36 SDK, build tools 36.0.0, NDK 30.0.16248370, a JDK, the standard Android debug keystore and the Rust arm64 Android target. The [builder](../probes/providers/device.sh) produces `probes/providers/.blood/device/provider.apk`. Install it on an arm64 emulator and launch Vehicoule Provider Check (`org.vehicoule.providercheck`). A worker thread calls the same Blood entry point as the macOS probe through JNI. Nonzero Blood results or runtime traps fail the check. The Android 14 emulator reported PASS for LRCLIB and YTM. The [manifest](../probes/providers/device/AndroidManifest.xml) requests no permissions. The [cross-build](../probes/providers/android.sh) also checks Bionic, the exported adapter entry point and 16 KiB segment alignment.
 
-The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live HTTP, trust state across launches, warm instance reuse and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
+The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live HTTP, trust state across launches, reuse across Blood calls and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
 
 The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. The [Android measurements](../probes/providers/MEASURE.md#android-14-emulator-arm64) cover 18 complete offline runs across three fresh processes.
 
-Run `sh probes/providers/host.sh` for 13 Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
+Run `sh probes/providers/host.sh` for 14 Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
 
 The [cancellation tests](../probes/providers/host/src/cancellation.rs) exercise the pinned runtime directly. A cancelled call is refused before execution and the grant remains usable. Disabling LRCLIB or retiring its grant while a recorded HTTP response is held back causes the host to reject the result. Reactivation restores service. The fixture transport has no per-call token. Cancellation during live I/O and pure Wasm computation remains unverified.
 
+The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-macos) adds a fifteenth test. Repeated signed LRCLIB calls use a single activation with independent transports. The Rust host recovers after no match and policy denial without replacing the grant.
+
 ## Next
 
-1. Connect the verified local media paths to playback controls and test live provider access. D06 still needs warm instance reuse, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
+1. Connect the verified local media paths to playback controls and test live provider access. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

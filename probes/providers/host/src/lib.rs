@@ -218,16 +218,14 @@ impl HttpTransport for FixtureTransport {
 }
 
 #[cfg(test)]
+mod cancellation;
+#[cfg(test)]
 mod lifecycle;
-
 #[cfg(test)]
 mod limits;
-
 #[cfg(test)]
 mod negative;
-
 #[cfg(test)]
-mod cancellation;
-
+mod reuse;
 #[cfg(test)]
 mod test_support;

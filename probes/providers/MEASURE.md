@@ -17,7 +17,7 @@ Each cell uses three new processes. Call times are medians measured around fixtu
 
 Every invocation creates a runtime and verifies the signed catalogue against the current clock. The startup sample uses an unrecorded command that returns -3 before activation and includes error reporting. Its interpretation depends on this dispatch order. Successful calls activate the guest and replay recorded HTTP. Repeated replies must match byte for byte within a process.
 
-These observations exclude live network latency, Flutter, playback and Android. Warm instance reuse, cancellation latency and long-term memory growth remain unmeasured. The pinned index expires on 2027-01-21 at 23:10:46 UTC. Refresh the pin when it expires.
+These observations exclude live network latency, Flutter, playback and Android. These runs leave cancellation latency and long-term memory growth unmeasured. The pinned index expires on 2027-01-21 at 23:10:46 UTC. Refresh the pin when it expires.
 
 ## Controls
 
@@ -40,3 +40,9 @@ Three fresh process launches on 2026-12-23 passed all 18 runs. Times use System.
 | 3 | 5.533 | 54.298 | 47.887 | 111260 |
 
 The measurements exclude app startup and network latency. They do not isolate guest memory or predict physical device performance. The macOS driver measures individual operations, so its timings have a different scope.
+
+## One LRCLIB activation on macOS
+
+Run `sh probes/providers/host.sh measure-reuse` for the release Rust suite with the timing test enabled. On Apple M5, macOS 27.3, the first call after activation took 0.727 ms. The next five calls had a median of 0.166 ms and a maximum of 0.174 ms. These are observations from one run, with no production latency target.
+
+Each interval covers the typed invocation on the same runtime with a new, counted transport. The test verifies one recorded exchange per call and identical serialized successes. It excludes activation, fixture parsing, comparison, Blood FFI and network time. The pinned host starts with a warm instance and can return it to the pool after a successful call or domain error. The public API exposes the activation and grant, not individual instance identities. A separate recovery test covers no match, policy denial and subsequent success on the same activation. The Blood adapter still creates a fresh runtime per invocation.

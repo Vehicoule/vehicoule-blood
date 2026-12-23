@@ -1,6 +1,10 @@
 #!/bin/sh
 # macOS only. Build the reference runtime and signed fixture from isolated pins.
 set -eu
+case "$*" in
+    ""|measure-reuse) ;;
+    *) echo "usage: sh host.sh [measure-reuse]" >&2; exit 2 ;;
+esac
 here=$(cd "$(dirname "$0")" && pwd)
 reference="$here/../../../vehicoule"
 pin=fdbb0820e47b6c6c59d0eca2e90a6a992217fe4e
@@ -14,6 +18,11 @@ git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
 tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
 cp "$here"/host/src/*.rs "$host/src/"
+if [ "${1:-}" = measure-reuse ]; then
+    "$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline \
+        --release --lib --quiet -- --include-ignored --nocapture --test-threads=1
+    exit 0
+fi
 "$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline --lib --quiet
 "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" --locked --offline --quiet
 (cd "$here" && blood build --dev -o "$out/lyrics")
