@@ -8,7 +8,7 @@ use vehicoule_contract::{
     LyricsInput, LyricsOutput, ResolveInput, ResolveOutput, SearchInput, SearchOutput,
 };
 use vehicoule_egress::{EgressError, EgressRequest, EgressResponse};
-use vehicoule_plugins_host::{HttpTransport, Limits, PluginRuntime};
+use vehicoule_plugins_host::{HostError, HttpTransport, Limits, PluginRuntime, VerifiedIndex};
 
 // Public trust materials only: Ed25519 public keys, never private key material.
 static TRUST_ANCHOR: &[u8] =
@@ -28,6 +28,301 @@ static LRCLIB_FIXTURE: &[u8] =
 static YTM_FIXTURE: &[u8] =
     include_bytes!("../../../../../vehicoule-plugins/conformance/fixtures/ytm/recorded.json");
 
+const MAX_COMMAND_BYTES: u64 = 64;
+const MAX_OUTPUT_BYTES: u64 = 1_048_576;
+
+struct FixtureSession {
+    runtime: PluginRuntime,
+    index: VerifiedIndex,
+}
+
+enum SessionError {
+    NotInstalled,
+    Revoked,
+    Other(String),
+}
+
+impl From<HostError> for SessionError {
+    fn from(err: HostError) -> Self {
+        match err {
+            HostError::NotInstalled(_) => Self::NotInstalled,
+            HostError::Revoked => Self::Revoked,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+fn embedded_wasm(plugin_id: &str) -> Result<&'static [u8], String> {
+    match plugin_id {
+        "org.vehicoule.lrclib" => Ok(LRCLIB_WASM),
+        "org.vehicoule.ytm" => Ok(YTM_WASM),
+        _ => Err("no embedded guest for catalogue entry".into()),
+    }
+}
+
+fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, SessionError> {
+    let (plugin, fixture) = match command {
+        b"lyrics" => ("org.vehicoule.lrclib", "lrclib"),
+        b"search" | b"BSTsnWoslP4" => ("org.vehicoule.ytm", "ytm"),
+        _ => return Err(SessionError::Other("unrecorded operation".into())),
+    };
+    let fixture_bytes = match fixture {
+        "lrclib" => LRCLIB_FIXTURE,
+        "ytm" => YTM_FIXTURE,
+        _ => return Err(SessionError::Other("no embedded fixture".into())),
+    };
+    let transport = Arc::new(
+        FixtureTransport::from_embedded(fixture_bytes, plugin).map_err(SessionError::Other)?,
+    );
+    if command == b"search" {
+        let input = SearchInput {
+            query: "Queen Bohemian Rhapsody".into(),
+            universe: Some("music".into()),
+            kind: Some("track".into()),
+            limit: 5,
+            locale: None,
+        };
+        let result: SearchOutput =
+            runtime.invoke_with_custom_transport(plugin, "search", &input, transport)?;
+        if result.query != input.query
+            || result.items.is_empty()
+            || result.items.len() > input.limit
+            || result.items.iter().any(|i| i.kind != "track")
+        {
+            return Err(SessionError::Other("unexpected YTM results".into()));
+        }
+        return serde_json::to_vec(&result).map_err(|e| SessionError::Other(e.to_string()));
+    }
+    if fixture == "ytm" {
+        let input = ResolveInput {
+            provider_id: String::from_utf8(command.to_vec()).unwrap(),
+            preferred_client: None,
+        };
+        let result: ResolveOutput =
+            runtime.invoke_with_custom_transport(plugin, "resolve", &input, transport)?;
+        if result.provider_id != input.provider_id
+            || result.streams.is_empty()
+            || result
+                .streams
+                .iter()
+                .any(|s| !s.url.starts_with("https://"))
+        {
+            return Err(SessionError::Other(
+                "unexpected recorded stream response".into(),
+            ));
+        }
+        // Recorded URLs are transient. Return only the identity to Blood.
+        return Ok(result.provider_id.into_bytes());
+    }
+    let input = LyricsInput {
+        title: "Bohemian Rhapsody".into(),
+        artists: vec!["Queen".into()],
+        album: Some("A Night At The Opera".into()),
+        duration_ms: Some(354_000),
+        isrc: None,
+    };
+
+    let output: LyricsOutput = runtime.invoke_with_custom_transport(
+        "org.vehicoule.lrclib",
+        "lyrics",
+        &input,
+        transport,
+    )?;
+
+    if output.provider_id != "19080"
+        || output.instrumental
+        || output.synced_lyrics.is_none()
+        || output.track_name != input.title
+        || output.artist_name != input.artists[0]
+    {
+        return Err(SessionError::Other(
+            "unexpected LRCLIB fixture result".into(),
+        ));
+    }
+    serde_json::to_vec(&output).map_err(|e| SessionError::Other(e.to_string()))
+}
+
+impl FixtureSession {
+    #[cfg(any(test, not(feature = "live")))]
+    fn open_verified() -> Result<Self, String> {
+        let runtime = PluginRuntime::new(Limits::default());
+        let now = time::OffsetDateTime::now_utc();
+        let verification = runtime
+            .verify_catalog(TRUST_ANCHOR, &[KEYS], INDEX, now)
+            .map_err(|e| format!("catalog verification failed: {e}"))?;
+        let payload = verification.index.payload();
+        eprintln!(
+            "session catalogue OK: revision={} expires={} plugins={}",
+            payload.revision,
+            payload.expires,
+            payload.plugins.len()
+        );
+        Ok(Self {
+            runtime,
+            index: verification.index,
+        })
+    }
+}
+
+/// # Safety
+/// Returns an opaque heap handle owned by the caller until `fixture_session_close`.
+/// Returns 0 on verification failure or in live builds (which refuse offline fixture sessions).
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_open() -> u64 {
+    #[cfg(feature = "live")]
+    {
+        eprintln!("Fixture failed: live build refuses fixture commands");
+        return 0;
+    }
+    #[cfg(not(feature = "live"))]
+    match std::panic::catch_unwind(FixtureSession::open_verified) {
+        Ok(Ok(session)) => Box::into_raw(Box::new(session)) as u64,
+        Ok(Err(err)) => {
+            eprintln!("Session open failed: {err}");
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open`, used on one thread at a time.
+/// `plugin` must be readable for `len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_activate(
+    handle: u64,
+    plugin: *const u8,
+    len: u64,
+) -> i64 {
+    if handle == 0 || plugin.is_null() || len == 0 || len > MAX_COMMAND_BYTES {
+        return -1;
+    }
+    let session = unsafe { &*(handle as *const FixtureSession) };
+    let raw = unsafe { std::slice::from_raw_parts(plugin, len as usize) };
+    let Ok(plugin_id) = std::str::from_utf8(raw) else {
+        return -1;
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+        let wasm = embedded_wasm(plugin_id)?;
+        let manifest = session
+            .runtime
+            .activate(&session.index, plugin_id, wasm)
+            .map_err(|e| format!("activate failed: {e}"))?;
+        if !session.runtime.is_active(plugin_id)
+            || !session
+                .runtime
+                .grant_for(plugin_id)
+                .is_some_and(|grant| !grant.is_revoked())
+        {
+            return Err("activation left plugin inactive or revoked".into());
+        }
+        eprintln!("session activated: {} {}", manifest.id, manifest.version);
+        Ok(())
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            eprintln!("Session activate failed: {err}");
+            -3
+        }
+        Err(_) => -4,
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open`, used on one thread at a time.
+/// `plugin` must be readable for `len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_deactivate(
+    handle: u64,
+    plugin: *const u8,
+    len: u64,
+) -> i64 {
+    if handle == 0 || plugin.is_null() || len == 0 || len > MAX_COMMAND_BYTES {
+        return -1;
+    }
+    let session = unsafe { &*(handle as *const FixtureSession) };
+    let raw = unsafe { std::slice::from_raw_parts(plugin, len as usize) };
+    let Ok(plugin_id) = std::str::from_utf8(raw) else {
+        return -1;
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+        let grant = session.runtime.grant_for(plugin_id);
+        session.runtime.deactivate(plugin_id);
+        if session.runtime.is_active(plugin_id) {
+            return Err("deactivation left plugin active".into());
+        }
+        if grant.is_some_and(|g| !g.is_revoked()) {
+            return Err("deactivation left grant unrevoked".into());
+        }
+        Ok(())
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            eprintln!("Session deactivate failed: {err}");
+            -3
+        }
+        Err(_) => -4,
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open`, used on one thread at a time.
+/// Caller supplies a readable command of `len` bytes and owns a writable buffer of at least `capacity` bytes.
+/// No allocation crosses the ABI and a failed call leaves the buffer intact.
+/// Error codes: -1 invalid args, -2 buffer too small, -3 host error, -4 panic, -7 plugin inactive, -8 grant revoked.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_invoke(
+    handle: u64,
+    input: *const u8,
+    len: u64,
+    out: *mut u8,
+    capacity: u64,
+) -> i64 {
+    if handle == 0
+        || input.is_null()
+        || len == 0
+        || len > MAX_COMMAND_BYTES
+        || out.is_null()
+        || capacity > MAX_OUTPUT_BYTES
+    {
+        return -1;
+    }
+    let session = unsafe { &*(handle as *const FixtureSession) };
+    let command = unsafe { std::slice::from_raw_parts(input, len as usize) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        invoke_recorded(&session.runtime, command)
+    })) {
+        Ok(Ok(bytes)) if bytes.len() <= capacity as usize => {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+            bytes.len() as i64
+        }
+        Ok(Ok(_)) => -2,
+        Ok(Err(SessionError::NotInstalled)) => -7,
+        Ok(Err(SessionError::Revoked)) => -8,
+        Ok(Err(SessionError::Other(err))) => {
+            eprintln!("Session invoke failed: {err}");
+            -3
+        }
+        Err(_) => -4,
+    }
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `fixture_session_open` and must not be used after close.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_session_close(handle: u64) -> i64 {
+    if handle == 0 {
+        return -1;
+    }
+    match std::panic::catch_unwind(|| {
+        let session = unsafe { Box::from_raw(handle as *mut FixtureSession) };
+        drop(session);
+    }) {
+        Ok(()) => 0,
+        Err(_) => -4,
+    }
+}
+
 /// # Safety
 /// Caller supplies a readable command of len bytes and owns a writable buffer of at least capacity bytes for this call.
 /// No allocation crosses the ABI and a failed call leaves the buffer intact.
@@ -38,7 +333,12 @@ pub unsafe extern "C" fn fixture_invoke(
     out: *mut u8,
     capacity: u64,
 ) -> i64 {
-    if input.is_null() || len == 0 || len > 64 || out.is_null() || capacity > 1_048_576 {
+    if input.is_null()
+        || len == 0
+        || len > MAX_COMMAND_BYTES
+        || out.is_null()
+        || capacity > MAX_OUTPUT_BYTES
+    {
         return -1;
     }
     let command = unsafe { std::slice::from_raw_parts(input, len as usize) };
@@ -79,15 +379,15 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         payload.plugins.len()
     );
 
-    let (plugin, fixture) = match command {
+    let plugin = match command {
         #[cfg(feature = "live")]
-        b"live-search" => ("org.vehicoule.ytm", "ytm"),
+        b"live-search" => "org.vehicoule.ytm",
         #[cfg(feature = "live")]
-        _ if selected.is_some() => ("org.vehicoule.ytm", "ytm"),
+        _ if selected.is_some() => "org.vehicoule.ytm",
         #[cfg(feature = "live")]
-        b"live-lyrics" => ("org.vehicoule.lrclib", "lrclib"),
-        b"lyrics" => ("org.vehicoule.lrclib", "lrclib"),
-        b"search" | b"BSTsnWoslP4" => ("org.vehicoule.ytm", "ytm"),
+        b"live-lyrics" => "org.vehicoule.lrclib",
+        b"lyrics" => "org.vehicoule.lrclib",
+        b"search" | b"BSTsnWoslP4" => "org.vehicoule.ytm",
         _ => return Err("unrecorded operation".into()),
     };
     let entry = payload
@@ -95,11 +395,7 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         .iter()
         .find(|p| p.id == plugin)
         .ok_or("fixture guest absent from catalogue")?;
-    let wasm_bytes = match entry.id.as_str() {
-        "org.vehicoule.lrclib" => LRCLIB_WASM,
-        "org.vehicoule.ytm" => YTM_WASM,
-        _ => return Err("no embedded guest for catalogue entry".into()),
-    };
+    let wasm_bytes = embedded_wasm(&entry.id)?;
     let manifest = runtime
         .activate(index, &entry.id, wasm_bytes)
         .map_err(|e| format!("activate failed: {e}"))?;
@@ -110,73 +406,11 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         return live::invoke(&runtime, plugin, command, selected);
     }
 
-    let fixture_bytes = match fixture {
-        "lrclib" => LRCLIB_FIXTURE,
-        "ytm" => YTM_FIXTURE,
-        _ => return Err("no embedded fixture".into()),
-    };
-    let transport = Arc::new(FixtureTransport::from_embedded(fixture_bytes, plugin)?);
-    if command == b"search" {
-        let input = SearchInput {
-            query: "Queen Bohemian Rhapsody".into(),
-            universe: Some("music".into()),
-            kind: Some("track".into()),
-            limit: 5,
-            locale: None,
-        };
-        let result: SearchOutput = runtime
-            .invoke_with_custom_transport(plugin, "search", &input, transport)
-            .map_err(|e| format!("search failed: {e}"))?;
-        if result.query != input.query
-            || result.items.is_empty()
-            || result.items.len() > input.limit
-            || result.items.iter().any(|i| i.kind != "track")
-        {
-            return Err("unexpected YTM results".into());
-        }
-        return serde_json::to_vec(&result).map_err(|e| e.to_string());
-    }
-    if fixture == "ytm" {
-        let input = ResolveInput {
-            provider_id: String::from_utf8(command.to_vec()).unwrap(),
-            preferred_client: None,
-        };
-        let result: ResolveOutput = runtime
-            .invoke_with_custom_transport(plugin, "resolve", &input, transport)
-            .map_err(|e| format!("resolve failed: {e}"))?;
-        if result.provider_id != input.provider_id
-            || result.streams.is_empty()
-            || result
-                .streams
-                .iter()
-                .any(|s| !s.url.starts_with("https://"))
-        {
-            return Err("unexpected recorded stream response".into());
-        }
-        // Recorded URLs are transient. Return only the identity to Blood.
-        return Ok(result.provider_id.into_bytes());
-    }
-    let input = LyricsInput {
-        title: "Bohemian Rhapsody".into(),
-        artists: vec!["Queen".into()],
-        album: Some("A Night At The Opera".into()),
-        duration_ms: Some(354_000),
-        isrc: None,
-    };
-
-    let output: LyricsOutput = runtime
-        .invoke_with_custom_transport("org.vehicoule.lrclib", "lyrics", &input, transport)
-        .map_err(|e| format!("lyrics invoke failed: {e}"))?;
-
-    if output.provider_id != "19080"
-        || output.instrumental
-        || output.synced_lyrics.is_none()
-        || output.track_name != input.title
-        || output.artist_name != input.artists[0]
-    {
-        return Err("unexpected LRCLIB fixture result".into());
-    }
-    serde_json::to_vec(&output).map_err(|e| e.to_string())
+    invoke_recorded(&runtime, command).map_err(|e| match e {
+        SessionError::NotInstalled => "plugin not installed".into(),
+        SessionError::Revoked => "plugin grant revoked".into(),
+        SessionError::Other(msg) => msg,
+    })
 }
 
 #[derive(Deserialize)]

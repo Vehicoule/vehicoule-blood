@@ -3,51 +3,81 @@ namespace providerprobe
 extern service Fixture {
     fn live_enabled() -> i64 = "live_enabled"
     fn invoke(input: [u8], mut out: [u8]) -> i64 = "read_fixture"
+    fn open() -> u64 = "session_open"
+    fn activate(session: u64, plugin: [u8]) -> i64 = "session_activate"
+    fn deactivate(session: u64, plugin: [u8]) -> i64 = "session_deactivate"
+    fn call(session: u64, input: [u8], mut out: [u8]) -> i64 = "session_invoke"
+    fn close(session: u64) -> i64 = "session_close"
 }
 
 pub fn main() -> u8 {
     provide { Fixture, std.mem.Arena } {
         let mode = Fixture.live_enabled()
         let out = std.slice.new<u8>(1048576, 0)
-        if mode == 2 { return check_search(mut out, true) }
-        let online = mode == 1
-        let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
-        let song = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 1 }
-        let .Some(active) = model.play_music(song) else { return 2 }
-        let catalog = vehicoule.Catalog.for_host()
-        let provider = vehicoule.Provider { id: 1 }
-        let c = app.LyricsCoordinator.new()
-        if model.plan_lyrics(mut c, catalog, [provider]) is .Some(.Fetch { .. }) { return 3 }
-        catalog.configure(provider, vehicoule.ProviderAccess { lyrics: true }, true)
-        let .Some(plan) = model.plan_lyrics(mut c, catalog, [provider]) else { return 4 }
-        let .Fetch { request, provider: allowed } = model.authorize_lyrics(mut c, catalog, plan) else { return 4 }
-        if allowed != provider { return 4 }
-
-        if !online {
-            let short = std.slice.new<u8>(8, 0xCD)
-            if Fixture.invoke("lyrics", mut short) != -2 { return 5 }
-            for byte in short { if byte != 0xCD { return 6 } }
-        }
-        let n = Fixture.invoke(if online { "live-lyrics" } else { "lyrics" }, mut out)
-        if n <= 0 || n.to_u64() > out.len() { return 7 }
-        let text = std.bytes.to_str(out[0..n.to_u64()]) catch { std.Malformed { .. } => return 8 }
-        let reply = model.receive_provider_lyrics(mut c, request, provider, text) catch { std.json.Bad { .. } => return 9 }
-        let .Applied { load, .. } = reply else { return 10 }
-        if load != active.load || c.current().is_some() { return 11 }
-        let .Some(timeline) = model.lyrics() else { return 12 }
-        if timeline.lines().len() < 2 { return 13 }
-
-        let .Some(.Fetch { request: late, .. }) = model.plan_lyrics(mut c, catalog, [provider]) else { return 14 }
-        if model.play_music(song).is_none() { return 15 }
-        let stale = model.receive_provider_lyrics(mut c, late, provider, text) catch { std.json.Bad { .. } => return 16 }
-        if stale != .Ignored || model.lyrics().is_some() { return 17 }
-        if online { return 0 }
-        return check_search(mut out, false)
+        if mode == 2 { return check_search(0, mut out, true) }
+        if mode == 1 { return run_lyrics(0, mut out, true) }
+        let session = Fixture.open()
+        if session == 0 { return 5 }
+        let code = run_offline(session, mut out)
+        let closed = Fixture.close(session)
+        if code != 0 { return code }
+        if closed != 0 { return 40 }
+        0
     }
 }
 
-priv fn check_search(mut out: [u8], online: bool) -> u8 needs { Fixture } {
-    return search_and_resolve(mut out, online) catch {
+priv fn run_offline(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
+    if Fixture.call(session, "lyrics", mut out) != -7 { return 41 }
+    if Fixture.activate(session, "org.vehicoule.lrclib") != 0 { return 42 }
+    let code = run_lyrics(session, mut out, false)
+    if code != 0 { return code }
+    check_search(session, mut out, false)
+}
+
+priv fn run_lyrics(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture, std.mem.Arena } {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let song = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 1 }
+    let .Some(active) = model.play_music(song) else { return 2 }
+    let catalog = vehicoule.Catalog.for_host()
+    let provider = vehicoule.Provider { id: 1 }
+    let c = app.LyricsCoordinator.new()
+    if model.plan_lyrics(mut c, catalog, [provider]) is .Some(.Fetch { .. }) { return 3 }
+    catalog.configure(provider, vehicoule.ProviderAccess { lyrics: true }, true)
+    let .Some(plan) = model.plan_lyrics(mut c, catalog, [provider]) else { return 4 }
+    let .Fetch { request, provider: allowed } = model.authorize_lyrics(mut c, catalog, plan) else { return 4 }
+    if allowed != provider { return 4 }
+
+    if !online {
+        let short = std.slice.new<u8>(8, 0xCD)
+        if Fixture.call(session, "lyrics", mut short) != -2 { return 5 }
+        for byte in short { if byte != 0xCD { return 6 } }
+    }
+    let n = if online {
+        Fixture.invoke("live-lyrics", mut out)
+    } else {
+        Fixture.call(session, "lyrics", mut out)
+    }
+    if n <= 0 || n.to_u64() > out.len() { return 7 }
+    let text = std.bytes.to_str(out[0..n.to_u64()]) catch { std.Malformed { .. } => return 8 }
+    let reply = model.receive_provider_lyrics(mut c, request, provider, text) catch { std.json.Bad { .. } => return 9 }
+    let .Applied { load, .. } = reply else { return 10 }
+    if load != active.load || c.current().is_some() { return 11 }
+    let .Some(timeline) = model.lyrics() else { return 12 }
+    if timeline.lines().len() < 2 { return 13 }
+
+    let .Some(.Fetch { request: late, .. }) = model.plan_lyrics(mut c, catalog, [provider]) else { return 14 }
+    if model.play_music(song).is_none() { return 15 }
+    let stale = model.receive_provider_lyrics(mut c, late, provider, text) catch { std.json.Bad { .. } => return 16 }
+    if stale != .Ignored || model.lyrics().is_some() { return 17 }
+    if !online {
+        let warm = Fixture.call(session, "lyrics", mut out)
+        if warm != n { return 43 }
+    }
+    0
+}
+
+priv fn check_search(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture } {
+    return search_and_resolve(session, mut out, online) catch {
         vehicoule.BindConflict.PluginBound { .. } => return 31
         vehicoule.BindConflict.ProviderBound { .. } => return 31
         vehicoule.BindConflict.MediaBound { .. } => return 31
@@ -62,7 +92,7 @@ priv fn check_search(mut out: [u8], online: bool) -> u8 needs { Fixture } {
 
 // An explicit fixture binding represents a previously identified recording.
 // Other search hits remain available for independent matching.
-priv fn search_and_resolve(mut out: [u8], online: bool) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
+priv fn search_and_resolve(session: u64, mut out: [u8], online: bool) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
     let plugin = "org.vehicoule.ytm"
     let ytm = vehicoule.Provider { id: 2 }
     let track: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
@@ -74,7 +104,15 @@ priv fn search_and_resolve(mut out: [u8], online: bool) -> u8 needs { Fixture } 
 
     let search = app.SearchCoordinator.new(1)
     let .Some(request) = search.begin([ytm], 5) else { return 20 }
-    let n = Fixture.invoke(if online { "live-search" } else { "search" }, mut out)
+    if !online {
+        if Fixture.call(session, "search", mut out) != -7 { return 44 }
+        if Fixture.activate(session, plugin) != 0 { return 45 }
+    }
+    let n = if online {
+        Fixture.invoke("live-search", mut out)
+    } else {
+        Fixture.call(session, "search", mut out)
+    }
     if n <= 0 || n.to_u64() > out.len() { return 21 }
     let payload = std.bytes.to_str(out[0..n.to_u64()])?
     // Give the selected hit a new identity in an empty, disposable catalogue.
@@ -96,10 +134,26 @@ priv fn search_and_resolve(mut out: [u8], online: bool) -> u8 needs { Fixture } 
     if provider != ytm { return 26 }
     let .Some(media) = refs.media_for(plugin, entry) else { return 27 }
     let command = if online { "live-resolve:$media" } else { media.clone() }
-    let count = Fixture.invoke(command, mut out)
+    let count = if online {
+        Fixture.invoke(command, mut out)
+    } else {
+        Fixture.call(session, command, mut out)
+    }
     if count <= 0 || count.to_u64() > out.len() { return 28 }
     if std.bytes.to_str(out[0..count.to_u64()])? != media { return 29 }
     catalog.set_enabled(ytm, false)
     if catalog.resolve(track).is_some() { return 30 }
+    if !online {
+        if Fixture.deactivate(session, plugin) != 0 { return 46 }
+        if Fixture.call(session, media, mut out) != -7 { return 47 }
+        // Deactivating YTM must leave LRCLIB warm on the same runtime.
+        if Fixture.call(session, "lyrics", mut out) <= 0 { return 48 }
+        catalog.set_enabled(ytm, true)
+        if catalog.resolve(track).is_none() { return 49 }
+        if Fixture.activate(session, plugin) != 0 { return 50 }
+        let again = Fixture.call(session, media, mut out)
+        if again <= 0 || again.to_u64() > out.len() { return 51 }
+        if std.bytes.to_str(out[0..again.to_u64()])? != media { return 52 }
+    }
     0
 }

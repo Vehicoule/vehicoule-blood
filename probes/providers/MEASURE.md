@@ -29,15 +29,15 @@ These observations exclude live network latency, Flutter, playback and Android. 
 
 ## Android 14 emulator, arm64
 
-Build with `sh probes/providers/device.sh` and launch `org.vehicoule.providercheck` in a fresh process. The debug-signed APK was 9,585,383 bytes including 9,157,792 bytes for the release Rust adapter with both guests and recorded responses. The worker times JNI and Blood library loading separately. The first call includes lazy loading of the Rust adapter. Each run exercises the full Blood scenario, including catalogue checks, LRCLIB, YTM search, resolution and disablement. Each guest invocation creates a new runtime even on repeated runs.
+Build with `sh probes/providers/device.sh` and launch `org.vehicoule.providercheck` in a fresh process. On 2026-12-23, the debug-signed APK with the reusable session C ABI (`fixture_session_*`) was 9,618,151 bytes. The worker times JNI and Blood library loading separately. The first call includes lazy loading of the Rust adapter. Each run opens one `PluginRuntime`, verifies the signed catalogue once, activates LRCLIB and YTM, runs warm repeated lyrics, search, resolution, native YTM deactivation refusal with LRCLIB slot isolation, YTM reactivation and session teardown.
 
 Three fresh process launches on 2026-12-23 passed all 18 runs. Times use System.nanoTime. Peak RSS uses getrusage(RUSAGE_SELF) and includes Android, Java and shared mappings.
 
 | Launch | JNI load (ms) | First scenario (ms) | Median of next five (ms) | Peak RSS (KiB) |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 1.264 | 65.078 | 38.183 | 110140 |
-| 2 | 10.921 | 74.487 | 52.476 | 109836 |
-| 3 | 5.533 | 54.298 | 47.887 | 111260 |
+| 1 | 3.419 | 53.360 | 42.333 | 114472 |
+| 2 | 1.062 | 38.131 | 45.315 | 114056 |
+| 3 | 1.177 | 84.347 | 48.186 | 113880 |
 
 The measurements exclude app startup and network latency. They do not isolate guest memory or predict physical device performance. The macOS driver measures individual operations, so its timings have a different scope.
 
@@ -45,4 +45,4 @@ The measurements exclude app startup and network latency. They do not isolate gu
 
 Run `sh probes/providers/host.sh measure-reuse` for the release Rust suite with the timing test enabled. On Apple M5, macOS 27.3, the first call after activation took 0.727 ms. The next five calls had a median of 0.166 ms and a maximum of 0.174 ms. These are observations from one run, with no production latency target.
 
-Each interval covers the typed invocation on the same runtime with a new, counted transport. The test verifies one recorded exchange per call and identical serialized successes. It excludes activation, fixture parsing, comparison, Blood FFI and network time. The pinned host starts with a warm instance and can return it to the pool after a successful call or domain error. The public API exposes the activation and grant, not individual instance identities. A separate recovery test covers no match, policy denial and subsequent success on the same activation. The Blood adapter still creates a fresh runtime per invocation.
+Each interval covers the typed invocation on the same runtime with a new, counted transport. The test verifies one recorded exchange per call and identical serialized successes. It excludes activation, fixture parsing, comparison, Blood FFI and network time. The pinned host starts with a warm instance and can return it to the pool after a successful call or domain error. The public API exposes the activation and grant, not individual instance identities. A separate recovery test covers no match, policy denial and subsequent success on the same activation. Offline Blood runs now reuse one runtime per scenario via `fixture_session_*`; `fixture_invoke` and live opt-in runs keep a fresh runtime per call.

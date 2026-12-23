@@ -95,3 +95,47 @@ fn reduced_fuel_rejects_signed_guests_then_default_succeeds() {
     assert!(!output.instrumental);
     assert!(output.synced_lyrics.is_some());
 }
+
+#[test]
+fn mid_call_fuel_exhaustion_times_out_without_revoking_grant() {
+    // 250,000 fuel covers manifest bootstrap during activation, but exhausts
+    // during lyrics Wasm execution even with an offline transport.
+    let limits = Limits {
+        default_fuel: 250_000,
+        ..Limits::default()
+    };
+    let (runtime, verification) = verify(limits);
+    runtime
+        .activate(&verification.index, "org.vehicoule.lrclib", LRCLIB_WASM)
+        .expect("manifest bootstrap succeeds under reduced fuel");
+    let grant = runtime
+        .grant_for("org.vehicoule.lrclib")
+        .expect("active slot owns a grant");
+    let transport = Arc::new(
+        FixtureTransport::from_embedded(LRCLIB_FIXTURE, "org.vehicoule.lrclib")
+            .expect("embedded fixture parses"),
+    );
+    let input = LyricsInput {
+        title: "Bohemian Rhapsody".into(),
+        artists: vec!["Queen".into()],
+        album: Some("A Night At The Opera".into()),
+        duration_ms: Some(354_000),
+        isrc: None,
+    };
+    let err = runtime
+        .invoke_with_custom_transport::<_, LyricsOutput>(
+            "org.vehicoule.lrclib",
+            "lyrics",
+            &input,
+            transport,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, HostError::Timeout),
+        "expected Timeout on mid-call fuel exhaustion, got: {err:?}"
+    );
+    // Timeout discards only the exhausted instance; the slot and grant remain intact.
+    assert!(runtime.is_active("org.vehicoule.lrclib"));
+    assert!(!grant.is_revoked());
+}
+

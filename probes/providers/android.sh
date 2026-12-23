@@ -63,8 +63,10 @@ grep -q 'Machine:.*AArch64' "$out/header.txt" || fail "expected an AArch64 binar
 grep -Fq 'Shared library: [libc.so]' "$out/dynamic.txt" || fail "libc.so is not linked"
 grep -Fq 'Shared library: [libdl.so]' "$out/dynamic.txt" || fail "libdl.so is not linked"
 "$nm" -D --defined-only "$so" > "$out/symbols.txt"
-grep -Eq '[[:space:]]T[[:space:]]fixture_invoke$' "$out/symbols.txt" ||
-    fail "fixture_invoke is not exported"
+for sym in fixture_invoke fixture_session_open fixture_session_activate fixture_session_deactivate fixture_session_invoke fixture_session_close; do
+    grep -Eq "[[:space:]]T[[:space:]]${sym}\$" "$out/symbols.txt" ||
+        fail "$sym is not exported"
+done
 "$readelf" -lW "$so" > "$out/loads.txt"
 awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }' \
     "$out/loads.txt" || fail "LOAD segments are not aligned to 16 KiB"

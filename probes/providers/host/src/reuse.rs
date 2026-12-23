@@ -257,3 +257,100 @@ fn release_timing_reports_first_and_repeated_warm_calls() {
         total_elapsed.as_secs_f64() * 1_000.0,
     );
 }
+
+#[test]
+fn session_abi_reuses_runtime_enforces_grants_and_isolates_slots() {
+    #[cfg(feature = "live")]
+    unsafe {
+        assert_eq!(fixture_session_open(), 0);
+    }
+
+    let handle = Box::into_raw(Box::new(
+        FixtureSession::open_verified().expect("verified fixture session opens"),
+    )) as u64;
+    let mut buf = vec![0u8; 1_048_576];
+    let mut short = [0xCDu8; 8];
+
+    unsafe {
+        assert_eq!(fixture_session_close(0), -1);
+        assert_eq!(
+            fixture_session_invoke(0, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -1
+        );
+
+        // Unactivated slots must refuse invocation with -7 (NotInstalled).
+        assert_eq!(
+            fixture_session_invoke(handle, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -7
+        );
+        assert_eq!(
+            fixture_session_invoke(handle, b"search".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64),
+            -7
+        );
+
+        let lrclib = b"org.vehicoule.lrclib";
+        let ytm = b"org.vehicoule.ytm";
+        assert_eq!(fixture_session_activate(handle, lrclib.as_ptr(), lrclib.len() as u64), 0);
+
+        // Short buffer returns -2 without touching the destination bytes.
+        assert_eq!(
+            fixture_session_invoke(handle, b"lyrics".as_ptr(), 6, short.as_mut_ptr(), short.len() as u64),
+            -2
+        );
+        assert!(short.iter().all(|&b| b == 0xCD));
+
+        let n1 = fixture_session_invoke(handle, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64);
+        assert!(n1 > 0);
+        let first_lyrics = buf[..n1 as usize].to_vec();
+
+        let n2 = fixture_session_invoke(handle, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64);
+        assert_eq!(n2, n1);
+        assert_eq!(&buf[..n2 as usize], first_lyrics.as_slice());
+
+        // Activate YTM in the same runtime alongside LRCLIB.
+        assert_eq!(fixture_session_activate(handle, ytm.as_ptr(), ytm.len() as u64), 0);
+        let search_len =
+            fixture_session_invoke(handle, b"search".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64);
+        assert!(search_len > 0);
+        let resolve_len = fixture_session_invoke(
+            handle,
+            b"BSTsnWoslP4".as_ptr(),
+            11,
+            buf.as_mut_ptr(),
+            buf.len() as u64,
+        );
+        assert_eq!(resolve_len, 11);
+        assert_eq!(&buf[..11], b"BSTsnWoslP4");
+
+        // Deactivating YTM retires its grant and refuses YTM while leaving LRCLIB active.
+        assert_eq!(fixture_session_deactivate(handle, ytm.as_ptr(), ytm.len() as u64), 0);
+        assert_eq!(
+            fixture_session_invoke(
+                handle,
+                b"BSTsnWoslP4".as_ptr(),
+                11,
+                buf.as_mut_ptr(),
+                buf.len() as u64
+            ),
+            -7
+        );
+        let warm_lrclib =
+            fixture_session_invoke(handle, b"lyrics".as_ptr(), 6, buf.as_mut_ptr(), buf.len() as u64);
+        assert_eq!(warm_lrclib, n1);
+
+        // Reactivating YTM on the same runtime restores resolution.
+        assert_eq!(fixture_session_activate(handle, ytm.as_ptr(), ytm.len() as u64), 0);
+        let recovered = fixture_session_invoke(
+            handle,
+            b"BSTsnWoslP4".as_ptr(),
+            11,
+            buf.as_mut_ptr(),
+            buf.len() as u64,
+        );
+        assert_eq!(recovered, 11);
+        assert_eq!(&buf[..11], b"BSTsnWoslP4");
+
+        assert_eq!(fixture_session_close(handle), 0);
+    }
+}
+
