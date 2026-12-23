@@ -344,3 +344,22 @@ JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_VideoTracksCheck_videoTrac
     blood_thread_leave();
     return trap ? -1 : (jlong)code;
 }
+
+// HTTP download transfer, offline file loss and live range stream fallback runs
+// the whole two-session scenario synchronously on the media-check worker thread.
+// Returns 0 on full pass, the Blood step code on failure, -1 on trap or bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_DownloadFallbackCheck_downloadFallbackCheck(
+        JNIEnv *env, jclass type, jbyteArray path, jlong downloadBytes, jlong offlineMs,
+        jlong streamMs) {
+    (void)type;
+    char db[4096];
+    if (downloadBytes <= 0 || offlineMs <= 0 || streamMs <= 0 || offlineMs >= streamMs
+            || !copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) {
+        return -1;
+    }
+    int64_t code = vc_download_fallback_check((const uint8_t *)db, strlen(db),
+            (uint64_t)downloadBytes, (uint64_t)offlineMs, (uint64_t)streamMs);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}

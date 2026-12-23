@@ -1,0 +1,112 @@
+namespace mediaprobe
+
+// Real HTTP download transfer, verified offline copy, file loss and live
+// HTTP Range stream fallback across a SQLite v5 restart. Two host sessions
+// share only a checkpoint, never a live load. The streams catalog travels
+// inside storage.Resources so the stream link survives without its grant.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+
+priv fn fallback_scenario(path: str, download_bytes: u64, offline_ms: u64, stream_ms: u64) -> i64 needs { std.sys.Fs } {
+    if download_bytes < 2 || offline_ms == 0 || stream_ms == 0 { return 1 }
+    if offline_ms >= stream_ms { return 2 }
+
+    let song = vehicoule.Recording { id: 77 }
+    let item: vehicoule.Item = .Track(song)
+    let provider = vehicoule.Provider { id: 2 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 77 }
+    let download_source: vehicoule.Source = .Download(500)
+
+    // Session 1: host catalog lives inside storage.Resources from the start.
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let resources = storage.Resources.new()
+
+    // Step 1: real host grant, stream link, save and favorite.
+    resources.streams.configure(provider, vehicoule.ProviderAccess { music: true }, true)
+    resources.streams.link_stream(item, provider, 77) catch {
+        vehicoule.UnsupportedStream {} => return 3
+        vehicoule.SourceConflict { .. } => return 4
+    }
+    if model.save(item) != .Saved(item) { return 5 }
+    if model.set_favorite(item, true) != .Favorite(item) { return 6 }
+
+    // Step 2: download transfer start -> progress -> complete -> verified.
+    let job = vehicoule.Download.new(1, 500, item)
+    let .Some(attempt) = job.start() else { return 7 }
+    let half = download_bytes / 2
+    let .Ok(.Applied) = try job.update(mut resources.streams, .Progress { attempt, bytes: half }) else { return 8 }
+    let .Ok(.Applied) = try job.update(mut resources.streams, .Progress { attempt, bytes: download_bytes }) else { return 9 }
+    let .Ok(.Applied) = try job.update(mut resources.streams, .Complete { attempt }) else { return 10 }
+    let .Ok(.Published) = try job.update(mut resources.streams, .Verified { attempt }) else { return 11 }
+    if job.bytes() != download_bytes { return 12 }
+    if resources.streams.resolve(item) != .Some(download_source) { return 13 }
+
+    // Step 3: enqueue, play and advance to offline_ms on the verified download.
+    let entry = model.enqueue(song) catch { vehicoule.QueueExhausted { .. } => return 14 }
+    let .Some(playback) = model.play_music(entry) else { return 15 }
+    let load1 = playback.load
+    let retry = app.PlaybackRetry.new()
+    let .Some(first) = model.begin_source(mut retry, resources.streams) else { return 16 }
+    if first.source != download_source || first.load != load1 { return 17 }
+    if model.source_sample(retry, first, .None, offline_ms) != .Position(load1) { return 18 }
+    if model.sessions_view().music_ms() != offline_ms { return 19 }
+
+    // Step 4: lose the offline file. The transient failure excludes the lost
+    // download for this attempt; the revocation unlinks it from the catalog.
+    let .Retry { request: next, position_ms } = model.source_failed(mut retry, first, .Transient, resources.streams) else { return 20 }
+    if next.source != stream { return 21 }
+    if next.load == load1 { return 22 }
+    if position_ms != offline_ms { return 23 }
+    let .Ok(.Applied) = try job.update(mut resources.streams, .Revoked { attempt }) else { return 24 }
+    if job.source().is_some() { return 25 }
+    if resources.streams.resolve(item) != .Some(stream) { return 26 }
+
+    // Step 5: fresh load2 on the live stream preserves offline_ms, rejects a
+    // delayed load1 sample, accepts the resumed stream sample, then saves.
+    let load2 = next.load
+    let delayed_ms = offline_ms + (stream_ms - offline_ms) / 2
+    if model.position(load1, delayed_ms) != .None { return 27 }
+    if model.source_sample(retry, next, .None, stream_ms) != .Position(load2) { return 28 }
+    if model.sessions_view().music_ms() != stream_ms { return 29 }
+    if !model.pause(load2) { return 30 }
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), resources)
+    if !saved.is_ok() { return 31 }
+
+    // Step 6: Session 2 restore. The download handle is gone; the stream link
+    // survived but resolve stays .None until the host renews the grant.
+    let .Ok(state) = try storage.load(path, 2) else { return 32 }
+    if state.resources.streams.owner(download_source) is .Some(_) { return 33 }
+    if state.resources.streams.owner(stream) != .Some(item) { return 34 }
+    if state.resources.streams.resolve(item) is .Some(_) { return 35 }
+    state.resources.streams.configure(provider, vehicoule.ProviderAccess { music: true }, true)
+    if state.resources.streams.resolve(item) != .Some(stream) { return 36 }
+
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 37 }
+    if !restored.is_favorite(item) { return 38 }
+    if restored.items().len() != 1 || restored.items()[0] != item { return 39 }
+    let .Some(restored_entry) = restored.selected() else { return 40 }
+    let .Some(resumed) = restored.play_music(restored_entry) else { return 41 }
+    if resumed.position_ms != stream_ms { return 42 }
+    0
+}
+
+@export("vc_download_fallback_check")
+pub fn download_fallback_check(input: [u8], download_bytes: u64, offline_ms: u64, stream_ms: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        fallback_scenario(path, download_bytes, offline_ms, stream_ms)
+    }
+}
+
+test "download fallback transfers, loses the offline copy and resumes from a live stream across SQLite v5 restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-fallback-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "fallback.db")
+        assert fallback_scenario(db, 352844, 700, 1400) == 0
+        assert fallback_scenario(db, 0, 700, 1400) == 1
+        assert fallback_scenario(db, 352844, 1400, 700) == 2
+    }
+}

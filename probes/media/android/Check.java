@@ -89,7 +89,8 @@ public final class Check extends Activity {
                     + "\n" + check("Permission revoke and relink", LocalFileRelinkCheck::run)
                     + "\n" + check("Read while listening", ReadWhileListeningCheck::run)
                     + "\n" + check("Queue after restore", QueueRestoreCheck::run)
-                    + "\n" + check("Video tracks and alternate cuts", VideoTracksCheck::run);
+                    + "\n" + check("Video tracks and alternate cuts", VideoTracksCheck::run)
+                    + "\n" + check("HTTP download fallback", DownloadFallbackCheck::run);
             android.util.Log.i("MediaCheck", "Result:\n" + result);
             runOnUiThread(() -> status.setText(result));
         }, "media-check").start();
