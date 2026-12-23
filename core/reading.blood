@@ -35,3 +35,13 @@ pub fn Reading.page(r: Reading, layout: Layout) -> Option<u64> { r.pages.lookup(
 
 pub fn Reading.editions(r: Reading) -> [Edition] { r.passages.keys_view() }
 pub fn Reading.layouts(r: Reading) -> [Layout] { r.pages.keys_view() }
+
+/// Remove the passage for an edition. Returns true when a value was present.
+pub fn Reading.clear_passage(mut r: Reading, edition: Edition) -> bool {
+    r.passages.remove(edition).is_some()
+}
+
+/// Remove the page for a layout. Returns true when a value was present.
+pub fn Reading.clear_page(mut r: Reading, layout: Layout) -> bool {
+    r.pages.remove(layout).is_some()
+}

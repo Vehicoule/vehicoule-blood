@@ -11,11 +11,11 @@
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The actual Flutter shell and Android bridge remain open.
 - [Books](../core/books.blood) validate bookmark coordinates against known chapter and layout bounds. [History](../core/history.blood) preserves retention, order, opt-out and the last sequence across process restarts.
 - [Search](core/search.md) and [downloads](core/downloads.md) accept controlled host events. A host deadline settles one provider and preserves partial results. Real provider I/O and offline storage remain open.
-- [Journey coverage](migration/parity.md) covers stream correction and undo, audio interruptions and decoder replacement with fresh loads. Three-way progress merge is tested per cut, edition or layout. Real host retries and cross-device transport remain open.
+- [Journey coverage](migration/parity.md) covers stream correction and undo, audio interruptions and decoder replacement with fresh loads. Application merges progress per cut, edition or layout and protects the active cut. Music pages use indexed disc groups. Lyrics callbacks and attached clients reject stale operations. Real host retries and cross-device transport remain open.
 
 ## Next
 
-1. Use the 22 [domain reports](migration/inventory.md) to check host access validation and progress reconciliation through Application.
+1. Use the 22 [domain reports](migration/inventory.md) to check portable playlist identity, cross-device privacy, book and episode navigation, and provider capabilities.
 2. Complete headless scenarios in the [coverage table](migration/parity.md). Retain asynchronous payload ownership and Flutter shutdown tests for M4.
 3. Queue allocation now fails before exhaustion. Ensure fresh session IDs at the host boundary and integrate seek tags with the decoder. Video and reading actions are available through Application.
 

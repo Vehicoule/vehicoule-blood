@@ -49,6 +49,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D47 | Save history, retention, opt-out and sequence together in database v3. Upgrade older databases with zero retention. | Upgrading a library must not silently start collecting playback history. A restart must preserve an explicit clear. |
 | D48 | Scope playlist revisions to the host session and playlist. Require the displayed revision on edits from asynchronous clients. | Restored playlists start at revision zero. Another playlist or host must never accept that token. Revisions stay outside the portable snapshot. |
 | D49 | Bind file verification to a fresh registry scope, file ID, item and attempt. Removal and revocation invalidate pending checks. | A late result must not restore a lost grant. The host still verifies file identity and access before linking or opening. |
+| D50 | Keep a single active client on Application. Scope attachments by host session and generation. Reject detached and superseded callers. | A replacement view can read current playback and its favorite state without replaying missed events. |
+| D51 | Accept lyrics replies only from the expected provider on the active music load. Advance on unavailable or unusable text. Surface transient errors and policy denials immediately. | A stale callback must never start another fetch or replace lyrics for a new load. |
 
 ## Under evaluation
 

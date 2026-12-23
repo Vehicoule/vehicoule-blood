@@ -61,6 +61,9 @@ pub fn Sessions.new(session: u64) -> Sessions {
     Sessions { state: move state, reading: Reading.new(), active: .None }
 }
 
+/// Host identity used to retire client commands across process restarts.
+pub fn Sessions.session_id(s: Sessions) -> u64 { s.state.session }
+
 pub fn Sessions.restore(move saved: Checkpoint) -> Sessions {
     Sessions { state: move saved.state, reading: move saved.reading, active: .None }
 }
@@ -88,6 +91,42 @@ pub fn Sessions.selected(s: Sessions) -> Option<Entry> { s.state.selected }
 pub fn Sessions.music_ms(s: Sessions) -> u64 { s.state.music_ms }
 
 pub fn Sessions.video_ms(s: Sessions, cut: Cut) -> Option<u64> { s.state.videos.lookup(cut) }
+
+/// Read the local progress value for a slot, if any.
+pub fn Sessions.progress(s: Sessions, slot: ProgressSlot) -> Option<PortableProgress> {
+    match slot {
+        .Video(cut) => {
+            let .Some(ms) = s.video_ms(cut) else { return .None }
+            .Some(.Video { cut: cut, ms: ms })
+        }
+        .Passage(edition) => {
+            let .Some(p) = s.reading.passage(edition) else { return .None }
+            .Some(.Passage { edition: edition, passage: p })
+        }
+        .Page(layout) => {
+            let .Some(page) = s.reading.page(layout) else { return .None }
+            .Some(.Page { layout: layout, page: page })
+        }
+    }
+}
+
+/// Apply a portable progress value to the matching local slot.
+pub fn Sessions.apply_progress(mut s: Sessions, progress: PortableProgress) {
+    match progress {
+        .Video { cut, ms } => { s.state.videos.insert(cut, ms) }
+        .Passage { edition, passage } => s.reading.mark_passage(edition, passage)
+        .Page { layout, page } => s.reading.mark_page(layout, page)
+    }
+}
+
+/// Clear the local value for a slot. Returns true when a value was removed.
+pub fn Sessions.clear_progress(mut s: Sessions, slot: ProgressSlot) -> bool {
+    match slot {
+        .Video(cut) => s.state.videos.remove(cut).is_some()
+        .Passage(edition) => s.reading.clear_passage(edition)
+        .Page(layout) => s.reading.clear_page(layout)
+    }
+}
 
 pub fn Sessions.active(s: Sessions) -> Option<Playback> {
     let .Some(playing) = s.active else { return .None }

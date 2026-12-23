@@ -1,0 +1,78 @@
+namespace app
+
+/// One attached client generation. Only attach mints tokens; the private
+/// field keeps other namespaces from forging one.
+@derive(Copy, Eq)
+pub struct Client {
+    priv session: u64
+    priv generation: u64
+}
+
+/// A typed refusal at the client boundary, distinct from Change.None (a no-op).
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// The command carries a token from a retired client generation.
+    Stale
+}
+
+/// The result of a client command: applied (possibly a no-op) or refused.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Applied { change: Change }
+    Refused { refusal: Refusal }
+}
+
+/// What a newly attached client renders first. A reattached client reconverges
+/// from this snapshot instead of replaying events missed while it was away.
+@derive(Eq)
+pub struct Snapshot {
+    pub active: Option<vehicoule.Playback>
+    pub playing: Option<vehicoule.Item>
+    pub favorite: bool
+}
+
+/// The token and initial snapshot handed to one attaching client.
+pub struct Attachment {
+    pub client: Client
+    pub snapshot: Snapshot
+}
+
+@derive(Copy)
+pub struct AttachmentExhausted {}
+
+priv fn Application.playback_snapshot(app: Application) -> Snapshot {
+    let playing = app.playing_item()
+    let favorite = if playing is .Some(item) { app.is_favorite(item) } else { false }
+    Snapshot { active: app.active(), playing, favorite }
+}
+
+/// Each attachment replaces the previous client. Never recycle a generation.
+pub fn Application.attach(mut app: Application) -> Attachment fails { AttachmentExhausted } {
+    if app.client_generation == std.u64.MAX { fail AttachmentExhausted {} }
+    app.client_generation += 1
+    app.client_active = true
+    Attachment {
+        client: Client { session: app.sessions.session_id(), generation: app.client_generation },
+        snapshot: app.playback_snapshot()
+    }
+}
+
+pub fn Application.attached(app: Application, client: Client) -> bool {
+    app.client_active && client.session == app.sessions.session_id() && client.generation == app.client_generation
+}
+
+pub fn Application.detach(mut app: Application, client: Client) -> bool {
+    if !app.attached(client) { return false }
+    app.client_active = false
+    true
+}
+
+pub fn Application.snapshot(app: Application, client: Client) -> Option<Snapshot> {
+    if !app.attached(client) { return .None }
+    .Some(app.playback_snapshot())
+}
+
+pub fn Application.client_favorite(mut app: Application, client: Client, item: vehicoule.Item, value: bool) -> Outcome {
+    if !app.attached(client) { return .Refused(.Stale) }
+    .Applied(app.set_favorite(item, value))
+}

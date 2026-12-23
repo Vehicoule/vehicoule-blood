@@ -2,6 +2,8 @@ namespace app
 
 /// The host keeps this state alive when a view or surface is replaced.
 pub struct Application {
+    priv client_generation: u64 = 0
+    priv client_active: bool = false
     priv lyrics: Option<vehicoule.Lyrics> = .None
     priv video: Option<vehicoule.VideoTracks> = .None
     priv seek_serial: u64 = 0
