@@ -8,5 +8,5 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "ui.android", source: .Blood, allow_ffi: true }
     ]
-    ffi: .Some { value: Ffi { symbols: ["blood_android_*"] } }
+    ffi: .Some { value: Ffi { symbols: ["blood_android_*", "vehicoule_texels"] } }
 }

@@ -1,7 +1,7 @@
 namespace rendercheck
 
-// Two synthetic BGRA frames with the light in a different place. No decoder.
-priv fn sea_bgra(late: bool) -> Vec<u8> {
+// Two synthetic frames with the light in a different place. No decoder.
+priv fn sea_pixels(late: bool, bgra: bool) -> Vec<u8> {
     let bytes = Vec.with_capacity<u8>(320 * 180 * 4)
     for y in 0..180 {
         for x in 0..320 {
@@ -37,9 +37,9 @@ priv fn sea_bgra(late: bool) -> Vec<u8> {
                 b = 52
                 if y >= 75 && y < 78 { r = 255; g = 226; b = 131 }
             }
-            bytes.push(b.to_u8())
+            bytes.push((if bgra { b } else { r }).to_u8())
             bytes.push(g.to_u8())
-            bytes.push(r.to_u8())
+            bytes.push((if bgra { r } else { b }).to_u8())
             bytes.push(255u8)
         }
     }

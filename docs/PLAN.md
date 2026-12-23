@@ -26,6 +26,8 @@ Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover source
 
 The [render probe](../probes/render/README.md) shares one Blood scene between macOS and Android. Verify the pinned renderer first. Record any adapter or renderer changes separately. Synthetic frames exercise composition. Playback with a decoder and timed subtitles still needs verification.
 
+Offscreen Metal passed the pixel checks. On the Android 14 emulator, stock Blood 0.0.19 skipped images. The optional Vulkan pass displayed artwork and both synthetic frames with subtitles. Theme, language and text size survived backgrounding.
+
 Before choosing the Android host, verify artwork, surface recreation, font scaling, TalkBack and touch on hardware. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
 ## Release criteria

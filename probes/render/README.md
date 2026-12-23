@@ -17,3 +17,11 @@ Run `./dev build android` for the ARM64 debug APK at `probes/render/.blood/andro
 On the Android 14 emulator, switch languages, enlarge the text and change themes. Check that the paragraph reflows and that a cancelled touch never activates a control. Rotate the device and check the same three settings after recreation.
 
 Blood 0.0.19 draws rounded rectangles and single-line text via Vulkan. Its [renderer](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/vulkan_android.c#L1248-L1255) skips image and icon batches. Expect empty media areas on the stock path. The probe draws the heart as text and measures individual lines for the chapter. The [accessibility callback](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/native_activity.c#L1171-L1191) discards the semantic tree. TalkBack support and production system insets remain open.
+
+### Optional Vulkan textures
+
+Run `./dev build android-textures` for `probes/render/.blood/android/texture/rendercheck.apk`. Both variants use the same application ID and debug key. Installing one replaces the other.
+
+The [build step](android/texture/prepare.sh) compiles two shaders and patches a generated copy of the pinned host. It fails if the expected insertion points change. The package cache and stock APK stay untouched.
+
+The pass preloads a cover and two synthetic RGBA frames during renderer creation. Check the rounded corners, subtitle and sun position (left in Graphite, right in Zinc). Switch languages, enlarge the text and return from the background. The same settings and image should remain visible. This exercises composition only. Decoder output, frame pacing and continuous texture updates need a separate test.

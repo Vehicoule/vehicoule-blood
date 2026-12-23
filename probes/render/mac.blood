@@ -15,7 +15,7 @@ priv fn capture(light: bool, french: bool, path: str) -> u8 needs { ui.WindowHos
     let app = Sample { light, french, cover, frame: ui.ImageId.external(slot) }
     let scene = ui.Scene.open<Msg>(48, 368.0, 620.0)
     for late in [false, true] {
-        let pixels = sea_bgra(late)
+        let pixels = sea_pixels(late, true)
         if !sh.upload_external(slot, pixels.view_of(), 320, 180, .Bgra8) { return 5 }
         if late { scene.pending = .Paint }
         let kind = scene.step_host(app, mut sh)

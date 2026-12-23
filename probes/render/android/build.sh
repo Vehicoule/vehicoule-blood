@@ -36,7 +36,13 @@ UI_PKG="$PWD/.blood/pkgs/$UI_HASH"; UI_ANDROID_PKG="$PWD/.blood/pkgs/$UI_ANDROID
 for x in "$UI_PKG" "$UI_ANDROID_PKG"; do [ -d "$x" ] || fail "pinned package not fetched at $x"; done
 [ -f "$UI_ANDROID_PKG/AndroidApp.h" ] || fail "AndroidApp.h missing in pinned ui.android package"
 
-OUT="$PWD/.blood/android"; SO="$OUT/lib/arm64-v8a/libprobe.so"
+BASE="$PWD/.blood/android"
+case "${1:-}" in
+    "") OUT="$BASE" ;;
+    --textures) OUT="$BASE/texture" ;;
+    *) fail "unexpected argument: $1" ;;
+esac
+SO="$OUT/lib/arm64-v8a/libprobe.so"
 export OUT NDK_CC
 mkdir -p "$OUT/include/android/host" "$OUT/host" "$OUT/lib/arm64-v8a"
 for header in ui_clips.h ui_host_abi.h ui_host_abi_gen.h mac; do
@@ -47,6 +53,10 @@ for unit in native_activity vulkan_android vulkan_text_android text_android text
     "$NDK_CC" -std=c23 -Wall -Wextra -Werror -fPIC -O2 -fvisibility=hidden -c \
         -I "$OUT/include/android/host" "$UI_ANDROID_PKG/host/$unit.c" -o "$OUT/host/$unit.o"
 done
+if [ "${1:-}" = --textures ]; then
+    export UI_ANDROID_PKG
+    GLSLC="$NDK/shader-tools/darwin-x86_64/glslc" sh android/texture/prepare.sh
+fi
 # The compiler cache does not include the extra NDK objects linked by android/cc.
 rm -f "$SO"
 BLOOD_CC="$PWD/android/cc" blood build rendercheck --target aarch64-linux-android \
@@ -64,7 +74,7 @@ printf '%s\n' "$expected" | while IFS= read -r sym; do
     printf '%s\n' "$exported" | grep -qx "$sym" ||
         fail "AndroidApp.h prototype $sym is not exported by libprobe.so"
 done
-printf '%s\n' '#include "AndroidApp.h"' '#include "frame.h"' 'int main(void) { return 0; }' > "$OUT/abi_check.c"
+printf '%s\n' '#include "AndroidApp.h"' '#include "frame.h"' 'extern uint64_t vehicoule_texels(uint32_t, uint8_t *, size_t);' 'int main(void) { return 0; }' > "$OUT/abi_check.c"
 "$NDK_CC" -std=c23 -Wall -Wextra -Werror -fsyntax-only \
     -I "$UI_ANDROID_PKG" -I "$OUT" "$OUT/abi_check.c" ||
     fail "generated frame.h disagrees with AndroidApp.h"
@@ -80,7 +90,7 @@ rm -f "$UNSIGNED" "$ALIGNED" "$APK"
 [ -s "$UNSIGNED" ] || fail "zip produced no fresh unsigned APK"
 "$BT/zipalign" -f -P 16 4 "$UNSIGNED" "$ALIGNED"
 [ -s "$ALIGNED" ] || fail "zipalign produced no fresh aligned APK"
-KEYSTORE="$OUT/debug.keystore"
+KEYSTORE="$BASE/debug.keystore"
 if [ ! -f "$KEYSTORE" ]; then
     "$KEYTOOL" -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
         -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
