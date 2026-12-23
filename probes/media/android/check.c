@@ -311,3 +311,36 @@ JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck
     blood_thread_leave();
     return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
 }
+
+// Queue restore with duplicate occurrences + stale command replay runs the whole
+// three-session scenario synchronously on the media-check worker thread.
+// Returns 0 on full pass, the Blood step code on failure, -1 on trap or bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_QueueRestoreCheck_queueRestoreCheck(
+        JNIEnv *env, jclass type, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) return -1;
+    int64_t code = vc_queue_restore_check((const uint8_t *)db, strlen(db));
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}
+
+// Multi-track video audio/subtitle switching + alternate cut isolation runs the
+// whole two-session scenario synchronously on the media-check worker thread.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_VideoTracksCheck_videoTracksCheck(
+        JNIEnv *env, jclass type, jbyteArray path, jlong audioFirst, jlong audioSecond,
+        jlong subtitleFirst, jlong subtitleSecond) {
+    (void)type;
+    char db[4096];
+    if (audioFirst <= 0 || audioSecond <= 0 || subtitleFirst <= 0 || subtitleSecond <= 0
+            || !copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) {
+        return -1;
+    }
+    int64_t code = vc_video_tracks_check((const uint8_t *)db, strlen(db),
+            (uint64_t)audioFirst, (uint64_t)audioSecond,
+            (uint64_t)subtitleFirst, (uint64_t)subtitleSecond);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}

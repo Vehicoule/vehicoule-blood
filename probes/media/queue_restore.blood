@@ -1,0 +1,164 @@
+namespace mediaprobe
+
+// Queue restore with duplicate occurrences and stale platform command replay.
+// Three host sessions share only SQLite v5 checkpoints, never live loads.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+
+priv fn queue_restore_scenario(path: str) -> i64 needs { std.sys.Fs } {
+    let song = vehicoule.Recording { id: 3 }
+    let other = vehicoule.Recording { id: 4 }
+
+    // Session 1: enqueue two distinct tracks plus a duplicate occurrence.
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let old_first = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 1
+    }
+    let old_second = model.enqueue(other) catch {
+        vehicoule.QueueExhausted { .. } => return 2
+    }
+    let old_duplicate = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 3
+    }
+    let .Some(playback) = model.play_music(old_duplicate) else { return 4 }
+    let old_load = playback.load
+    let advanced = model.position(old_load, 1400)
+    if advanced != .Position(old_load) { return 5 }
+    if !model.set_shuffle(true, 57) { return 6 }
+    if !model.set_repeat(.All) { return 7 }
+    let saved_encode = model.sessions_view().encode()
+    // The fixture pins serials: 1 and 3 are the duplicate occurrences, 3 is selected.
+    if !saved_encode.contains("\"serial\":1,\"recording\":3") { return 8 }
+    if !saved_encode.contains("\"serial\":3,\"recording\":3") { return 9 }
+    if !saved_encode.contains("\"selected\":3") { return 10 }
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved.is_ok() { return 11 }
+
+    // Session 2: restore into a fresh host session ID.
+    let .Ok(state) = try storage.load(path, 2) else { return 12 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 13 }
+    if restored.sessions_view().encode() != saved_encode { return 14 }
+    let entries: Vec<vehicoule.Entry> = []
+    for entry in restored.queue() { entries.push(entry) }
+    if entries.len() != 3 { return 15 }
+    let .Some(selected) = restored.selected() else { return 16 }
+    let duplicates: u64 = 0
+    let others: u64 = 0
+    let first_duplicate: Option<vehicoule.Entry> = .None
+    for entry in entries.view_of() {
+        let track = restored.queued_track(entry)
+        if track == .Some(song) {
+            duplicates += 1
+            if entry != selected { first_duplicate = .Some(entry) }
+        }
+        if track == .Some(other) { others += 1 }
+    }
+    // All three occurrences survive, and the selected one is the second duplicate.
+    if duplicates != 2 || others != 1 { return 17 }
+    let .Some(restored_first) = first_duplicate else { return 18 }
+    if restored.queued_track(selected) != .Some(song) { return 19 }
+
+    // Stale Session 1 platform commands are rejected by restored Session 2.
+    if !restored.play_music(old_first).is_none() { return 20 }
+    if !restored.play_music(old_second).is_none() { return 21 }
+    if !restored.play_music(old_duplicate).is_none() { return 22 }
+    if restored.remove_queued(old_first) { return 23 }
+    let stale_position = restored.position(old_load, 900)
+    if stale_position != .None { return 24 }
+    if restored.ended(old_load) != .Ignored { return 25 }
+    if restored.pause(old_load) { return 26 }
+    if !restored.seek(old_load, 500).is_none() { return 27 }
+
+    // A fresh Session 2 load fences off focus callbacks tagged with the old load.
+    let .Some(fresh) = restored.play_music(selected) else { return 28 }
+    if fresh.position_ms != 1400 { return 29 }
+    let focus = app.AudioFocus.new()
+    let _ = focus.apply(.Begin { load: fresh.load })
+    if focus.load() != .Some(fresh.load) { return 30 }
+    let stale_loss = focus.apply(.Lost { load: old_load, kind: .Permanent })
+    if stale_loss != .None { return 31 }
+    let stale_gain = focus.apply(.Gained { load: old_load })
+    if stale_gain != .None { return 32 }
+    if focus.load() != .Some(fresh.load) { return 33 }
+
+    // Queue and selection are completely unchanged after every stale replay.
+    if restored.sessions_view().encode() != saved_encode { return 34 }
+    let .Some(still_selected) = restored.selected() else { return 35 }
+    if still_selected != selected { return 36 }
+    let remaining: Vec<vehicoule.Entry> = []
+    for entry in restored.queue() { remaining.push(entry) }
+    if remaining.len() != 3 { return 37 }
+
+    // Fresh Session 2 commands: remove only the first duplicate occurrence.
+    if !restored.remove_queued(restored_first) { return 38 }
+    let kept: Vec<vehicoule.Entry> = []
+    for entry in restored.queue() { kept.push(entry) }
+    if kept.len() != 2 { return 39 }
+    let songs_left: u64 = 0
+    let others_left: u64 = 0
+    for entry in kept.view_of() {
+        let track = restored.queued_track(entry)
+        if track == .Some(song) { songs_left += 1 }
+        if track == .Some(other) { others_left += 1 }
+    }
+    if songs_left != 1 || others_left != 1 { return 40 }
+    let .Some(kept_selected) = restored.selected() else { return 41 }
+    if kept_selected != selected { return 42 }
+    if restored.queued_track(kept_selected) != .Some(song) { return 43 }
+
+    // Play the restored selected occurrence: a fresh load resumes at 1400 ms.
+    let .Some(resumed) = restored.play_music(kept_selected) else { return 44 }
+    let load2 = resumed.load
+    if resumed.position_ms != 1400 { return 45 }
+    if load2 == fresh.load { return 46 }
+    let advanced2 = restored.position(load2, 1750)
+    if advanced2 != .Position(load2) { return 47 }
+
+    // Stale Session 1 load commands stay rejected while Session 2 plays.
+    let stale_playing = restored.position(old_load, 900)
+    if stale_playing != .None { return 48 }
+    if restored.ended(old_load) != .Ignored { return 49 }
+    if restored.pause(old_load) { return 50 }
+    if !restored.seek(old_load, 500).is_none() { return 51 }
+    let .Some(current) = restored.active() else { return 52 }
+    if current.load != load2 || current.position_ms != 1750 { return 53 }
+
+    let second_encode = restored.sessions_view().encode()
+    let saved2 = try storage.save(path, restored.library_view(), restored.sessions_view(),
+        restored.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved2.is_ok() { return 54 }
+
+    // Session 3: two entries remain and the selected occurrence resumes at 1750 ms.
+    let .Ok(state3) = try storage.load(path, 3) else { return 55 }
+    let third = app.Application.restore(move state3.library, move state3.sessions, move state3.metadata)
+    if !third.active().is_none() { return 56 }
+    if third.sessions_view().encode() != second_encode { return 57 }
+    let final_entries: Vec<vehicoule.Entry> = []
+    for entry in third.queue() { final_entries.push(entry) }
+    if final_entries.len() != 2 { return 58 }
+    let .Some(final_selected) = third.selected() else { return 59 }
+    if third.queued_track(final_selected) != .Some(song) { return 60 }
+    if !third.play_music(old_first).is_none() { return 61 }
+    let stale_third = third.position(load2, 100)
+    if stale_third != .None { return 62 }
+    let .Some(resumed3) = third.play_music(final_selected) else { return 63 }
+    if resumed3.position_ms != 1750 { return 64 }
+    0
+}
+
+@export("vc_queue_restore_check")
+pub fn queue_restore_check(input: [u8]) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { queue_restore_scenario(path) }
+}
+
+test "queue restore keeps duplicate occurrences and rejects stale session commands across SQLite v5 restarts" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-queue-restore-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "queue-restore.db")
+        assert queue_restore_scenario(db) == 0
+    }
+}
