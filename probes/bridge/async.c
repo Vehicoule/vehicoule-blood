@@ -57,12 +57,24 @@ typedef void (*wire_listener)(int64_t id, int32_t size, uint8_t *response);
 #define WIRE_RESPONSE_CAP 8192
 void vca_release(uint8_t *response) { free(response); }
 
+// Command kinds processed on the owner thread. VCA_CMD_FAVORITE is the legacy
+// synchronous favorite path; every other kind requires a wire listener.
+enum {
+  VCA_CMD_FAVORITE = 0,
+  VCA_CMD_WIRE_SEND = 1,
+  VCA_CMD_REPLACE_LOAD = 2,
+  VCA_CMD_SET_REGION = 3,
+  VCA_CMD_SET_PROVIDER_DISABLED = 4,
+  VCA_CMD_DEVICE_CHECK = 5,
+  VCA_CMD_SET_SAVED = 6,
+};
+
 typedef struct vca_command {
   struct vca_command *next;
   int64_t id;
-  uint64_t recording;
-  bool value;
-  bool replace_load;
+  uint64_t recording; // provider id for the device probes
+  bool value;         // disabled / host_declared / saved
+  int32_t kind;
   size_t size;
   uint8_t input[];
 } vca_command;
@@ -161,21 +173,57 @@ static void vca_owner_loop(uint64_t handle) {
       // Allocate before dispatch so allocation failure cannot lose a mutation.
       uint8_t *out = malloc(WIRE_RESPONSE_CAP);
       int32_t size = -1;
-      if (cmd->replace_load) {
-        if (out) {
+      if (out) {
+        switch (cmd->kind) {
+        case VCA_CMD_REPLACE_LOAD: {
           uint64_t serial = vc_wire_replace_load(handle);
           if (serial > 0 && blood_last_trap_code() == 0) {
             int n = snprintf((char *)out, WIRE_RESPONSE_CAP, "[\"%" PRIu64 "\"]", serial);
             if (n > 0 && n < WIRE_RESPONSE_CAP) size = (int32_t)n;
           }
+          break;
         }
-      } else {
-        const int32_t sent = out ? vc_wire_send(handle, cmd->input, cmd->size) : -1;
-        if (sent < 0) size = sent;
-        if (sent == 1 && blood_last_trap_code() == 0) {
-          uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
-          if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
-            size = (int32_t)n;
+        case VCA_CMD_SET_REGION:
+        case VCA_CMD_SET_PROVIDER_DISABLED:
+        case VCA_CMD_SET_SAVED: {
+          // Status codes travel as data so the driver can assert exact codes.
+          int32_t rc;
+          if (cmd->kind == VCA_CMD_SET_REGION) {
+            rc = vc_wire_set_region(handle, cmd->input, cmd->size);
+          } else if (cmd->kind == VCA_CMD_SET_PROVIDER_DISABLED) {
+            rc = vc_wire_set_provider_disabled(handle, cmd->recording, cmd->value);
+          } else {
+            rc = vc_wire_set_saved(handle, cmd->value);
+          }
+          if (blood_last_trap_code() == 0) {
+            int n = snprintf((char *)out, WIRE_RESPONSE_CAP, "[%" PRId32 "]", rc);
+            if (n > 0 && n < WIRE_RESPONSE_CAP) size = (int32_t)n;
+          }
+          break;
+        }
+        case VCA_CMD_DEVICE_CHECK: {
+          // Blood writes the JSON object after a leading '['; close the array
+          // so the Dart listener decodes a one-element response list.
+          int64_t n = vc_wire_device_check(handle, cmd->recording, cmd->value,
+                                           out + 1, WIRE_RESPONSE_CAP - 2);
+          if (n >= 0 && n <= (int64_t)(WIRE_RESPONSE_CAP - 2) &&
+              blood_last_trap_code() == 0) {
+            out[0] = '[';
+            out[n + 1] = ']';
+            size = (int32_t)n + 2;
+          }
+          break;
+        }
+        default: { // VCA_CMD_WIRE_SEND
+          const int32_t sent = vc_wire_send(handle, cmd->input, cmd->size);
+          if (sent < 0) size = sent;
+          if (sent == 1 && blood_last_trap_code() == 0) {
+            uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
+            if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
+              size = (int32_t)n;
+          }
+          break;
+        }
         }
       }
       if (size < 0) { free(out); out = NULL; }
@@ -304,11 +352,11 @@ int32_t vca_persistent_start(uint64_t session, wire_listener listener,
   return start_owner(session, NULL, listener, false, true, path, len);
 }
 
-static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input,
-                       size_t size, bool replace_load) {
+static int64_t enqueue(int32_t kind, uint64_t recording, bool value,
+                       const uint8_t *input, size_t size) {
   pthread_mutex_lock(&g.lock);
   if (!g.started || g.stop_requested ||
-      (g.wire != NULL) != (input != NULL || replace_load)) {
+      (g.wire != NULL) != (kind != VCA_CMD_FAVORITE)) {
     pthread_mutex_unlock(&g.lock);
     return VCA_ENQ_NOT_RUNNING;
   }
@@ -330,7 +378,7 @@ static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input,
   cmd->id = id;
   cmd->recording = recording;
   cmd->value = value;
-  cmd->replace_load = replace_load;
+  cmd->kind = kind;
   cmd->size = size;
   if (input) memcpy(cmd->input, input, size);
   cmd->next = NULL;
@@ -347,16 +395,33 @@ static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input,
 }
 
 int64_t vca_favorite(uint64_t recording, bool value) {
-  return enqueue(recording, value, NULL, 0, false);
+  return enqueue(VCA_CMD_FAVORITE, recording, value, NULL, 0);
 }
 
 int64_t vca_wire_send(const uint8_t *input, size_t size) {
   if (!input || !size || size > 4096) return -5;
-  return enqueue(0, false, input, size, false);
+  return enqueue(VCA_CMD_WIRE_SEND, 0, false, input, size);
 }
 
 int64_t vca_wire_replace_load(void) {
-  return enqueue(0, false, NULL, 0, true);
+  return enqueue(VCA_CMD_REPLACE_LOAD, 0, false, NULL, 0);
+}
+
+int64_t vca_wire_set_region(const uint8_t *input, size_t size) {
+  if (!input || !size || size > 4096) return -5;
+  return enqueue(VCA_CMD_SET_REGION, 0, false, input, size);
+}
+
+int64_t vca_wire_set_provider_disabled(uint64_t provider_id, bool disabled) {
+  return enqueue(VCA_CMD_SET_PROVIDER_DISABLED, provider_id, disabled, NULL, 0);
+}
+
+int64_t vca_wire_device_check(uint64_t provider_id, bool host_declared) {
+  return enqueue(VCA_CMD_DEVICE_CHECK, provider_id, host_declared, NULL, 0);
+}
+
+int64_t vca_wire_set_saved(bool saved) {
+  return enqueue(VCA_CMD_SET_SAVED, 0, saved, NULL, 0);
 }
 
 int32_t vca_stop(void) {

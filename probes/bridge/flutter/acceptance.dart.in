@@ -25,6 +25,13 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     if (state.liked || state.positionMs != 0) {
       throw StateError('Unexpected initial state');
     }
+    // Save the fixture recording while it plays; the restart must restore it.
+    if (await owner.setSaved(true) != 0) {
+      throw StateError('setSaved(true) failed');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != true) {
+      throw StateError('Save did not apply');
+    }
     final sought = await state.send(
       PlaybackCommand(
         action: PlaybackAction.seek,
@@ -101,28 +108,83 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
           'Lost seek after restart: ${restored.active?.positionMs}',
         );
       }
+      // The save survived the restart too.
+      if ((await next.deviceCheck(2, false))['saved'] != true) {
+        throw StateError('Lost save after restart');
+      }
+      // D30: unsave while playing keeps the favorite, load and position.
+      final load = restored.active!.load;
+      if (await next.setSaved(false) != 0) {
+        throw StateError('setSaved(false) while playing failed');
+      }
+      if ((await next.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Unsave did not apply');
+      }
+      final afterUnsave = await life.resume();
+      if (!afterUnsave.favorite) {
+        throw StateError('Unsave cleared the favorite');
+      }
+      if (afterUnsave.active?.load != load) {
+        throw StateError('Unsave replaced the active load');
+      }
+      if (afterUnsave.active?.positionMs != '90000') {
+        throw StateError(
+          'Unsave moved the position: ${afterUnsave.active?.positionMs}',
+        );
+      }
+    } finally {
+      await life.dispose();
+      await next.close();
+    }
+    // A cold restart restores saved == false, favorite == true, position 90000.
+    final verify = WireOwner(lib, 64, checkpoint: file.path);
+    final verifyLife = ShellLifecycle(
+      BridgeClient(verify.exchange),
+      '64',
+      ItemRef('track', '42'),
+    );
+    try {
+      final restored = await verifyLife.resume();
+      if (!restored.favorite) {
+        throw StateError('Cold restart lost the favorite');
+      }
+      if (restored.active?.positionMs != '90000') {
+        throw StateError(
+          'Cold restart lost the position: ${restored.active?.positionMs}',
+        );
+      }
+      if ((await verify.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Cold restart resurrected the save');
+      }
       file.writeAsStringSync('invalid checkpoint', flush: true);
       try {
-        await life.setFavorite(false);
+        await verifyLife.setFavorite(false);
         throw StateError('Accepted failed save');
       } on BridgeTransportException {
-        if (!(await life.resume()).favorite)
+        if (!(await verifyLife.resume()).favorite)
           throw StateError('Failed rollback');
       }
       try {
-        await life.seek('120000');
+        await verifyLife.seek('120000');
         throw StateError('Accepted failed seek save');
       } on BridgeTransportException {
-        final rolledBack = await life.resume();
+        final rolledBack = await verifyLife.resume();
         if (rolledBack.active?.positionMs != '90000') {
           throw StateError(
             'Failed seek rollback: ${rolledBack.active?.positionMs}',
           );
         }
       }
+      // A damaged checkpoint also refuses the save and rolls the library back.
+      if (await verify.setSaved(true) != -4) {
+        throw StateError('Damaged checkpoint accepted a save');
+      }
+      if ((await verify.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Failed save was not rolled back');
+      }
     } finally {
-      await life.dispose();
-      await next.close();
+      await verifyLife.dispose();
+      await verify.close();
     }
     try {
       final invalid = WireOwner(lib, 63, checkpoint: file.path);
@@ -139,7 +201,7 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     dir.deleteSync(recursive: true);
   }
   const summary =
-      'PASS · seek, load change, resume, disposal, restart, rollback, corruption';
+      'PASS · seek, load change, unsave, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
   runApp(
     const MaterialApp(

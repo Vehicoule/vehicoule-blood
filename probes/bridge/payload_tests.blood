@@ -122,3 +122,104 @@ test "shell wire bridge confirms seeks, applies post-seek position and restores 
     assert fresh_reply.contains("\"target_ms\":\"110000\"") && fresh_reply.contains("\"serial\":\"2\"")
     assert wire_close(handle)
 }
+
+test "durable device probes persist settings and saved flag across restart and roll back on save failure" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-device-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "device.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+        let short = [13u8]
+
+        // Non-durable handles refuse every durable-only probe export.
+        let plain = wire_open(5)
+        assert plain != 0
+        assert dispatch_set_region(plain, std.bytes.of_str("FR")) == -1
+        assert dispatch_set_provider_disabled(plain, 2, true) == -1
+        assert dispatch_set_saved(plain, true) == -1
+        assert wire_device_check(plain, 2, false, mut short) < 0
+        assert short[0] == 13
+        assert wire_device_check(0, 2, false, mut short) < 0
+        assert wire_close(plain)
+
+        let handle = open_checkpoint(6, db)
+        assert handle != 0
+        // Defaults, and the vc_wire_read short-buffer contract.
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        let defaults = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert defaults == "{\"region\":\"world\",\"disabled\":false,\"allowed\":false,\"saved\":false}"
+        let needed = wire_device_check(handle, 2, false, mut short)
+        assert needed == n && short[0] == 13
+        // Malformed and invalid regions are refused without mutation or save.
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte(255)
+        assert dispatch_set_region(handle, bad.view_of()) == -1
+        assert dispatch_set_region(handle, std.bytes.of_str("xx")) == -1
+        assert dispatch_set_region(handle, std.bytes.of_str("fr")) == -1
+        let still = wire_device_check(handle, 2, false, mut room)
+        assert std.text.from_utf8(room.slice(0, still.to_u64()))? == defaults
+        // Valid regions persist, including the world default.
+        assert dispatch_set_region(handle, std.bytes.of_str("world")) == 0
+        assert dispatch_set_region(handle, std.bytes.of_str("FR")) == 0
+        // The opt-out gates access even against a host declaration.
+        assert dispatch_set_provider_disabled(handle, 2, true) == 0
+        let gated = wire_device_check(handle, 2, true, mut room)
+        let gated_text = std.text.from_utf8(room.slice(0, gated.to_u64()))?
+        assert gated_text.contains("\"region\":\"FR\"")
+        assert gated_text.contains("\"disabled\":true")
+        assert gated_text.contains("\"allowed\":false")
+        // The saved flag follows the library.
+        assert dispatch_set_saved(handle, true) == 0
+        let saved = wire_device_check(handle, 2, false, mut room)
+        assert std.text.from_utf8(room.slice(0, saved.to_u64()))?.contains("\"saved\":true")
+        assert wire_close(handle)
+
+        // A cold restart restores region, opt-out and saved flag.
+        let again = open_checkpoint(7, db)
+        assert again != 0
+        let restored = wire_device_check(again, 2, false, mut room)
+        let restored_text = std.text.from_utf8(room.slice(0, restored.to_u64()))?
+        assert restored_text.contains("\"region\":\"FR\"")
+        assert restored_text.contains("\"disabled\":true")
+        assert restored_text.contains("\"allowed\":false")
+        assert restored_text.contains("\"saved\":true")
+        let declared = wire_device_check(again, 2, true, mut room)
+        assert std.text.from_utf8(room.slice(0, declared.to_u64()))?.contains("\"allowed\":false")
+        // Clearing the opt-out never grants access without a host declaration.
+        assert dispatch_set_provider_disabled(again, 2, false) == 0
+        let cleared = wire_device_check(again, 2, false, mut room)
+        let cleared_text = std.text.from_utf8(room.slice(0, cleared.to_u64()))?
+        assert cleared_text.contains("\"disabled\":false")
+        assert cleared_text.contains("\"allowed\":false")
+        let honored = wire_device_check(again, 2, true, mut room)
+        assert std.text.from_utf8(room.slice(0, honored.to_u64()))?.contains("\"allowed\":true")
+        // Unsaving while the fixture plays keeps the remaining state intact.
+        assert dispatch_set_saved(again, false) == 0
+        let unsaved = wire_device_check(again, 2, true, mut room)
+        let unsaved_text = std.text.from_utf8(room.slice(0, unsaved.to_u64()))?
+        assert unsaved_text.contains("\"saved\":false")
+        assert unsaved_text.contains("\"region\":\"FR\"")
+        assert unsaved_text.contains("\"allowed\":true")
+        assert wire_close(again)
+
+        // A damaged checkpoint refuses writes and rolls the in-memory state back.
+        let third = open_checkpoint(8, db)
+        assert third != 0
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert dispatch_set_region(third, std.bytes.of_str("world")) == -4
+        assert dispatch_set_provider_disabled(third, 2, true) == -4
+        assert dispatch_set_saved(third, true) == -4
+        let rolled = wire_device_check(third, 2, true, mut room)
+        let rolled_text = std.text.from_utf8(room.slice(0, rolled.to_u64()))?
+        assert rolled_text.contains("\"region\":\"FR\"")
+        assert rolled_text.contains("\"disabled\":false")
+        assert rolled_text.contains("\"allowed\":true")
+        assert rolled_text.contains("\"saved\":false")
+        assert wire_close(third)
+        // The damaged file is refused on open.
+        assert open_checkpoint(9, db) == 0
+    }
+}

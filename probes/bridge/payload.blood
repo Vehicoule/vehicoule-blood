@@ -157,6 +157,136 @@ pub fn wire_replace_load(handle: u64) -> u64 {
     result ?? 0
 }
 
+/// Probe-only durable device snapshot: region, provider opt-out, the combined
+/// permission for one provider and the saved flag of the fixture recording.
+@derive(std.Json)
+priv struct DeviceCheck {
+    r#region: str
+    disabled: bool
+    allowed: bool
+    saved: bool
+}
+
+/// Probe-only: validate and persist a device region on a durable handle.
+/// Returns 0 on success, -1 for malformed input, an invalid region or a
+/// non-durable handle, and -4 when the checkpoint save failed (the in-memory
+/// region is rolled back and nothing is saved).
+@export("vc_wire_set_region")
+pub fn wire_set_region(handle: u64, input: [u8]) -> i32 {
+    provide { std.sys.FsSys, std.sys.SystemFs } { dispatch_set_region(handle, input) }
+}
+
+priv fn dispatch_set_region(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
+        let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
+        let code = apply_region(mut checkpoint, move text, bridge.session.model)
+        bridge.checkpoint = .Some(move checkpoint)
+        code
+    }
+    result ?? -1
+}
+
+priv fn apply_region(mut checkpoint: Checkpoint, move text: str, model: app.Application) -> i32 needs { std.sys.Fs } {
+    let prior = checkpoint.resources.settings.r#region()
+    if !checkpoint.resources.settings.set_region(move text) { return -1 }
+    if persist(checkpoint, model) { return 0 }
+    let _ = checkpoint.resources.settings.set_region(move prior)
+    -4
+}
+
+/// Probe-only: record or clear a provider opt-out on a durable handle and
+/// persist the checkpoint. Returns 0 on success, -1 on a non-durable handle,
+/// and -4 when the save failed (the in-memory opt-out is rolled back).
+@export("vc_wire_set_provider_disabled")
+pub fn wire_set_provider_disabled(handle: u64, provider_id: u64, disabled: bool) -> i32 {
+    provide { std.sys.FsSys, std.sys.SystemFs } { dispatch_set_provider_disabled(handle, provider_id, disabled) }
+}
+
+priv fn dispatch_set_provider_disabled(handle: u64, provider_id: u64, disabled: bool) -> i32 needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
+        let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
+        let code = apply_provider_disabled(mut checkpoint, provider_id, disabled, bridge.session.model)
+        bridge.checkpoint = .Some(move checkpoint)
+        code
+    }
+    result ?? -1
+}
+
+priv fn apply_provider_disabled(mut checkpoint: Checkpoint, provider_id: u64, disabled: bool, model: app.Application) -> i32 needs { std.sys.Fs } {
+    let provider = vehicoule.Provider { id: provider_id }
+    let prior = checkpoint.resources.settings.is_disabled(provider)
+    checkpoint.resources.settings.set_disabled(provider, disabled)
+    if persist(checkpoint, model) { return 0 }
+    checkpoint.resources.settings.set_disabled(provider, prior)
+    -4
+}
+
+/// Probe-only durable state snapshot written into the caller-owned buffer with
+/// the exact vc_wire_read contract: the return value is the required byte
+/// length (an undersized buffer stays untouched), or negative when the handle
+/// is invalid or not durable.
+@export("vc_wire_device_check")
+pub fn wire_device_check(handle: u64, provider_id: u64, host_declared: bool, mut out: [u8]) -> i64 {
+    let result = std.hot.try_with_box_mut<WireBridge, i64>(handle) { bridge =>
+        if bridge.checkpoint is .Some(checkpoint) {
+            let provider = vehicoule.Provider { id: provider_id }
+            let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+            let json = std.json.encode(DeviceCheck {
+                r#region: checkpoint.resources.settings.r#region(),
+                disabled: checkpoint.resources.settings.is_disabled(provider),
+                allowed: checkpoint.resources.settings.allows_provider(provider, host_declared),
+                saved: bridge.session.model.library_view().is_saved(item)
+            })
+            let size = json.len()
+            if out.len() >= size {
+                let bytes: [u8] = json
+                for i in 0..size { out[i] = bytes[i] }
+            }
+            size.to_i64()
+        } else {
+            -1
+        }
+    }
+    result ?? -1
+}
+
+/// Probe-only: save or unsave the fixture recording on a durable handle and
+/// persist the checkpoint. Returns 0 on success, -1 on a non-durable handle,
+/// and -4 when the save failed (the library change is rolled back).
+@export("vc_wire_set_saved")
+pub fn wire_set_saved(handle: u64, saved: bool) -> i32 {
+    provide { std.sys.FsSys, std.sys.SystemFs } { dispatch_set_saved(handle, saved) }
+}
+
+priv fn dispatch_set_saved(handle: u64, saved: bool) -> i32 needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
+        if bridge.checkpoint is .None { return -1 }
+        let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+        let prior = bridge.session.model.library_view().is_saved(item)
+        let changed = if saved {
+            bridge.session.model.save(item)
+        } else {
+            bridge.session.model.unsave(item)
+        }
+        let persisted = if bridge.checkpoint is .Some(checkpoint) {
+            persist(checkpoint, bridge.session.model)
+        } else {
+            false
+        }
+        if persisted { return 0 }
+        if changed != .None {
+            if prior {
+                let _ = bridge.session.model.save(item)
+            } else {
+                let _ = bridge.session.model.unsave(item)
+            }
+        }
+        -4
+    }
+    result ?? -1
+}
+
 @export("vc_wire_close")
 pub fn wire_close(handle: u64) -> bool {
     std.hot.try_box_drop<WireBridge>(handle)
