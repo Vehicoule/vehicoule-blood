@@ -16,7 +16,7 @@ The private tracklist stores a flat recording index beside occurrence details. R
 
 ## Remaining integration
 
-The current checkpoint retains library and session identities only. Verify credit order, unresolved artists, optional values and occurrence numbers after a metadata store restart. Exercise provider refresh with absent disc numbers, selective updates and conflicting credits before treating provider metadata as authoritative.
+Database v2 persists recording metadata, including ordered credits, unresolved artists and optional values. Album metadata and occurrence numbers still need durable storage. Exercise provider refresh with absent disc numbers, selective updates and conflicting credits before treating provider metadata as authoritative.
 
 ## Recording matching
 

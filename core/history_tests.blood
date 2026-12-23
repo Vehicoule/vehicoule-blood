@@ -1,0 +1,177 @@
+namespace vehicoule
+
+priv fn track_item(id: u64) -> Item { .Track(Recording { id: id }) }
+priv fn album_item(id: u64) -> Item { .Album(id) }
+priv fn video_item(id: u64) -> Item { .Video(Cut { id: id }) }
+priv fn book_item(id: u64) -> Item { .Book(Edition { id: id }) }
+
+priv fn expect_items(h: History, expected: [Item]) {
+    let items = h.items()
+    assert items.len() == expected.len()
+    for i in 0..expected.len() { assert items[i] == expected[i] }
+}
+
+test "record stores accesses across all media, most recent first" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    let novel = book_item(4)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    assert h.record(novel, 4)
+    assert h.len() == 4
+    assert h.recording()
+    assert h.contains(song) && h.contains(lp) && h.contains(film) && h.contains(novel)
+    expect_items(h, [novel, film, lp, song])
+}
+
+test "late and duplicate sequences are rejected without changes" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let film = video_item(2)
+    assert h.record(song, 5)
+    assert !h.record(film, 5)
+    assert !h.record(film, 4)
+    assert !h.record(film, 0)
+    assert h.len() == 1
+    expect_items(h, [song])
+    assert h.record(film, 6)
+    expect_items(h, [film, song])
+}
+
+test "re-access moves the item to most recent" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    assert h.record(song, 4)
+    assert h.len() == 3
+    expect_items(h, [song, film, lp])
+    assert h.record(song, 5)
+    expect_items(h, [song, film, lp])
+}
+
+test "capacity evicts the least recently accessed item" {
+    let h = History.new(2)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    let novel = book_item(4)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    assert h.len() == 2
+    assert !h.contains(song)
+    expect_items(h, [film, lp])
+    assert h.record(lp, 4)
+    assert h.record(novel, 5)
+    assert !h.contains(film)
+    expect_items(h, [novel, lp])
+}
+
+test "clear drops rows but keeps rejecting late sequences" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let film = video_item(2)
+    assert h.record(song, 1)
+    assert h.record(film, 2)
+    assert h.clear(4)
+    assert h.len() == 0
+    expect_items(h, [])
+    assert !h.record(song, 2)
+    assert !h.record(song, 1)
+    assert !h.record(song, 3)
+    assert h.record(song, 5)
+    expect_items(h, [song])
+    assert h.clear(6)
+    assert !h.clear(7)
+    assert h.len() == 0
+}
+
+test "recording off keeps rows and rejects delayed events" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let film = video_item(2)
+    assert h.record(song, 1)
+    assert h.set_recording(false, 2)
+    assert !h.recording()
+    assert !h.record(film, 3)
+    expect_items(h, [song])
+    assert h.set_recording(true, 5)
+    assert h.recording()
+    assert !h.record(film, 4)
+    assert h.record(film, 6)
+    expect_items(h, [film, song])
+}
+
+test "remove deletes one item and keeps the order of the rest" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    assert h.remove(lp, 4)
+    assert h.len() == 2
+    expect_items(h, [film, song])
+    assert !h.remove(lp, 5)
+    assert !h.remove(book_item(9), 6)
+    assert !h.record(lp, 3)
+    assert h.record(lp, 7)
+    expect_items(h, [lp, film, song])
+}
+
+test "sequence zero and zero capacity store nothing" {
+    let h = History.new(4)
+    assert !h.record(track_item(1), 0)
+    assert h.len() == 0
+    assert h.record(track_item(1), 1)
+    assert h.len() == 1
+    let z = History.new(0)
+    assert !z.record(track_item(1), 1)
+    assert !z.record(track_item(1), 1)
+    assert !z.record(track_item(2), 2)
+    assert z.len() == 0
+    expect_items(z, [])
+}
+
+test "history stays independent of progress and favorites" {
+    let lib = Library.new()
+    let song = track_item(1)
+    let edition = Edition { id: 7 }
+    let passage = Passage { section: 1, offset: 2 }
+    assert lib.save(song)
+    lib.set_favorite(song, true)
+    let reading = Reading.new()
+    reading.mark_passage(edition, passage)
+    let h = History.new(4)
+    assert h.record(song, 1)
+    assert h.record(book_item(7), 2)
+    assert h.remove(song, 3)
+    assert h.clear(4)
+    assert lib.is_favorite(song)
+    assert lib.items().len() == 1 && lib.items()[0] == song
+    assert reading.passage(edition) == .Some(passage)
+}
+
+test "empty clear and recording changes retire earlier undelivered observations" {
+    let h = History.new(2)
+    assert !h.clear(5)
+    assert !h.record(.Album(1), 4)
+    assert !h.remove(.Album(2), 8)
+    assert !h.record(.Album(2), 7)
+    assert h.set_recording(false, 10)
+    assert h.set_recording(true, 15)
+    assert !h.record(.Album(1), 14)
+    assert h.record(.Album(3), 16)
+    assert !h.clear(15)
+    assert !h.set_recording(false, 12)
+    assert h.recording()
+    expect_items(h, [.Album(3)])
+}

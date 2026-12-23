@@ -1,0 +1,14 @@
+namespace app
+
+/// The host supplies a history with its chosen capacity and a shared event
+/// sequence. Record actual consumption, never merely opening a search result.
+pub fn Application.record_playback(app: Application, mut history: vehicoule.History, load: vehicoule.Load, sequence: u64) -> bool {
+    let .Some(active) = app.active() else { return false }
+    if active.load != load { return false }
+    let .Some(item) = app.playing_item() else { return false }
+    history.record(item, sequence)
+}
+
+pub fn Application.record_reading(app: Application, mut history: vehicoule.History, edition: vehicoule.Edition, sequence: u64) -> bool {
+    history.record(.Book(edition), sequence)
+}

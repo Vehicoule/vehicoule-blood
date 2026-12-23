@@ -48,11 +48,15 @@ Keep the session alive across window recreation. Views own focus, gestures and l
 
 [Timed lyrics](../core/lyrics.blood) support optional word timestamps and signed offsets. A binary search selects the last line or word starting at or before the playhead. The [application](../app/lyrics.blood) rejects a retired load. [Video track choices](../app/video.blood) belong to one load and never move the cut's playhead. The host still needs to apply these choices to the decoder.
 
+## Recent activity
+
+The host supplies [History](../core/history.blood) with a capacity and one increasing sequence for observations and privacy controls. Assign sequence numbers at capture time. Apply privacy controls in order before admitting newer observations. Clear, remove and recording toggles advance the sequence even when they leave the visible list unchanged. Never reuse a sequence across active producers. The history is currently in memory. An adapter must restore privacy preferences before recording after a restart.
+
 ## Persistence
 
-Library JSON v2 adds a required bookmark array. A strict v1 reader upgrades legacy data in memory on load. The next explicit save writes v2. Session JSON and the database envelope remain at version 1.
+Library JSON v2 adds a required bookmark array. A strict v1 reader upgrades legacy data in memory on load. The next explicit save writes v2. Session JSON remains at version 1. Database v2 adds a separate recording metadata column. A v1 database loads with empty metadata and gains the column during the next successful save.
 
-The host calls [storage.save](../storage/checkpoint.blood) with borrowed library and session views at an explicit checkpoint. The adapter writes both versioned JSON payloads in one bsqlite transaction. It decodes both outgoing payloads before opening the database and validates existing data before replacement. Reject unknown JSON fields. Bump the schema version when adding fields so older builds cannot silently drop them.
+The host calls [storage.save](../storage/checkpoint.blood) with borrowed library, session and metadata views at an explicit checkpoint. The adapter writes all three versioned JSON payloads in one bsqlite transaction. It decodes all outgoing payloads before opening the database and validates existing data before replacement. Reject unknown JSON fields. Bump the schema version when adding fields so older builds cannot silently drop them.
 
 Only a missing path (`NotFound`) is a first launch. A newer database version (`Unsupported`) requires a compatible build. Invalid contents (`Corrupt`) require recovery. For these and other read errors, retain the original file and surface the error. Never initialize over it. If the user chooses a fresh start, use a separate path and keep the original database and sidecars together for recovery. Automatic quarantine and a recovery UI remain open.
 

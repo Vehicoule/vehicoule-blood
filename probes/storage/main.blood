@@ -12,7 +12,7 @@ priv fn interrupt_write(path: str, after_commit: bool) needs { std.sys.Fs, std.s
     let state = storage.load(path, 2)?
     change_state(mut state)?
     if after_commit {
-        storage.save(path, state.library, state.sessions)?
+        storage.save(path, state.library, state.sessions, state.metadata)?
         barrier()?
         return
     }
@@ -31,9 +31,11 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
     match mode {
         "save" => {
             let state = initial_state()?
-            storage.save(path, state.library, state.sessions)?
+            storage.save(path, state.library, state.sessions, state.metadata)?
         }
         "restore" | "updated" => check_state(path, mode == "updated")?
+        "large" => save_large(path)?
+        "reopen" => restore_large(path)?
         "migrate" => migrate_library(path)?
         "migrated" => {
             let state = storage.load(path, 9)?
@@ -55,7 +57,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "missing" => {
             if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
         }
-        "future" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
+        "future" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

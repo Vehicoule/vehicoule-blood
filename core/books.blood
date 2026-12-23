@@ -1,0 +1,101 @@
+namespace vehicoule
+
+/// A literary work shared by its editions. Translations keep distinct Edition IDs.
+@derive(Copy, Eq, Hash)
+pub struct BookWork { pub id: u64 }
+
+@derive(Eq)
+pub struct BookWorkInfo {
+    pub title: str
+    pub author: str
+}
+
+/// Display metadata for one edition, never a substitute for its canonical ID.
+@derive(Eq)
+pub struct EditionInfo {
+    pub work: BookWork
+    pub title: str
+    pub language: Option<str> = .None
+}
+
+/// One reflowable section. `section` is the identifier used by Passage.section;
+/// `byte_len` counts UTF-8 bytes, not rendered pages.
+@derive(Eq)
+pub struct Chapter {
+    pub section: u64
+    pub title: str
+    pub byte_len: u64
+}
+
+/// Book metadata and content bounds. Reading positions remain in Reading.
+pub struct Books {
+    priv works: Map<BookWork, BookWorkInfo>
+    priv editions: Map<Edition, EditionInfo>
+    priv chapters: Map<Edition, Vec<Chapter>>
+    priv layouts: Map<Layout, u64>
+}
+
+pub fn Books.new() -> Books {
+    Books { works: Map.new(), editions: Map.new(), chapters: Map.new(), layouts: Map.new() }
+}
+
+pub fn Books.put_work(mut b: Books, work: BookWork, move info: BookWorkInfo) {
+    b.works.insert(work, move info)
+}
+
+pub fn Books.work(b: Books, work: BookWork) -> Option<view BookWorkInfo> from { b } {
+    b.works.get_view(work)
+}
+
+pub fn Books.put_edition(mut b: Books, edition: Edition, move info: EditionInfo) {
+    b.editions.insert(edition, move info)
+}
+
+pub fn Books.edition(b: Books, edition: Edition) -> Option<view EditionInfo> from { b } {
+    b.editions.get_view(edition)
+}
+
+/// Unknown editions are rejected. A supplied empty list is distinct from no list.
+/// Section identifiers must be unique so a Passage has one unambiguous bound.
+pub fn Books.set_chapters(mut b: Books, edition: Edition, move chapters: Vec<Chapter>) -> bool {
+    if !b.editions.contains(edition) { return false }
+    let sections: Set<u64> = Set.new()
+    for chapter in chapters.view_of() {
+        if !sections.insert(chapter.section) { return false }
+    }
+    b.chapters.insert(edition, move chapters)
+    true
+}
+
+/// The chapters in supplier order, or None when no list has been supplied.
+pub fn Books.chapters(b: Books, edition: Edition) -> Option<[Chapter]> from { b } {
+    let .Some(rows) = b.chapters.get_view(edition) else { return .None }
+    .Some(rows.view_of())
+}
+
+/// Set the page count for one fixed layout. Zero is a known empty layout.
+pub fn Books.set_layout_count(mut b: Books, layout: Layout, count: u64) -> bool {
+    if !b.editions.contains(layout.edition) { return false }
+    b.layouts.insert(layout, count)
+    true
+}
+
+pub fn Books.layout_count(b: Books, layout: Layout) -> Option<u64> {
+    b.layouts.lookup(layout)
+}
+
+/// Check a reflowable position against its edition's supplied section bounds.
+/// The content adapter must still check that the offset is a UTF-8 boundary.
+pub fn Books.valid_passage(b: Books, edition: Edition, passage: Passage) -> bool {
+    let .Some(rows) = b.chapters.get_view(edition) else { return false }
+    for chapter in rows.view_of() {
+        if chapter.section == passage.section { return passage.offset <= chapter.byte_len }
+    }
+    false
+}
+
+/// Pages are zero-based indices into one fixed layout, independently of reflow.
+pub fn Books.valid_page(b: Books, layout: Layout, page: u64) -> bool {
+    let .Some(count) = b.layouts.lookup(layout) else { return false }
+    page < count
+}

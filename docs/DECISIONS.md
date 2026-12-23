@@ -40,6 +40,9 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D38 | Scope lyric timelines and video track choices to the current load. | An old response for the same recording or cut must never replace a new selection. |
 | D39 | Keep long-lived Blood application handles on one native owner thread for the Flutter integration trial. | The macOS [probe](migration/flutter-bridge.md) demonstrates cross-thread refusal and queued delivery across Dart awaits. Android qualification remains open. |
 | D40 | Verify known take and ISRC conflicts even for an exact provider reference or a user-selected candidate. Treat title and ISRC alone as review evidence. | Reused provider keys and inconsistent metadata must not merge distinct performances. A confirmed match still respects the existing source owner. |
+| D41 | Store recording metadata in database v2 alongside library and session JSON. Upgrade v1 inside the save transaction. | Restored favorites and queues need display details even when their provider is offline. |
+| D42 | Order history privacy controls with access events. Retain the sequence across clear and opt-out. | A delayed observation should never repopulate cleared history. |
+| D43 | Use zero-based pages and UTF-8 byte offsets within edition sections. Validate bookmark bounds before opening. | Reflow and translation change the mapping between visible pages and text positions. The content adapter verifies character boundaries. |
 
 ## Under evaluation
 

@@ -35,3 +35,19 @@ pub fn Application.rename_bookmark(mut app: Application, id: vehicoule.BookmarkI
 pub fn Application.remove_bookmark(mut app: Application, id: vehicoule.BookmarkId) -> Change {
     if app.library.bookmarks.remove(id) { .BookmarkChanged(id) } else { .None }
 }
+
+/// Resolve a bookmark against the currently supplied content before navigation.
+pub fn Application.open_bookmark(mut app: Application, books: vehicoule.Books, id: vehicoule.BookmarkId) -> Change {
+    let .Some(bookmark) = app.bookmarks().get(id) else { return .None }
+    let location = bookmark.location
+    match location {
+        .Page { layout, page } => {
+            if !books.valid_page(layout, page) { return .None }
+            app.mark_page(layout, page)
+        }
+        .Passage { edition, passage } => {
+            if !books.valid_passage(edition, passage) { return .None }
+            app.mark_passage(edition, passage)
+        }
+    }
+}

@@ -103,3 +103,40 @@ test "lyrics expire on repeat and video never accepts a music timeline" {
     assert model.lyrics().is_none()
     assert model.set_lyrics(video.load, sample_lyrics()) == .None
 }
+
+test "history accepts only active playback and never resets independent reading progress" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let history = vehicoule.History.new(3)
+    let cut = vehicoule.Cut { id: 8 }
+    let .Some(first) = model.play_video(cut) else { fail NotFound {} }
+    let .Some(current) = model.play_video(cut) else { fail NotFound {} }
+    assert !model.record_playback(mut history, first.load, 1)
+    assert model.record_playback(mut history, current.load, 2)
+    let edition = vehicoule.Edition { id: 4 }
+    let place = vehicoule.Passage { section: 1, offset: 2 }
+    assert model.mark_passage(edition, place) == .PassageChanged(edition)
+    assert model.record_reading(mut history, edition, 3)
+    assert history.clear(5)
+    assert !model.record_playback(mut history, current.load, 4)
+    assert model.passage(edition) == .Some(place)
+    assert history.len() == 0
+}
+
+test "opening a bookmark respects edition and updated chapter bounds" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let books = vehicoule.Books.new()
+    let edition = vehicoule.Edition { id: 4 }
+    let work = vehicoule.BookWork { id: 1 }
+    books.put_work(work, vehicoule.BookWorkInfo { title: "Work", author: "A" })
+    books.put_edition(edition, vehicoule.EditionInfo { work, title: "Book" })
+    let mark = vehicoule.BookmarkId { id: 2 }
+    let passage = vehicoule.Passage { section: 7, offset: 20 }
+    assert model.add_bookmark(mark, "Start", .Passage { edition, passage }) == .BookmarkChanged(mark)
+    assert model.open_bookmark(books, mark) == .None
+    assert books.set_chapters(edition, [vehicoule.Chapter { section: 7, title: "Intro", byte_len: 19 }])
+    assert model.open_bookmark(books, mark) == .None
+    assert model.passage(edition).is_none()
+    assert books.set_chapters(edition, [vehicoule.Chapter { section: 7, title: "Intro", byte_len: 24 }])
+    assert model.open_bookmark(books, mark) == .PassageChanged(edition)
+    assert model.passage(edition) == .Some(passage)
+}

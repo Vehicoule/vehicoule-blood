@@ -1,0 +1,172 @@
+namespace vehicoule
+
+priv fn book_edition(work: BookWork, title: str, language: Option<str>) -> EditionInfo {
+    let tag: Option<str> = .None
+    if language is .Some(value) { tag = .Some(value.clone()) }
+    EditionInfo { work, title: title.clone(), language: move tag }
+}
+
+test "work and edition metadata keep translations and unrelated works distinct" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let other_work = BookWork { id: 2 }
+    let english = Edition { id: 10 }
+    let french = Edition { id: 11 }
+    let unrelated = Edition { id: 12 }
+    books.put_work(work, BookWorkInfo { title: "Dune", author: "Frank Herbert" })
+    books.put_edition(english, book_edition(work, "Dune", .Some("en")))
+    books.put_edition(french, book_edition(work, "Dune", .Some("fr")))
+    books.put_edition(unrelated, book_edition(other_work, "Dune", .None))
+
+    let .Some(work_info) = books.work(work) else { fail NotFound {} }
+    assert work_info.title == "Dune"
+    assert work_info.author == "Frank Herbert"
+    assert books.work(other_work).is_none()
+    let .Some(en) = books.edition(english) else { fail NotFound {} }
+    let .Some(fr) = books.edition(french) else { fail NotFound {} }
+    let .Some(other) = books.edition(unrelated) else { fail NotFound {} }
+    assert en.work == work && fr.work == work
+    assert en.language == .Some("en") && fr.language == .Some("fr")
+    assert other.work == other_work && other.language.is_none()
+    assert en != fr
+    assert books.edition(Edition { id: 99 }).is_none()
+
+    books.put_edition(english, book_edition(work, "Dune revised", .None))
+    let .Some(updated) = books.edition(english) else { fail NotFound {} }
+    let .Some(unchanged) = books.edition(french) else { fail NotFound {} }
+    assert updated.title == "Dune revised" && updated.language.is_none()
+    assert unchanged.title == "Dune" && unchanged.language == .Some("fr")
+}
+
+test "chapters preserve supplier order and distinguish unknown from empty" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    assert !books.set_chapters(edition, [])
+    assert books.chapters(edition).is_none()
+    books.put_edition(edition, book_edition(work, "Book", .None))
+    assert books.chapters(edition).is_none()
+
+    assert books.set_chapters(edition, [])
+    let .Some(empty) = books.chapters(edition) else { fail NotFound {} }
+    assert empty.is_empty()
+    assert books.set_chapters(edition, [
+        Chapter { section: 20, title: "Second", byte_len: 20 },
+        Chapter { section: 10, title: "First", byte_len: 10 },
+    ])
+    let .Some(rows) = books.chapters(edition) else { fail NotFound {} }
+    assert rows.len() == 2
+    assert rows[0].section == 20 && rows[0].title == "Second"
+    assert rows[1].section == 10 && rows[1].title == "First"
+
+    assert !books.set_chapters(edition, [
+        Chapter { section: 10, title: "One", byte_len: 1 },
+        Chapter { section: 10, title: "Duplicate", byte_len: 2 },
+    ])
+    let .Some(after_reject) = books.chapters(edition) else { fail NotFound {} }
+    assert after_reject.len() == 2 && after_reject[0].section == 20
+
+    books.put_edition(edition, book_edition(work, "Renamed", .None))
+    let .Some(after_refresh) = books.chapters(edition) else { fail NotFound {} }
+    assert after_refresh.len() == 2 && after_refresh[1].section == 10
+}
+
+test "layout counts are scoped by edition and layout and retain known zero" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    let other_edition = Edition { id: 11 }
+    let layout = Layout { edition, id: 40 }
+    assert !books.set_layout_count(layout, 4)
+    assert books.layout_count(layout).is_none()
+    books.put_edition(edition, book_edition(work, "Book", .None))
+    books.put_edition(other_edition, book_edition(work, "Translation", .Some("fr")))
+
+    assert books.set_layout_count(layout, 0)
+    assert books.layout_count(layout) == .Some(0)
+    assert !books.valid_page(layout, 0)
+    assert books.set_layout_count(layout, 3)
+    assert books.layout_count(layout) == .Some(3)
+    assert books.layout_count(Layout { edition, id: 41 }).is_none()
+    assert books.layout_count(Layout { edition: other_edition, id: 40 }).is_none()
+    assert books.set_layout_count(Layout { edition: other_edition, id: 40 }, 8)
+    assert books.layout_count(layout) == .Some(3)
+    assert books.layout_count(Layout { edition: other_edition, id: 40 }) == .Some(8)
+}
+
+test "passage validation uses only the matching edition's reflow bounds" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    let translation = Edition { id: 11 }
+    books.put_edition(edition, book_edition(work, "Book", .None))
+    books.put_edition(translation, book_edition(work, "Livre", .Some("fr")))
+    let point = Passage { section: 7, offset: 4 }
+    assert !books.valid_passage(edition, point)
+    assert books.set_chapters(edition, [
+        Chapter { section: 7, title: "Chapter", byte_len: 4 },
+        Chapter { section: 8, title: "Empty", byte_len: 0 },
+    ])
+    assert books.valid_passage(edition, Passage { section: 7, offset: 0 })
+    assert books.valid_passage(edition, point)
+    assert !books.valid_passage(edition, Passage { section: 7, offset: 5 })
+    assert !books.valid_passage(edition, Passage { section: 99, offset: 0 })
+    assert books.valid_passage(edition, Passage { section: 8, offset: 0 })
+    assert !books.valid_passage(edition, Passage { section: 8, offset: 1 })
+    assert !books.valid_passage(translation, point)
+    assert books.set_chapters(translation, [Chapter { section: 7, title: "Chapitre", byte_len: 2 }])
+    assert books.valid_passage(translation, Passage { section: 7, offset: 2 })
+    assert !books.valid_passage(translation, point)
+    assert !books.valid_passage(Edition { id: 99 }, point)
+
+    assert books.set_layout_count(Layout { edition, id: 40 }, 100)
+    assert books.valid_passage(edition, point)
+    assert !books.valid_passage(edition, Passage { section: 7, offset: 5 })
+}
+
+test "page validation uses zero-based indices within one fixed layout" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    let other_edition = Edition { id: 11 }
+    let layout = Layout { edition, id: 40 }
+    books.put_edition(edition, book_edition(work, "Book", .None))
+    books.put_edition(other_edition, book_edition(work, "Translation", .None))
+    assert !books.valid_page(layout, 0)
+    assert books.set_layout_count(layout, 3)
+    assert books.valid_page(layout, 0)
+    assert books.valid_page(layout, 2)
+    assert !books.valid_page(layout, 3)
+    assert !books.valid_page(layout, std.u64.MAX)
+    assert !books.valid_page(Layout { edition, id: 41 }, 0)
+    assert !books.valid_page(Layout { edition: other_edition, id: 40 }, 0)
+
+    assert books.set_chapters(edition, [Chapter { section: 1, title: "Chapter", byte_len: 1 }])
+    assert books.valid_page(layout, 2)
+    assert !books.valid_passage(edition, Passage { section: 1, offset: 2 })
+    assert books.set_layout_count(layout, 0)
+    assert !books.valid_page(layout, 0)
+    assert books.valid_passage(edition, Passage { section: 1, offset: 1 })
+}
+
+test "reading positions stay independent from metadata and pagination refreshes" {
+    let books = Books.new()
+    let reading = Reading.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    let layout = Layout { edition, id: 40 }
+    let point = Passage { section: 7, offset: 2 }
+    books.put_edition(edition, book_edition(work, "Book", .None))
+    assert books.set_chapters(edition, [Chapter { section: 7, title: "Chapter", byte_len: 4 }])
+    assert books.set_layout_count(layout, 3)
+    reading.mark_passage(edition, point)
+    reading.mark_page(layout, 1)
+
+    assert books.set_layout_count(layout, 9)
+    assert books.set_chapters(edition, [Chapter { section: 7, title: "Chapter", byte_len: 8 }])
+    assert reading.passage(edition) == .Some(point)
+    assert reading.page(layout) == .Some(1)
+    assert books.layout_count(layout) == .Some(9)
+    assert books.valid_passage(edition, Passage { section: 7, offset: 8 })
+    assert books.valid_page(layout, 8)
+}

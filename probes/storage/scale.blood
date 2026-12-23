@@ -1,0 +1,41 @@
+namespace storageprobe
+
+priv fn mixed(id: u64) -> vehicoule.Item {
+    match id % 4 {
+        0 => .Track(vehicoule.Recording { id })
+        1 => .Album(id)
+        2 => .Video(vehicoule.Cut { id })
+        _ => .Book(vehicoule.Edition { id })
+    }
+}
+
+priv fn save_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let library = vehicoule.Library.new()
+    let metadata = vehicoule.Metadata.new()
+    for id in 0..10_000 {
+        let item = mixed(id)
+        if !library.save(item) { fail bsqlite.Error.Corrupt }
+        library.set_favorite(item, id % 3 == 0)
+        if item is .Track(recording) {
+            metadata.put(recording, vehicoule.TrackInfo {
+                title: "L’été", artist: "A & B", artwork: .None, duration_ms: .Some(id + 1000),
+                credits: [vehicoule.ArtistCredit { name: "A" }, vehicoule.ArtistCredit { name: "B" }]
+            })
+        }
+    }
+    storage.save(path, library, vehicoule.Sessions.new(1), metadata)?
+}
+
+priv fn restore_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = storage.load(path, 2)?
+    let items = state.library.items()
+    if items.len() != 10_000 { fail bsqlite.Error.Corrupt }
+    for id in 0..items.len() {
+        let item = items[id]
+        if item != mixed(id) || state.library.is_favorite(item) != (id % 3 == 0) { fail bsqlite.Error.Corrupt }
+        if item is .Track(recording) {
+            let .Some(info) = state.metadata.track(recording) else { fail bsqlite.Error.Corrupt }
+            if info.duration_ms != .Some(id + 1000) || info.credits.len() != 2 || info.title != "L’été" { fail bsqlite.Error.Corrupt }
+        }
+    }
+}

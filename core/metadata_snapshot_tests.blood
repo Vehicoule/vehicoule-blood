@@ -1,0 +1,163 @@
+namespace vehicoule
+
+test "metadata snapshot round-trip preserves recordings, ordered credits and optional fields" {
+    let m = Metadata.new()
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let c = Recording { id: 3 }
+    m.put(a, TrackInfo {
+        title: "Full", artist: "Artist A",
+        credits: [
+            ArtistCredit { name: "First", artist: .Some(Artist { id: 10 }) },
+            ArtistCredit { name: "Guest" },
+            ArtistCredit { name: "Last", artist: .Some(Artist { id: 12 }) }
+        ],
+        duration_ms: .Some(123456), isrc: .Some("CC-XXX-25-00001"), explicit: .Some(true), artwork: .Some(42)
+    })
+    m.put(b, TrackInfo { title: "Minimal", artist: "Artist B", artwork: .None })
+    m.put(c, TrackInfo {
+        title: "Partial", artist: "Artist C",
+        duration_ms: .Some(1), explicit: .Some(false), artwork: .None
+    })
+    let data = m.encode()
+    let restored = Metadata.decode(data)?
+    assert restored.encode() == data
+    let .Some(info_a) = restored.track(a) else { fail NotFound {} }
+    assert info_a.title == "Full"
+    assert info_a.artist == "Artist A"
+    assert info_a.credits.len() == 3
+    assert info_a.credits[0].name == "First"
+    assert info_a.credits[0].artist == .Some(Artist { id: 10 })
+    assert info_a.credits[1].name == "Guest"
+    assert info_a.credits[1].artist.is_none()
+    assert info_a.credits[2].name == "Last"
+    assert info_a.credits[2].artist == .Some(Artist { id: 12 })
+    assert info_a.duration_ms == .Some(123456)
+    assert info_a.isrc == .Some("CC-XXX-25-00001")
+    assert info_a.explicit == .Some(true)
+    assert info_a.artwork == .Some(42)
+    let .Some(info_b) = restored.track(b) else { fail NotFound {} }
+    assert info_b.title == "Minimal"
+    assert info_b.artist == "Artist B"
+    assert info_b.credits.len() == 0
+    assert info_b.duration_ms.is_none()
+    assert info_b.isrc.is_none()
+    assert info_b.explicit.is_none()
+    assert info_b.artwork.is_none()
+    let .Some(info_c) = restored.track(c) else { fail NotFound {} }
+    assert info_c.duration_ms == .Some(1)
+    assert info_c.isrc.is_none()
+    assert info_c.explicit == .Some(false)
+    assert info_c.artwork.is_none()
+    assert restored.track(Recording { id: 99 }).is_none()
+}
+
+test "metadata snapshot encoding is deterministic and keeps insertion order" {
+    let m = Metadata.new()
+    m.put(Recording { id: 7 }, TrackInfo {
+        title: "Song", artist: "Artist",
+        credits: [
+            ArtistCredit { name: "First", artist: .Some(Artist { id: 3 }) },
+            ArtistCredit { name: "Guest" }
+        ],
+        duration_ms: .Some(1000), isrc: .Some("XYZ"), explicit: .Some(true), artwork: .Some(42)
+    })
+    m.put(Recording { id: 3 }, TrackInfo { title: "Second", artist: "Artist", artwork: .None })
+    let expected = "{\"version\":1,\"recordings\":[{\"id\":7,\"title\":\"Song\",\"artist\":\"Artist\",\"credits\":[{\"name\":\"First\",\"artist\":3},{\"name\":\"Guest\",\"artist\":null}],\"duration_ms\":1000,\"isrc\":\"XYZ\",\"explicit\":true,\"artwork\":42},{\"id\":3,\"title\":\"Second\",\"artist\":\"Artist\",\"credits\":[],\"duration_ms\":null,\"isrc\":null,\"explicit\":null,\"artwork\":null}]}"
+    assert m.encode() == expected
+    let restored = Metadata.decode(expected)?
+    assert restored.encode() == expected
+    assert Metadata.new().encode() == "{\"version\":1,\"recordings\":[]}"
+}
+
+test "metadata snapshot round-trips escaped and non-ascii text" {
+    let m = Metadata.new()
+    let a = Recording { id: 1 }
+    m.put(a, TrackInfo {
+        title: "Quotes \"and\" éè", artist: "Björk",
+        credits: [ArtistCredit { name: "Sígur Rós" }],
+        isrc: .Some("FR-Z31-24-001"), artwork: .None
+    })
+    let restored = Metadata.decode(m.encode())?
+    let .Some(info) = restored.track(a) else { fail NotFound {} }
+    assert info.title == "Quotes \"and\" éè"
+    assert info.artist == "Björk"
+    assert info.credits.len() == 1
+    assert info.credits[0].name == "Sígur Rós"
+    assert info.credits[0].artist.is_none()
+    assert info.isrc == .Some("FR-Z31-24-001")
+    assert restored.encode() == m.encode()
+}
+
+test "metadata snapshot decoder rejects malformed json and unsupported versions" {
+    let m = Metadata.new()
+    m.put(Recording { id: 1 }, TrackInfo { title: "T", artist: "A", artwork: .None })
+    let data = m.encode()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        "{\"version\":1}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":99"),
+        "${data} {}"
+    ] {
+        assert (try Metadata.decode(bad)).is_err()
+    }
+}
+
+test "metadata snapshot decoder rejects duplicate recording ids" {
+    let m = Metadata.new()
+    m.put(Recording { id: 1 }, TrackInfo { title: "One", artist: "A", artwork: .None })
+    m.put(Recording { id: 2 }, TrackInfo { title: "Two", artist: "B", artwork: .None })
+    let data = m.encode()
+    let dup = data.replace("{\"id\":2,", "{\"id\":1,")
+    assert dup != data
+    assert (try Metadata.decode(dup)).is_err()
+}
+
+test "metadata snapshot decoder rejects unknown fields and duplicate keys" {
+    let m = Metadata.new()
+    m.put(Recording { id: 1 }, TrackInfo {
+        title: "T", artist: "A",
+        credits: [ArtistCredit { name: "C", artist: .Some(Artist { id: 5 }) }],
+        artwork: .None
+    })
+    let data = m.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"extra\":1"),
+        data.replace("{\"id\":1,", "{\"id\":1,\"extra\":1,"),
+        data.replace("{\"name\":\"C\"", "{\"name\":\"C\",\"extra\":1"),
+        data.replace("{\"id\":1,", "{\"id\":1,\"id\":1,"),
+        data.replace("\"artist\":\"A\"", "\"artist\":\"A\",\"artist\":\"B\"")
+    ] {
+        assert bad != data
+        assert (try Metadata.decode(bad)).is_err()
+    }
+}
+
+test "metadata snapshot decoder rejects missing required fields" {
+    for bad in [
+        "{\"version\":1,\"recordings\":[{\"title\":\"T\",\"artist\":\"A\",\"credits\":[]}]}",
+        "{\"version\":1,\"recordings\":[{\"id\":1,\"artist\":\"A\",\"credits\":[]}]}",
+        "{\"version\":1,\"recordings\":[{\"id\":1,\"title\":\"T\",\"credits\":[]}]}",
+        "{\"version\":1,\"recordings\":[{\"id\":1,\"title\":\"T\",\"artist\":\"A\"}]}",
+        "{\"version\":1,\"recordings\":[{\"id\":1,\"title\":\"T\",\"artist\":\"A\",\"credits\":[{\"artist\":null}]}]}"
+    ] {
+        assert (try Metadata.decode(bad)).is_err()
+    }
+}
+
+test "metadata snapshot decoder defaults absent optional fields to none" {
+    let data = "{\"version\":1,\"recordings\":[{\"id\":1,\"title\":\"T\",\"artist\":\"A\",\"credits\":[{\"name\":\"C\"}]}]}"
+    let m = Metadata.decode(data)?
+    let .Some(info) = m.track(Recording { id: 1 }) else { fail NotFound {} }
+    assert info.credits.len() == 1
+    assert info.credits[0].name == "C"
+    assert info.credits[0].artist.is_none()
+    assert info.duration_ms.is_none()
+    assert info.isrc.is_none()
+    assert info.explicit.is_none()
+    assert info.artwork.is_none()
+}
