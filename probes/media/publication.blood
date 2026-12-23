@@ -1,0 +1,60 @@
+namespace mediaprobe
+
+// One private directory and catalogue per diagnostic. The job exists before
+// the first byte is copied and its handle is confined to the Java worker.
+priv struct Publication {
+    priv catalog: vehicoule.Catalog
+    priv job: vehicoule.Download
+    priv attempt: vehicoule.DownloadAttempt
+    priv item: vehicoule.Item
+    priv source_id: u64
+}
+
+@export("vc_copy_begin")
+pub fn copy_begin(kind: u64) -> u64 {
+    let item: vehicoule.Item = match kind {
+        1 => .Track(vehicoule.Recording { id: 3 })
+        2 => .Video(vehicoule.Cut { id: 9 })
+        3 | 4 => .Book(vehicoule.Edition { id: 8 })
+        _ => return 0
+    }
+    let job = vehicoule.Download.new(kind, kind, item)
+    let .Some(attempt) = job.start() else { return 0 }
+    let state = Publication { catalog: vehicoule.Catalog.for_host(), job: move job, attempt, item, source_id: kind }
+    let .Ok(handle) = std.hot.try_box_new<Publication>(move state) else { return 0 }
+    handle
+}
+
+@export("vc_copy_complete")
+pub fn copy_complete(handle: u64, bytes: u64) -> bool {
+    let result = std.hot.try_with_box_mut<Publication, bool>(handle) { p =>
+        let attempt = p.attempt
+        if bytes > 0 {
+            let .Ok(.Applied) = try p.job.update(mut p.catalog, .Progress { attempt, bytes }) else { return false }
+        }
+        let .Ok(.Applied) = try p.job.update(mut p.catalog, .Complete { attempt }) else { return false }
+        p.job.bytes() == bytes && p.job.source().is_none() && p.catalog.resolve(p.item).is_none()
+    }
+    result == .Some(true)
+}
+
+// 0 = refused and unlinked, positive = resolved source, -1 = invariant failure.
+@export("vc_copy_end")
+pub fn copy_end(handle: u64, published: bool) -> i64 {
+    let result = std.hot.try_with_box_mut<Publication, i64>(handle) { p =>
+        let attempt = p.attempt
+        if !published {
+            let .Ok(.Applied) = try p.job.update(mut p.catalog, .Failed { attempt, error: .Transfer }) else { return -1 }
+            let .Ok(.Ignored) = try p.job.update(mut p.catalog, .Verified { attempt }) else { return -1 }
+            if p.job.source().is_some() || p.catalog.resolve(p.item).is_some() { return -1 }
+            return 0
+        }
+        let .Ok(.Published) = try p.job.update(mut p.catalog, .Verified { attempt }) else { return -1 }
+        let .Some(.Download(id)) = p.catalog.resolve(p.item) else { return -1 }
+        if id != p.source_id { return -1 }
+        id.to_i64()
+    }
+    if !std.hot.try_box_drop<Publication>(handle) { return -1 }
+    let .Some(id) = result else { return -1 }
+    id
+}

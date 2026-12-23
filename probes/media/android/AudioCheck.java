@@ -57,7 +57,7 @@ public final class AudioCheck {
         File absent = new File(dir, "absent.wav");
 
         writeFixture(primary);
-        OfflineCopy.publishFixture(primary, copy);
+        OfflineCopy.publishFixture(1, primary, copy);
 
         // Full decode: every frame matches the fixture and the stream ends
         // exactly at the last frame, pinning both data bounds.

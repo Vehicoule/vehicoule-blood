@@ -26,11 +26,15 @@ public final class OfflineCopy {
 
     private static native int publishExclusive(byte[] from, byte[] to);
 
+    private static native long begin(int kind);
+    private static native boolean complete(long handle, long bytes);
+    private static native long end(long handle, boolean published);
+
     // Generated originals are the trusted reference for this local probe.
-    static void publishFixture(File source, File destination) throws IOException {
+    static void publishFixture(int kind, File source, File destination) throws IOException {
         long size = source.length();
         if (size <= 0 || size > 8 * 1024 * 1024) throw new IOException("invalid fixture size");
-        publish(source, destination, size, digestFile(source, size), () -> true);
+        publish(kind, source, destination, size, digestFile(source, size), () -> true);
     }
 
     private static byte[] digestFile(File file, long expectedBytes) throws IOException {
@@ -49,7 +53,21 @@ public final class OfflineCopy {
     }
 
     // Authorization is sampled at admission, per chunk and just before publication.
-    static void publish(File source, File destination, long expectedBytes, byte[] expectedSha256,
+    private static void publish(int kind, File source, File destination, long expectedBytes,
+            byte[] expectedSha256, BooleanSupplier authorized) throws IOException {
+        long handle = begin(kind);
+        if (handle == 0) throw new AssertionError("Download start refused");
+        boolean published = false;
+        try {
+            transfer(handle, source, destination, expectedBytes, expectedSha256, authorized);
+            published = true;
+        } finally {
+            long resolved = end(handle, published);
+            if (resolved != (published ? kind : 0)) throw new AssertionError("Wrong download availability");
+        }
+    }
+
+    private static void transfer(long handle, File source, File destination, long expectedBytes, byte[] expectedSha256,
             BooleanSupplier authorized) throws IOException {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(destination, "destination");
@@ -86,6 +104,7 @@ public final class OfflineCopy {
                 throw new IOException("temporary copy of " + destination.getName() + " holds "
                         + temporary.length() + " bytes, expected " + expectedBytes);
             }
+            if (!complete(handle, copied)) throw new AssertionError("Premature download availability");
             if (!MessageDigest.isEqual(digestFile(temporary, expectedBytes), expectedSha256)) {
                 throw new IOException("SHA-256 mismatch on the copy of " + source.getName());
             }
@@ -93,7 +112,7 @@ public final class OfflineCopy {
             int error = publishExclusive(temporary.getAbsolutePath().getBytes(StandardCharsets.UTF_8),
                     destination.getAbsolutePath().getBytes(StandardCharsets.UTF_8));
             if (error != 0) throw new IOException("exclusive rename failed, errno " + error);
-        } catch (IOException | RuntimeException failure) {
+        } catch (IOException | RuntimeException | AssertionError failure) {
             try {
                 Files.deleteIfExists(temporary.toPath());
             } catch (IOException cleanup) {
@@ -180,7 +199,7 @@ public final class OfflineCopy {
             File destination = new File(dir, "success-destination.bin");
             byte[] data = fixture(FIXTURE_BYTES, FIXTURE_SEED);
             Files.write(source.toPath(), data);
-            publish(source, destination, data.length, sha256(data), () -> true);
+            publish(1, source, destination, data.length, sha256(data), () -> true);
             require(destination.isFile(), "published destination is missing");
             require(destination.length() == data.length, "published size is " + destination.length()
                     + ", expected " + data.length);
@@ -194,7 +213,7 @@ public final class OfflineCopy {
             File emptyDestination = new File(dir, "empty-destination.bin");
             byte[] empty = new byte[0];
             Files.write(emptySource.toPath(), empty);
-            publish(emptySource, emptyDestination, 0, sha256(empty), () -> true);
+            publish(1, emptySource, emptyDestination, 0, sha256(empty), () -> true);
             require(emptyDestination.isFile() && emptyDestination.length() == 0,
                     "empty publication did not produce an empty destination");
             expectFiles(dir, "empty-destination.bin", "empty-source.bin",
@@ -325,7 +344,7 @@ public final class OfflineCopy {
     private static void expectRefusal(File source, File destination, long expectedBytes,
             byte[] expectedSha256, BooleanSupplier authorized, String what) throws Exception {
         try {
-            publish(source, destination, expectedBytes, expectedSha256, authorized);
+            publish(1, source, destination, expectedBytes, expectedSha256, authorized);
         } catch (IOException refused) {
             return;
         }

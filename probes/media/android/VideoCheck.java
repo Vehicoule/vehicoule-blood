@@ -85,7 +85,7 @@ public final class VideoCheck {
         Fixture fixture = encode(original);
         Check.seek(dir, 2, (int) (SEEK_US / 1000), target ->
                 (int) (decodeOffline(original, fixture.mime, target * 1000L) / 1000));
-        OfflineCopy.publishFixture(original, offline);
+        OfflineCopy.publishFixture(2, original, offline);
         if (!original.delete() || original.exists()) {
             throw failure("could not delete original " + original);
         }

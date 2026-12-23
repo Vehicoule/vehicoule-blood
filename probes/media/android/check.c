@@ -66,3 +66,32 @@ JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_Check_decodeSeek(
     blood_thread_leave();
     return ok ? JNI_TRUE : JNI_FALSE;
 }
+
+// These three methods run synchronously on one worker. Java always ends a
+// successful begin in finally, including on read, grant or rename failure.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_OfflineCopy_begin(
+        JNIEnv *env, jclass type, jint kind) {
+    (void)env; (void)type;
+    if (blood_thread_enter() != 0) return 0;
+    uint64_t handle = vc_copy_begin(kind);
+    if (!handle || blood_last_trap_code()) {
+        blood_thread_leave();
+        return 0;
+    }
+    return (jlong)handle;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_OfflineCopy_complete(
+        JNIEnv *env, jclass type, jlong handle, jlong bytes) {
+    (void)env; (void)type;
+    return bytes >= 0 && vc_copy_complete(handle, bytes) && !blood_last_trap_code();
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_OfflineCopy_end(
+        JNIEnv *env, jclass type, jlong handle, jboolean published) {
+    (void)env; (void)type;
+    int64_t result = vc_copy_end(handle, published == JNI_TRUE);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : result;
+}
