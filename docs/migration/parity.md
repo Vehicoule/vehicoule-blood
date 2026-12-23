@@ -1,0 +1,16 @@
+# Journey coverage
+
+The [audit notes](inventory.md) describe the starting revisions. Recommendations in individual reports are hypotheses until adopted in [decisions](../DECISIONS.md). This table tracks what has been demonstrated and the next acceptance test. M2 uses controlled adapters. M5 repeats the journeys with real hosts.
+
+| Journey | Current evidence | Remaining acceptance test and owner |
+| --- | --- | --- |
+| Save, favorite, unsave | [Application test](../../app/save_tests.blood) covers a library snapshot and independent active playback. | Storage must restore metadata and preserve membership after process death. |
+| Correct a source association | [Catalog tests](../../core/catalog_tests.blood) reject conflicting owners. | Core must reject ambiguous matches and stale reassignment without changing progress. |
+| Lose an offline copy | Catalog exclusions allow another copy or enabled stream. | The host must verify bytes and grants, retry each candidate at most once and retain the current position. |
+| Browse music | Album track order and artist IDs exist. | Core must retain multiple credits, unknown disc numbers and repeated album tracks. |
+| Search across providers | Contract SearchInput has a limit and no cursor. | Application must ignore late pages, distinguish empty from failed, and preserve partial results. |
+| Edit offline on two devices | Current snapshots represent one writer. | Core must detect stale edits and distinguish independent occurrences before any transport is selected. |
+| Clear history | Progress and saved membership are separate. | Specify retention and verify clear does not remove a library item or resurrect deleted history after sync. |
+| Use Flutter | [Dart smoke test](flutter-bridge.md) passes synchronously. | Bridge must deliver asynchronous changes on the correct thread and discard callbacks after close. |
+| Replace a provider | Signed Wasm guests exist in the sibling checkout. | Host must exercise version negotiation, capabilities, cancellation, update failure and offline recovery against fixtures. |
+| Restore a large collection | Current checkpoint rewrites full JSON. | Storage must measure restart, memory and mutation cost on 10,000 mixed items and cover upgrades. |

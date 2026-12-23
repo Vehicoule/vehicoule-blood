@@ -60,6 +60,9 @@ pub fn Library.playlists(lib: Library) -> [Playlist] from { lib } {
 
 pub fn Library.save(mut lib: Library, item: Item) -> bool { lib.saved.insert(item) }
 
+/// Remove only saved membership, preserving the relative order of remaining items.
+pub fn Library.unsave(mut lib: Library, item: Item) -> bool { lib.saved.shift_remove(item) }
+
 pub fn Library.items(lib: Library) -> [Item] { lib.saved.items_view() }
 
 pub fn Library.set_favorite(mut lib: Library, item: Item, favorite: bool) {

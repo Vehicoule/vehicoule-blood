@@ -19,6 +19,7 @@ pub enum Change {
     None
     TrackInfoChanged { recording: vehicoule.Recording }
     Saved { item: vehicoule.Item }
+    Unsaved { item: vehicoule.Item }
     Favorite { item: vehicoule.Item }
     PlaylistEdited { playlist: vehicoule.Playlist }
     Position { load: vehicoule.Load }
@@ -26,6 +27,10 @@ pub enum Change {
 
 pub fn Application.save(mut app: Application, item: vehicoule.Item) -> Change {
     if app.library.save(item) { .Saved(item) } else { .None }
+}
+
+pub fn Application.unsave(mut app: Application, item: vehicoule.Item) -> Change {
+    if app.library.unsave(item) { .Unsaved(item) } else { .None }
 }
 
 pub fn Application.items(app: Application) -> [vehicoule.Item] from { app } {

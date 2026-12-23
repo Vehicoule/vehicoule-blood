@@ -79,3 +79,23 @@ test "two devices share an album and only the phone has a download" {
     assert phone.resolve(saved.items()[0]) == .Some(stream)
     assert saved.items()[0] == album
 }
+
+test "failed copies are skipped for one attempt and provider access is rechecked" {
+    let catalog = Catalog.new()
+    let item: Item = .Video(Cut { id: 8 })
+    let provider = Provider { id: 3 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    let file: Source = .File(2)
+    let copy: Source = .Download(5)
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.link(item, copy)?
+    catalog.set_enabled(provider, true)
+    assert catalog.resolve(item) == .Some(copy)
+    assert catalog.resolve_excluding(item, [copy]) == .Some(file)
+    assert catalog.resolve_excluding(item, [copy, file]) == .Some(stream)
+    assert catalog.resolve_excluding(item, [copy, file, stream]).is_none()
+    catalog.set_enabled(provider, false)
+    assert catalog.resolve_excluding(item, [copy, file]).is_none()
+    assert catalog.resolve(item) == .Some(copy)
+}

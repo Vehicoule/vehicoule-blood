@@ -9,6 +9,8 @@
 - [Rendering](../probes/render/) and [web](../probes/web/) stay in place for reproducibility. The Library visual was rejected. No production player or Blood provider integration has been demonstrated.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions on macOS. Flutter integration and asynchronous delivery remain open.
 
+- [Journey coverage](migration/parity.md) tracks early M2 work on independent unsave and per-attempt source exclusions. Host retries remain open.
+
 ## Next
 
 1. Consolidate [audit findings](migration/inventory.md) into testable requirements. Track unsupported features separately from regressions.

@@ -45,3 +45,32 @@ test "saved items can be read without copying" {
     for i in 0..1_000 { let _ = app.save(.Album(i)) }
     assert saved_count(app) == 1_000
 }
+
+test "unsave preserves playback, favorites, duplicate rows and saved order across restart" {
+    let song = vehicoule.Recording { id: 8 }
+    let item: vehicoule.Item = .Track(song)
+    let list = vehicoule.Playlist { id: 5 }
+    let library = vehicoule.Library.new()
+    assert library.create_playlist(list, "Mix")
+    assert library.append_many(list, [song, song])
+    let sessions = vehicoule.Sessions.new(9)
+    let entry = sessions.enqueue(song)
+    let .Some(before) = sessions.play_music(entry) else { fail NotFound {} }
+    let model = Application.new(move library, move sessions)
+    for i in 1..5 { let _ = model.save(.Album(i)) }
+    assert model.save(item) == .Saved(item)
+    let _ = model.set_favorite(item, true)
+    assert model.unsave(.Album(2)) == .Unsaved(.Album(2))
+    assert model.unsave(item) == .Unsaved(item)
+    assert model.unsave(item) == .None
+    assert model.active() == .Some(before)
+    let restored = vehicoule.Library.decode(model.library_view().encode())?
+    assert restored.items().len() == 3
+    assert restored.items()[0] == .Album(1)
+    assert restored.items()[1] == .Album(3)
+    assert restored.items()[2] == .Album(4)
+    assert restored.is_favorite(item)
+    let .Some(rows) = restored.tracks(list) else { fail NotFound {} }
+    assert rows.len() == 2 && rows[0].entry != rows[1].entry
+    assert restored.save(item)
+}

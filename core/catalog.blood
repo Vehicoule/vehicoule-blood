@@ -48,9 +48,16 @@ pub fn Catalog.set_enabled(mut c: Catalog, provider: Provider, enabled: bool) {
 
 /// Prefer an explicit download. Otherwise preserve link order among usable sources.
 pub fn Catalog.resolve(c: Catalog, item: Item) -> Option<Source> {
+    c.resolve_excluding(item, [])
+}
+
+/// Exclusions belong to one playback attempt. Never revoke a link on transient failure.
+pub fn Catalog.resolve_excluding(c: Catalog, item: Item, excluded: [Source]) -> Option<Source> {
     let .Some(sources) = c.sources.get_view(item) else { return .None }
     let first: Option<Source> = .None
     for source in sources.view_of() {
+        let skip = for candidate in excluded { if candidate == source { break true } } else { false }
+        if skip { continue }
         match source {
             .Download(_) => return .Some(source)
             .Stream { provider, entry: _ } if !c.enabled.contains(provider) => continue

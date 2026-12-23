@@ -29,6 +29,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D27 | Use the existing Flutter shell as the first integration client, subject to an early bridge trial. | Exercise real workflows without building two new interfaces. |
 | D28 | Retain Wasm as the provider artifact format. Keep the contract, kernel and trust implementation in the plugin repository. | Existing guests, signed releases and offline fixtures can be reused. Runtime selection remains open under D06. |
 | D29 | Qualify a small Blood component catalogue before assembling new screens. Freeze current rendering and web probes as diagnostics. | The rejected Library layout demonstrated input and state sharing only. |
+| D30 | Unsave removes only saved membership. Keep favorites, playlist entries, progress, playback and device copies intact. | Users can save and favorite independently. The legacy cascading delete would lose unrelated state. |
+| D31 | Exclude failed sources per attempt and recheck provider state on retry. Only link verified complete downloads. | Temporary failures should leave durable source associations intact. |
 
 ## Under evaluation
 

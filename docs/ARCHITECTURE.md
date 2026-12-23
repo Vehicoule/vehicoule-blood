@@ -6,7 +6,7 @@ The [Blood core](../core/) runs the [original scenarios](archive/PLAN.md#m1-scen
 
 The [workspace](../workspace.blood) keeps core and app free of host capabilities. The storage adapter and its diagnostic depend on the core and have explicit filesystem access. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
 
-Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
+Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Saving adds an item to the saved list. Unsave emits Unsaved only when it removes membership. It preserves all other state. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
 
 ### Planned clients
 
@@ -28,7 +28,7 @@ Fixtures supply [canonical IDs](../core/identity.blood). Link sources only after
 - Share video progress across audio tracks on the same timeline. Give a different cut its own ID.
 - Give translations and incompatible text revisions separate edition IDs.
 
-[Catalog](../core/catalog.blood) belongs to one device. Each source maps to one item. A completed download takes priority, followed by the first usable source in link order. Streams require an enabled provider. Losing every source leaves the saved item intact. Keep paths, grants, stream URLs and caches on the device.
+[Catalog](../core/catalog.blood) belongs to one device. Each source maps to one item. A completed download takes priority, followed by the first usable source in link order. Streams require an enabled provider. On failure the host supplies all previously attempted sources to resolve_excluding for the same request. Stop on exhaustion and reset exclusions for a new request. The adapter still checks access before opening a file. Losing every source leaves the saved item intact. Keep paths, grants, stream URLs and caches on the device.
 
 ## Sessions and views
 
