@@ -59,69 +59,81 @@ impl ui.App<MusicAction> for MusicLibrary {
     }
 
     fn draw(s: MusicLibrary, mut v: ui.View<MusicAction>) {
-        let paper = if s.light { rgb(245,245,247) } else { rgb(19,20,23) }
-        let card = if s.light { rgb(255,255,255) } else { rgb(34,35,39) }
-        let ink = if s.light { rgb(29,30,34) } else { rgb(245,245,248) }
-        let muted = if s.light { rgb(88,89,99) } else { rgb(190,191,201) }
-        let soft = if s.light { rgb(214,237,232) } else { rgb(28,66,64) }
-        let accent = if s.light { rgb(14,86,81) } else { rgb(157,226,214) }
-        let minor = v.style(label(muted, 14.0, ui.FACE_REGULAR))
-        let strong = v.style(label(ink, 17.0, ui.FACE_SEMIBOLD))
-        let shell = v.style(ui.Style { bg: .Some(paper), pad: if s.android { ui.Insets { top: 36.0, bottom: 32.0, left: 12.0, right: 12.0 } } else { ui.Insets.all(16.0) } })
-        let chip = v.style(ui.Style { bg: .Some(soft), radius: 24.0, pad: ui.Insets.xy(16.0, 10.0) })
-        let row_style = v.style(ui.Style { bg: .Some(card), radius: 14.0, pad: ui.Insets.xy(12.0, 10.0) })
-        let player = v.style(ui.Style { bg: .Some(soft), radius: 26.0, pad: ui.Insets.xy(12.0, 10.0) })
-        v.col("music", ui.Box { h: .Fill, style: shell, gap: 12.0 }) { v =>
-            v.row("header", ui.Box { h: .Fixed(56.0), align: .Center }) { v =>
-                v.text("title", if s.french { "Bibliothèque" } else { "Library" }, v.style(label(ink, 30.0, ui.FACE_BOLD)))
-                v.spacer("space", .Fill, .Fixed(1.0))
-                if s.android {
-                    v.button_box("diagnostics", if s.french { "Retour" } else { "Back" }, .Fixed(84.0), .Fixed(48.0),
-                        v.style(ui.Style { bg: .Some(soft), color: .Some(accent), radius: 24.0, pad: ui.Insets.xy(0.0, 14.0), text_align: .Some(.Center), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }), .Diagnostics)
-                } else {
-                    v.row("medium", ui.Box { style: chip, w: .Hug }) { v =>
-                        v.text("name", if s.french { "Musique" } else { "Music" }, v.style(label(accent, 15.0, ui.FACE_SEMIBOLD)))
-                    }
+        if s.android {
+            v.stack("edge", ui.Box { h: .Fill }) { v =>
+                draw_music(s, mut v)
+                v.rect("bar", ui.Box { h: .Fixed(34.0), style: v.style(ui.Style { bg: .Some(rgb(19,20,23)) }) })
+            }
+        } else { draw_music(s, mut v) }
+    }
+}
+
+priv fn draw_music(s: MusicLibrary, mut v: ui.View<MusicAction>) {
+    let paper = if s.light { rgb(245,245,247) } else { rgb(19,20,23) }
+    let card = if s.light { rgb(255,255,255) } else { rgb(34,35,39) }
+    let ink = if s.light { rgb(29,30,34) } else { rgb(245,245,248) }
+    let muted = if s.light { rgb(88,89,99) } else { rgb(190,191,201) }
+    let soft = if s.light { rgb(214,237,232) } else { rgb(28,66,64) }
+    let accent = if s.light { rgb(14,86,81) } else { rgb(157,226,214) }
+    let minor = v.style(label(muted, 14.0, ui.FACE_REGULAR))
+    let strong = v.style(label(ink, 17.0, ui.FACE_SEMIBOLD))
+    let shell = v.style(ui.Style { bg: .Some(paper), pad: if s.android { ui.Insets { top: 0.0, bottom: 32.0, left: 12.0, right: 12.0 } } else { ui.Insets.all(16.0) } })
+    let chip = v.style(ui.Style { bg: .Some(soft), radius: 24.0, pad: ui.Insets.xy(16.0, 10.0) })
+    let row_style = v.style(ui.Style { bg: .Some(card), radius: 14.0, pad: ui.Insets.xy(12.0, 10.0) })
+    let player = v.style(ui.Style { bg: .Some(soft), radius: 26.0, pad: ui.Insets.xy(12.0, 10.0) })
+    v.col("music", ui.Box { h: .Fill, style: shell, gap: 12.0 }) { v =>
+        if s.android {
+            v.spacer("status", .Fill, .Fixed(22.0))
+        }
+        v.row("header", ui.Box { h: .Fixed(56.0), align: .Center }) { v =>
+            v.text("title", if s.french { "Bibliothèque" } else { "Library" }, v.style(label(ink, 30.0, ui.FACE_BOLD)))
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if s.android {
+                v.button_box("diagnostics", if s.french { "Retour" } else { "Back" }, .Fixed(84.0), .Fixed(48.0),
+                    v.style(ui.Style { bg: .Some(soft), color: .Some(accent), radius: 24.0, pad: ui.Insets.xy(0.0, 14.0), text_align: .Some(.Center), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }), .Diagnostics)
+            } else {
+                v.row("medium", ui.Box { style: chip, w: .Hug }) { v =>
+                    v.text("name", if s.french { "Musique" } else { "Music" }, v.style(label(accent, 15.0, ui.FACE_SEMIBOLD)))
                 }
             }
-            v.row("section", ui.Box { align: .Center }) { v =>
-                v.text("playlist", if s.french { "Sur la route" } else { "On the road" }, strong)
-                v.spacer("space", .Fill, .Fixed(1.0))
+        }
+        v.row("section", ui.Box { align: .Center }) { v =>
+            v.text("playlist", if s.french { "Sur la route" } else { "On the road" }, strong)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if s.model.tracks(s.playlist) is .Some(rows) {
+                let count = rows.len()
+                v.text("count", if s.french { "$count titres" } else { "$count tracks" }, minor)
+            }
+        }
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            v.col("tracks", ui.Box { gap: 4.0 }) { v =>
                 if s.model.tracks(s.playlist) is .Some(rows) {
-                    let count = rows.len()
-                    v.text("count", if s.french { "$count titres" } else { "$count tracks" }, minor)
-                }
-            }
-            v.scroll("scroll", ui.Box { h: .Fill }) { v =>
-                v.col("tracks", ui.Box { gap: 4.0 }) { v =>
-                    if s.model.tracks(s.playlist) is .Some(rows) {
-                        for row in rows {
-                            let key = row.entry.key()
-                            v.row("track-$key", ui.Box { style: row_style, gap: 12.0, align: .Center }) { v =>
-                                music_track(s, mut v, row.track, ink, muted, false)
-                            }
+                    for row in rows {
+                        let key = row.entry.key()
+                        v.row("track-$key", ui.Box { style: row_style, gap: 12.0, align: .Center }) { v =>
+                            music_track(s, mut v, row.track, ink, muted, false)
                         }
                     }
                 }
             }
-            if s.model.selected() is .Some(entry) {
-                if s.model.queued_track(entry) is .Some(track) {
-                    v.row("player", ui.Box { style: player, gap: 8.0, align: .Center }) { v =>
-                        music_track(s, mut v, track, ink, ink, true)
-                        let play = v.style(ui.Style {
-                            bg: .Some(accent), color: .Some(paper), radius: 24.0, font: ui.Font.sized(14.0, ui.FACE_BOLD),
-                            text_align: .Some(.Center), pad: ui.Insets.xy(0.0, 15.0)
-                        })
-                        v.button_box("transport", if s.model.active().is_some() { "Pause" } else if s.french { "Lire" } else { "Play" },
-                            .Fixed(70.0), .Fixed(48.0), play, .Transport)
-                    }
+        }
+        if s.model.selected() is .Some(entry) {
+            if s.model.queued_track(entry) is .Some(track) {
+                v.row("player", ui.Box { style: player, gap: 8.0, align: .Center }) { v =>
+                    music_track(s, mut v, track, ink, ink, true)
+                    let play = v.style(ui.Style {
+                        bg: .Some(accent), color: .Some(paper), radius: 24.0, font: ui.Font.sized(14.0, ui.FACE_BOLD),
+                        text_align: .Some(.Center), pad: ui.Insets.xy(0.0, 15.0)
+                    })
+                    v.button_box("transport", if s.model.active().is_some() { "Pause" } else if s.french { "Lire" } else { "Play" },
+                        .Fixed(70.0), .Fixed(48.0), play, .Transport)
                 }
             }
-            v.row("nav", ui.Box { h: .Fixed(64.0), align: .Center }) { v =>
-                destination(mut v, "home", "house", if s.french { "Accueil" } else { "Home" }, muted, ui.Color.clear())
-                destination(mut v, "explore", "safari", if s.french { "Explorer" } else { "Explore" }, muted, ui.Color.clear())
-                destination(mut v, "library", "books.vertical.fill", if s.french { "Bibliothèque" } else { "Library" }, accent, soft)
-            }
+        }
+        v.row("nav", ui.Box { h: .Fixed(64.0), align: .Center }) { v =>
+            destination(mut v, s.android, "⌂", "home", "house", if s.french { "Accueil" } else { "Home" }, muted, ui.Color.clear())
+            destination(mut v, s.android, "◎", "explore", "safari", if s.french { "Explorer" } else { "Explore" }, muted, ui.Color.clear())
+            destination(mut v, s.android, "♫", "library", "books.vertical.fill", if s.french { "Bibliothèque" } else { "Library" }, accent, soft)
         }
     }
 }
@@ -148,7 +160,13 @@ priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicou
         let artist = v.style(label(muted, 14.0, ui.FACE_REGULAR))
         let unknown = if s.french { "Titre inconnu" } else { "Unknown track" }
         if metadata is .Some(info) {
-            v.text_box("title", if info.title.is_empty() { unknown } else { info.title }, .Fill, .Hug, title)
+            if s.android && !info.title.is_empty() {
+                // Screen padding, row padding, artwork, favorite and gaps.
+                let reserved = 24.0 + 24.0 + 52.0 + 56.0 + (if player { 94.0 } else { 24.0 })
+                android_title(mut v, info.title, ui.nonneg_f32(v.width() - reserved), title)
+            } else {
+                v.text_box("title", if info.title.is_empty() { unknown } else { info.title }, .Fill, .Hug, title)
+            }
             if !info.artist.is_empty() { v.text_box("artist", info.artist, .Fill, .Hug, artist) }
         } else {
             v.text_box("title", unknown, .Fill, .Hug, title)
@@ -163,13 +181,34 @@ priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicou
 }
 
 /// Destination previews until the other screens are connected.
-priv fn destination(mut v: ui.View<MusicAction>, key: str, icon: str, name: str, tint: ui.Color, bg: ui.Color) {
+priv fn destination(mut v: ui.View<MusicAction>, android: bool, glyph: str, key: str, icon: str, name: str, tint: ui.Color, bg: ui.Color) {
     v.col(key, ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { v =>
         let indicator = v.style(ui.Style { bg: .Some(bg), radius: 16.0 })
         v.col("pill", ui.Box { w: .Fixed(64.0), h: .Fixed(32.0), style: indicator, align: .Center, justify: .Center }) { v =>
             v.decorative()
-            v.system_symbol("icon", icon, 22.0, 20.0, 2u8, .Color(tint))
+            if android {
+                v.text("icon", glyph, v.style(label(tint, 21.0, ui.FACE_REGULAR)))
+            } else {
+                v.system_symbol("icon", icon, 22.0, 20.0, 2u8, .Color(tint))
+            }
         }
-        v.text("label", name, v.style(label(tint, 13.0, ui.FACE_SEMIBOLD)))
+        v.text_box("label", name, .Fill, .Hug, v.style(ui.Style { color: .Some(tint), text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
     }
+}
+
+/// Android's atlas draws one line per node. Preserve UTF-8 by breaking only at spaces.
+priv fn android_title(mut v: ui.View<MusicAction>, title: str, width: f32, style: ui.StyleId) {
+    let font = ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    let bytes: [u8] = title
+    let start = 0u64
+    let previous = 0u64
+    for end in 0..(bytes.len + 1) {
+        if end != bytes.len && bytes[end] != 32u8 { continue }
+        if previous > start && v.measure_bytes(bytes[start..end], font) > width {
+            v.text_box("line-$start", title[start..previous], .Fill, .Hug, style)
+            start = previous + 1
+        }
+        previous = end
+    }
+    v.text_box("title", title[start..title.len], .Fill, .Hug, style)
 }

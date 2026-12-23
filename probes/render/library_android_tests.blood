@@ -51,9 +51,9 @@ test "android library mode routes a favorite press into the shared application s
     host.surface.inner.window.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
-    let rows = ui.key("music").child("scroll").child("tracks")
+    let rows = ui.key("edge").child("music").child("scroll").child("tracks")
     let row_fav = library_fav(rows.child("track-1"))
-    let player_fav = library_fav(ui.key("music").child("player"))
+    let player_fav = library_fav(ui.key("edge").child("music").child("player"))
     assert host.surface.inner.window.a11y.speak(row_fav) == "Retirer des favoris, button, selected"
     let heart = rows.child("track-1").child("fav").child("overlay").child("heart")
     assert compact_text(host.surface.inner.window, heart) == "♥"
@@ -73,7 +73,7 @@ test "android library mode routes the transport button to pause and resume" {
     host.surface.inner.window.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
-    let button = ui.key("music").child("player").child("transport")
+    let button = ui.key("edge").child("music").child("player").child("transport")
     assert host.app.model.active().is_some()
     wire_press(mut host, mut sh, button, 1000u64)
     assert host.app.model.active().is_none()
@@ -96,6 +96,6 @@ test "android library and return are reachable without a hardware keyboard" {
     assert diagnostic.library_requested
     let .Some(host) = sized_library_host(false, true) else { fail NotFound {} }
     let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
-    wire_press(mut host, mut sh, ui.key("music").child("header").child("diagnostics"), 3000)
+    wire_press(mut host, mut sh, ui.key("edge").child("music").child("header").child("diagnostics"), 3000)
     assert host.app.diagnostics
 }
