@@ -2,7 +2,7 @@
 
 A local-first music player, video player and reader for Android and desktop. Web remains experimental. This repository currently contains development tooling and headless tests. There is no installable app yet.
 
-[Milestones](docs/PLAN.md#milestones) · [Decisions](docs/DECISIONS.md) · [UI components](docs/UI.md) · [Agent guide](AGENTS.md)
+[Milestones](docs/PLAN.md#milestones) · [Decisions](docs/DECISIONS.md) · [UI components](docs/UI.md) · [Agent guide](AGENTS.md) · [Contributing](CONTRIBUTING.md)
 
 ## Development
 
@@ -27,3 +27,7 @@ Use `--json` for one JSON object per step and `--verbose` to include successful 
 
 - [Web UI](probes/web/frame.blood) steps a Blood surface, checks the accessible label, clicks the control and checks the new label in English and French. Tests run natively and in an import-free Wasm module under Node. Browser rendering, audio and Android accessibility remain untested.
 - [Plugin ABI](probes/wasm/lib.blood) disables SIMD, checks the complete import list and exercises three calls on one instance. A small C shim supplies the Extism module name. Full provider conformance remains [a separate experiment](docs/PLAN.md#providers).
+
+## Licensing
+
+The project license is pending. The [model policy](CONTRIBUTING.md) applies to project work. Third-party materials retain their own licenses, including the [Blood skill](.agents/skills/blood/LICENSE).

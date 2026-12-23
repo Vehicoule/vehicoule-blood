@@ -2,6 +2,10 @@
 
 Speak French with the user. Write code, documentation and commits in English. Read the [milestones](docs/PLAN.md#milestones) and [decisions](docs/DECISIONS.md) before changing scope. Update the relevant record when the decision or milestone changes. Keep experiments isolated from the installed app and its data.
 
+## Model selection
+
+Follow the [contribution policy](CONTRIBUTING.md). Do not use any Claude model for project work, including through delegated tasks, reviews, aliases or automatic fallbacks. A client such as Claude Code may run DeepSeek if it keeps project work off Claude models.
+
 ## Verify the API before using it
 
 Use the [repository Blood skill](.agents/skills/blood/SKILL.md) for Blood work. Use the [target-specific commands](README.md#development). The Nix shell provides the reference Wasm tools on Apple Silicon. Use Xcode for native Mac UI tests. Keep Blood, the standard store and upstream host sources on the same release. Treat the installed compiler as the authority for available APIs. From a package directory, use `blood guide list`, `blood guide ffi`, `blood map --sig 'std.json.*'` and `blood show --docs std.json.decode`. For package APIs, resolve the dependency first. If a symbol is missing, inspect the pinned sources or compile a tiny example before designing around it. Record useful discoveries as tests.
@@ -16,4 +20,4 @@ Keep the provider contract, kernel and trust code in the pinned sibling project.
 
 ## Shared instructions
 
-Codex reads the skill under `.agents/skills/blood`. Claude Code imports this file through `CLAUDE.md` and uses the same skill through a relative symlink. The [upstream skill](https://github.com/anomalyco/blood/tree/v0.0.19/skills/blood) is MIT licensed. Keep its examples, references and license together. The local copy replaces the generic installation section with the pinned project setup and omits upstream compiler maintenance scripts. Check these paths when upgrading Blood.
+Keep one set of instructions in `AGENTS.md` and shared skills in `.agents/skills/`. If a client lacks automatic discovery, read the linked skill directly. The [upstream skill](https://github.com/anomalyco/blood/tree/v0.0.19/skills/blood) is MIT licensed. Keep its examples, references and license together. The local copy replaces the generic installation section with the pinned project setup and omits upstream compiler maintenance scripts. Check these paths when upgrading Blood.

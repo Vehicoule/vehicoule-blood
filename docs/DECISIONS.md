@@ -13,5 +13,13 @@ Record decisions when they change how another contributor should work. Use **Acc
 | D05 | Trial | Start Android with NativeActivity and Vulkan for direct surface access. Keep the media service independent of the activity. | Evaluate SurfaceView if subtitles, compositing, TalkBack, input or lifecycle tests fail. Compare equivalent workloads before claiming a speed advantage. |
 | D06 | Trial | Keep Wasm as the first candidate for independently updated providers. Preserve host-enforced limits, revocation and network policy. | Compare a complete provider, runtime size, conformance and cold start. Guest language and runtime are separate choices. |
 | D07 | Trial | Keep the browser as a portability test while qualifying the native targets. | Validate real artwork, keyboard input, storage, audio and browser network policy before promising a web release. |
+| D08 | Accepted | Maintain one `AGENTS.md` and one `.agents/skills/` directory for all clients. | Point clients without automatic discovery at the shared files. |
+| D09 | Accepted | Exclude every Claude model from project work, regardless of client or provider. DeepSeek through Claude Code is allowed when no task reaches Claude. | Verify routing when changing providers, subagents or fallbacks. |
+
+## Pending licensing decision
+
+The intended project license should exclude the use of Vehicoule materials with Claude models across clients. The [contribution policy](../CONTRIBUTING.md) already applies to project work. It does not impose downstream license terms. Before distribution, choose terms for project-owned material and review their scope, enforceability, dependency compatibility and impact on [F-Droid inclusion](https://f-droid.org/en/docs/Inclusion_Policy/). Preserve upstream license notices.
+
+## Other open choices
 
 SQLite, playback engines and book renderers still need comparative tests. Agent providers, API credentials and personal usage budgets are outside the product configuration.
