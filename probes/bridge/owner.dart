@@ -36,6 +36,10 @@ class WireOwner {
           Int64 Function(Pointer<Uint8>, Size),
           int Function(Pointer<Uint8>, int)
         >('vca_wire_send');
+    _replaceLoad = lib
+        .lookupFunction<Int64 Function(), int Function()>(
+          'vca_wire_replace_load',
+        );
     _stop = lib.lookup<NativeFunction<Int32 Function()>>('vca_stop').address;
     _release = lib
         .lookupFunction<
@@ -89,6 +93,7 @@ class WireOwner {
   final _drained = Completer<void>();
   late final NativeCallable<_Listener> _listener;
   late final int Function(Pointer<Uint8>, int) _send;
+  late final int Function() _replaceLoad;
   late final void Function(Pointer<Uint8>) _release;
   late final int _stop;
   Future<void>? _closing;
@@ -126,6 +131,28 @@ class WireOwner {
     } finally {
       _release(buf);
     }
+  }
+
+  /// Replaces the active playback load on the Blood owner thread and returns
+  /// the new canonical decimal load serial.
+  Future<String> replaceLoad() async {
+    if (_closed) throw StateError('Owner closed');
+    final id = _replaceLoad();
+    if (id <= 0) throw EnqueueFailure(id);
+    final response = Completer<List<String>>();
+    _requests[id] = response;
+    _outstanding++;
+    final values = await response.future.timeout(
+      _timeout,
+      onTimeout: () {
+        _requests.remove(id);
+        throw TimeoutException('Native replaceLoad $id', _timeout);
+      },
+    );
+    if (values.length != 1) {
+      throw StateError('Unexpected replaceLoad response: $values');
+    }
+    return jsonDecode(values.single) as String;
   }
 
   void _receive(int id, int size, Pointer<Uint8> data) {

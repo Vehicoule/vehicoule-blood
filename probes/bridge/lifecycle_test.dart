@@ -14,6 +14,7 @@ Future<void> main(List<String> args) async {
   final owner = WireOwner(lib, 6, shell: true);
   var staleOnce = false;
   var staleSeekOnce = false;
+  final emitted = <BridgeEvent>[];
   final client = BridgeClient((payload) {
     final command = jsonDecode(payload);
     if (staleOnce && command['op'] == 'favorite.set') {
@@ -27,7 +28,7 @@ Future<void> main(List<String> args) async {
       return owner.exchange(jsonEncode(command));
     }
     return owner.exchange(payload);
-  });
+  }, onEvent: emitted.add);
   final item = ItemRef('track', '42');
   final life = ShellLifecycle(client, '6', item);
   try {
@@ -79,6 +80,63 @@ Future<void> main(List<String> args) async {
         seekGen == client.generation) {
       throw StateError('Expected one reattach after stale client on seek');
     }
+
+    // Live load replacement during a gated reconnect: in-flight generation seek
+    // on load1 is retired and emits no event; Blood replaces load1 -> load2;
+    // ShellLifecycle still holding load1 hits stale_load, reattaches to load2
+    // and confirms on load2 with only a load2 event.
+    emitted.clear();
+    final load1 = LoadRef('6', '1');
+    gate(true);
+    final inFlightLoad1Seek = client.seek(load1, '95000');
+    final retiredLoad1 = inFlightLoad1Seek.then(
+      (_) => false,
+      onError: (Object e) => e is BridgeRetiredException,
+    );
+    final replaceFuture = owner.replaceLoad();
+    final reconnectDuringReplace = client.reconnect('6');
+    gate(false);
+    final newSerial = await replaceFuture;
+    await reconnectDuringReplace;
+    if (newSerial != '2' || !await retiredLoad1) {
+      throw StateError('Expected live load replacement to 2 and retired seek');
+    }
+    if (emitted.isNotEmpty) {
+      throw StateError('Leaked event from previous attachment: $emitted');
+    }
+    final afterReplace = await client.attach();
+    if (afterReplace.active?.load.serial != '2' ||
+        afterReplace.active?.positionMs != '95000') {
+      throw StateError(
+        'Unexpected post-replacement state: load=${afterReplace.active?.load} pos=${afterReplace.active?.positionMs}',
+      );
+    }
+    // Direct stale load1 seek on the new attachment must be refused with stale_load.
+    var staleLoadRefused = false;
+    try {
+      await client.seek(load1, '100000');
+    } on BridgeRefusedException catch (error) {
+      staleLoadRefused = error.refusal == 'stale_load';
+    }
+    if (!staleLoadRefused || emitted.isNotEmpty) {
+      throw StateError('Expected stale_load refusal without events');
+    }
+    // ShellLifecycle still caches load1 from before the live replacement; its
+    // seek must transparently recover via stale_load reattach onto load2.
+    final recoveredSeek = await life.seek('105000');
+    if (!recoveredSeek.confirmed ||
+        recoveredSeek.load.serial != '2' ||
+        recoveredSeek.targetMs != '105000') {
+      throw StateError('ShellLifecycle did not recover onto load2');
+    }
+    if (emitted.length != 1) {
+      throw StateError('Expected exactly one load2 event, got ${emitted.length}');
+    }
+    final eventLoad = emitted.single.change['load'] as Map<String, Object?>;
+    if (eventLoad['serial'] != '2') {
+      throw StateError('Expected load2 event, got $eventLoad');
+    }
+
     final last = life.setFavorite(true);
     final lastSeek = life.seek('120000');
     await life.dispose();
@@ -89,6 +147,6 @@ Future<void> main(List<String> args) async {
     await owner.close();
   }
   print(
-    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, dispose',
+    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, live load change, dispose',
   );
 }

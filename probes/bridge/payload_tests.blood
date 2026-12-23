@@ -104,5 +104,21 @@ test "shell wire bridge confirms seeks, applies post-seek position and restores 
     assert out[3].contains("\"kind\":\"position\"")
     assert out[4].contains("\"change\":null")
     assert out[5].contains("\"position_ms\":\"95000\"")
+    assert wire_replace_load(handle) == 2
+    let stale = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"2\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"target_ms\":\"10000\"}}")
+    assert wire_send(handle, stale) == 1
+    let n_stale = wire_read(handle, mut room)
+    let stale_reply = std.text.from_utf8(room.slice(0, n_stale))?
+    assert stale_reply.contains("\"refusal\":\"stale_load\"")
+    let reattach = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}")
+    assert wire_send(handle, reattach) == 1
+    let n_re = wire_read(handle, mut room)
+    let re_reply = std.text.from_utf8(room.slice(0, n_re))?
+    assert re_reply.contains("\"serial\":\"2\"") && re_reply.contains("\"position_ms\":\"95000\"")
+    let fresh = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"9\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"2\"},\"target_ms\":\"110000\"}}")
+    assert wire_send(handle, fresh) == 1
+    let n_fresh = wire_read(handle, mut room)
+    let fresh_reply = std.text.from_utf8(room.slice(0, n_fresh))?
+    assert fresh_reply.contains("\"target_ms\":\"110000\"") && fresh_reply.contains("\"serial\":\"2\"")
     assert wire_close(handle)
 }

@@ -11,9 +11,11 @@
 // functions are called from a single Dart isolate thread at a time.
 
 #include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -60,6 +62,7 @@ typedef struct vca_command {
   int64_t id;
   uint64_t recording;
   bool value;
+  bool replace_load;
   size_t size;
   uint8_t input[];
 } vca_command;
@@ -158,12 +161,22 @@ static void vca_owner_loop(uint64_t handle) {
       // Allocate before dispatch so allocation failure cannot lose a mutation.
       uint8_t *out = malloc(WIRE_RESPONSE_CAP);
       int32_t size = -1;
-      const int32_t sent = out ? vc_wire_send(handle, cmd->input, cmd->size) : -1;
-      if (sent < 0) size = sent;
-      if (sent == 1 && blood_last_trap_code() == 0) {
-        uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
-        if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
-          size = (int32_t)n;
+      if (cmd->replace_load) {
+        if (out) {
+          uint64_t serial = vc_wire_replace_load(handle);
+          if (serial > 0 && blood_last_trap_code() == 0) {
+            int n = snprintf((char *)out, WIRE_RESPONSE_CAP, "[\"%" PRIu64 "\"]", serial);
+            if (n > 0 && n < WIRE_RESPONSE_CAP) size = (int32_t)n;
+          }
+        }
+      } else {
+        const int32_t sent = out ? vc_wire_send(handle, cmd->input, cmd->size) : -1;
+        if (sent < 0) size = sent;
+        if (sent == 1 && blood_last_trap_code() == 0) {
+          uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
+          if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
+            size = (int32_t)n;
+        }
       }
       if (size < 0) { free(out); out = NULL; }
       g.wire(cmd->id, size, out);
@@ -291,9 +304,11 @@ int32_t vca_persistent_start(uint64_t session, wire_listener listener,
   return start_owner(session, NULL, listener, false, true, path, len);
 }
 
-static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input, size_t size) {
+static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input,
+                       size_t size, bool replace_load) {
   pthread_mutex_lock(&g.lock);
-  if (!g.started || g.stop_requested || (g.wire != NULL) != (input != NULL)) {
+  if (!g.started || g.stop_requested ||
+      (g.wire != NULL) != (input != NULL || replace_load)) {
     pthread_mutex_unlock(&g.lock);
     return VCA_ENQ_NOT_RUNNING;
   }
@@ -315,6 +330,7 @@ static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input, siz
   cmd->id = id;
   cmd->recording = recording;
   cmd->value = value;
+  cmd->replace_load = replace_load;
   cmd->size = size;
   if (input) memcpy(cmd->input, input, size);
   cmd->next = NULL;
@@ -331,12 +347,16 @@ static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input, siz
 }
 
 int64_t vca_favorite(uint64_t recording, bool value) {
-  return enqueue(recording, value, NULL, 0);
+  return enqueue(recording, value, NULL, 0, false);
 }
 
 int64_t vca_wire_send(const uint8_t *input, size_t size) {
   if (!input || !size || size > 4096) return -5;
-  return enqueue(0, false, input, size);
+  return enqueue(0, false, input, size, false);
+}
+
+int64_t vca_wire_replace_load(void) {
+  return enqueue(0, false, NULL, 0, true);
 }
 
 int32_t vca_stop(void) {

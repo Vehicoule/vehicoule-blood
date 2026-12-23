@@ -144,6 +144,19 @@ pub fn wire_read(handle: u64, mut out: [u8]) -> u64 {
     result ?? 0
 }
 
+/// Replace the active music load on the selected recording with a fresh load
+/// serial while preserving position, simulating a live backend load change.
+@export("vc_wire_replace_load")
+pub fn wire_replace_load(handle: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<WireBridge, u64>(handle) { bridge =>
+        let .Some(entry) = bridge.session.model.selected() else { return 0 }
+        let .Some(playback) = bridge.session.model.play_music(entry) else { return 0 }
+        bridge.last_seek = .None
+        playback.load.serial_number()
+    }
+    result ?? 0
+}
+
 @export("vc_wire_close")
 pub fn wire_close(handle: u64) -> bool {
     std.hot.try_box_drop<WireBridge>(handle)

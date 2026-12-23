@@ -38,10 +38,35 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     if (sought != null || state.positionMs != 90000) {
       throw StateError('Seek command failed: $sought pos=${state.positionMs}');
     }
-    // Simulate background/resume reattachment preserving sought position.
+    // Simulate a live backend load replacement while BloodShell holds load 1:
+    // seeking on the old load triggers stale_load -> automatic reattach onto load 2.
+    final replacedSerial = await owner.replaceLoad();
+    if (replacedSerial != '2') {
+      throw StateError('Expected replaced load serial 2, got $replacedSerial');
+    }
+    final soughtAfterReplace = await state.send(
+      PlaybackCommand(
+        action: PlaybackAction.seek,
+        mediaId: 'vehicoule-sillage',
+        loadId: state.loadId,
+        playing: false,
+        liked: false,
+        positionMs: 90000,
+      ),
+    );
+    if (soughtAfterReplace != null ||
+        state.loadId != 2 ||
+        state.positionMs != 90000) {
+      throw StateError(
+        'Seek after load replacement failed: $soughtAfterReplace load=${state.loadId} pos=${state.positionMs}',
+      );
+    }
+    // Simulate background/resume reattachment preserving sought position and load 2.
     await state.attach();
-    if (state.positionMs != 90000) {
-      throw StateError('Resume lost sought position: ${state.positionMs}');
+    if (state.loadId != 2 || state.positionMs != 90000) {
+      throw StateError(
+        'Resume lost load/position: load=${state.loadId} pos=${state.positionMs}',
+      );
     }
     gate(true);
     final edit = state.send(
@@ -113,7 +138,8 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     await owner.close();
     dir.deleteSync(recursive: true);
   }
-  const summary = 'PASS · seek, resume, disposal, restart, rollback, corruption';
+  const summary =
+      'PASS · seek, load change, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
   runApp(
     const MaterialApp(

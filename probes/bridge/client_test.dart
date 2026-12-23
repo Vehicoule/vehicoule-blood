@@ -35,6 +35,7 @@ Future<void> main() async {
   await _validation();
   await _seekAndPosition();
   await _seekAndPositionValidation();
+  await _reconnectDuringLiveLoadChangeRejectsPreviousEvents();
   print('client tests passed');
 }
 
@@ -1522,6 +1523,200 @@ Future<void> _seekAndPositionValidation() async {
     'mismatched position load',
   );
   _check(events.isEmpty, 'invalid seek/position replies suppress all events');
+  client.detach();
+}
+
+Future<void> _reconnectDuringLiveLoadChangeRejectsPreviousEvents() async {
+  final load1 = LoadRef('7', '1');
+  final load2 = LoadRef('7', '2');
+  final inFlightSeek = Completer<List<String>>();
+  final inFlightPos = Completer<List<String>>();
+  var attachCount = 0;
+  var currentLoad = load1;
+
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      attachCount += 1;
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(
+            session,
+            '$attachCount',
+            active: <String, Object?>{
+              'load': <String, Object?>{
+                'session': currentLoad.session,
+                'serial': currentLoad.serial,
+              },
+              'position_ms': currentLoad == load1 ? '0' : '45000',
+            },
+            playing: <String, Object?>{'kind': 'track', 'id': '42'},
+          ),
+        ),
+      ];
+    }
+    if (op == 'seek') {
+      final args = command['args'] as Map<String, Object?>;
+      final load = args['load'] as Map<String, Object?>;
+      if (load['serial'] == '1' && attachCount == 1) {
+        return inFlightSeek.future;
+      }
+      if (load['serial'] != currentLoad.serial) {
+        return [_result(id, session, 'refused', refusal: 'stale_load')];
+      }
+      final targetMs = args['target_ms'] as String;
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: <String, Object?>{
+            'load': <String, Object?>{
+              'session': currentLoad.session,
+              'serial': currentLoad.serial,
+            },
+            'target_ms': targetMs,
+            'serial': '2',
+          },
+        ),
+        _eventLine(session, '10', <String, Object?>{
+          'kind': 'position',
+          'load': <String, Object?>{
+            'session': currentLoad.session,
+            'serial': currentLoad.serial,
+          },
+          'seek_serial': '2',
+        }),
+      ];
+    }
+    if (op == 'position') {
+      final args = command['args'] as Map<String, Object?>;
+      final load = args['load'] as Map<String, Object?>;
+      if (load['serial'] == '1' && attachCount == 1) {
+        return inFlightPos.future;
+      }
+      if (load['serial'] != currentLoad.serial) {
+        return [_result(id, session, 'refused', refusal: 'stale_load')];
+      }
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: <String, Object?>{
+            'kind': 'position',
+            'load': <String, Object?>{
+              'session': currentLoad.session,
+              'serial': currentLoad.serial,
+            },
+          },
+        ),
+        _eventLine(session, '11', <String, Object?>{
+          'kind': 'position',
+          'load': <String, Object?>{
+            'session': currentLoad.session,
+            'serial': currentLoad.serial,
+          },
+        }),
+      ];
+    }
+    throw StateError('unexpected op $op');
+  });
+
+  final emitted = <BridgeEvent>[];
+  final client = BridgeClient(transport.exchange, onEvent: emitted.add);
+  await client.connect('7');
+  final snap1 = await client.attach();
+  _check(snap1.active?.load == load1, 'initial load1');
+
+  // Issue two commands on generation 1 / load1 that stay in flight across a
+  // live load change and client reconnect.
+  final pendingSeek = client.seek(load1, '45000');
+  final pendingPos = client.reportPosition(load1, '46000', seekSerial: '1');
+  final seekRetired = _expectThrows<BridgeRetiredException>(
+    () => pendingSeek,
+    'seek retired by reconnect during live load change',
+  );
+  final posRetired = _expectThrows<BridgeRetiredException>(
+    () => pendingPos,
+    'position retired by reconnect during live load change',
+  );
+
+  // Live load changes from load1 to load2 while client reconnects and reattaches.
+  currentLoad = load2;
+  await client.reconnect('7');
+  final snap2 = await client.attach();
+  _check(snap2.generation == '2', 'reattached generation 2');
+  _check(snap2.active?.load == load2, 'reattached load2');
+  _check(snap2.active?.positionMs == '45000', 'reattached position preserved');
+
+  // Late replies carrying load1 events arrive after reconnect and must be dropped.
+  inFlightSeek.complete([
+    _result(
+      '3',
+      '7',
+      'applied',
+      change: null,
+      value: <String, Object?>{
+        'load': <String, Object?>{'session': '7', 'serial': '1'},
+        'target_ms': '45000',
+        'serial': '1',
+      },
+    ),
+    _eventLine('7', '1', <String, Object?>{
+      'kind': 'position',
+      'load': <String, Object?>{'session': '7', 'serial': '1'},
+      'seek_serial': '1',
+    }),
+  ]);
+  inFlightPos.complete([
+    _result(
+      '4',
+      '7',
+      'applied',
+      change: <String, Object?>{
+        'kind': 'position',
+        'load': <String, Object?>{'session': '7', 'serial': '1'},
+      },
+    ),
+    _eventLine('7', '2', <String, Object?>{
+      'kind': 'position',
+      'load': <String, Object?>{'session': '7', 'serial': '1'},
+    }),
+  ]);
+  await seekRetired;
+  await posRetired;
+  await Future<void>.delayed(Duration.zero);
+  _check(emitted.isEmpty, 'previous attachment events must be suppressed');
+
+  // Stale load1 command on generation 2 is refused and emits nothing.
+  final refused = await _expectThrows<BridgeRefusedException>(
+    () => client.seek(load1, '50000'),
+    'stale load1 seek on generation 2',
+  );
+  _check(refused.refusal == 'stale_load', 'expected stale_load refusal');
+  _check(emitted.isEmpty, 'refused stale load must emit no event');
+
+  // Fresh load2 seek and position succeed and emit only load2 events.
+  final seek2 = await client.seek(load2, '60000');
+  _check(seek2.confirmed && seek2.load == load2, 'load2 seek confirmed');
+  final pos2 = await client.reportPosition(load2, '61000', seekSerial: '2');
+  _check(pos2.changed && pos2.load == load2, 'load2 position applied');
+  _check(emitted.length == 2, 'only generation 2 load2 events emitted');
+  for (final event in emitted) {
+    final load = event.change['load'] as Map<String, Object?>;
+    _check(load['serial'] == '2', 'event load serial must be 2');
+  }
   client.detach();
 }
 
