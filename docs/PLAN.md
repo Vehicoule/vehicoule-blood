@@ -8,7 +8,7 @@ Users should be able to search an enabled provider, start watching, listening or
 | --- | --- | --- |
 | M0 · Developer tools | Complete on Apple Silicon | Clean setup, checks and tests pass inside and outside the Nix shell. |
 | M1 · Library and sessions | Complete in memory | Pass the [scenarios below](#m1-scenarios) with deterministic fixtures and simulated restarts. |
-| M2 · Rendering and input | In progress | Verify artwork, video with subtitles and reflowable text on Android and macOS. Complete [visual review](UI.md#visual-review). |
+| M2 · Rendering, input and first library screen | In progress | Verify artwork, video with subtitles and reflowable text on Android and macOS. Exercise the same library action on both platforms and complete [visual review](UI.md#visual-review). |
 | M3 · Streaming and local playback | Planned | Open a remote item in each medium, switch to an available local copy and resume after restart. Test real providers, decoders and readers. |
 | M4 · Feature completion | Planned | Meet the release criteria for each medium. Exercise a mixed library of 10,000 items during import and scrolling. |
 | M5 · Distribution | Planned | Verify release builds on Android, macOS, Windows and Linux. Document performance, migration and remaining platform gaps. |
@@ -30,6 +30,16 @@ Offscreen Metal passed pixel checks for repeated uploads and a nine-frame H.264 
 
 The optional Android bridge exposed three localized buttons and chapter text to the emulator. A test accessibility click changed the language. Verify TalkBack, system font scaling, surface recreation and touch on hardware before choosing the Android host. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
+### Next steps
+
+| Stage | Outcome |
+| --- | --- |
+| M2.0b · Blood upgrade trial | Run the same probes on an isolated upstream revision. Record which Android workarounds can be removed before changing the pin. |
+| M2.1 · Application boundary | Test a library action without a renderer and retain session state across view recreation. |
+| M2.2 · Art direction | Compare mobile and desktop layouts in Zinc and Graphite. Agree on a direction before building the screen. |
+| M2.3 · Components | Build the [Blood controls](UI.md#blood-components) the first screen needs. Verify input, labels and focus. |
+| M2.4 · Library | Connect the screen to the in-memory core on Android and macOS. Toggle a favorite and verify that every occurrence updates. |
+
 ## Release criteria
 
 | Medium | Verify |
@@ -43,6 +53,10 @@ For all three, verify search, source attribution, tracked folders, offline downl
 ## Cross-device sync
 
 The goal is to save on one device and resume on another. M1 tests [portable state](ARCHITECTURE.md#library). Transport, account requirements, conflict resolution and delivery timing remain open.
+
+## Code size
+
+Track nonblank source lines by module. Count tests, probes and developer tools separately from product code. Exclude generated files and dependencies. Use growth to spot duplicated work and review how many modules a feature touches. There is no line limit.
 
 ## Performance checks
 

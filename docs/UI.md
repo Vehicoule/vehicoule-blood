@@ -6,12 +6,18 @@ Make playback or reading the primary action. Show the source and make saving and
 
 The [playback button](../probes/web/frame.blood) shows the interaction pattern. The parent supplies a stable key, localized labels, current state and a typed message. The button emits the message. In the app, the session confirms the resulting state.
 
+Build controls for the current screen. Use Flutter widgets and Material 3 Expressive as references for behavior and adapt them to Vehicoule. Choose layout and input patterns for each device. A desktop sidebar and a mobile navigation bar can share destinations.
+
 - Start with `ui.View` and `ui.kit`. Share components once their consumers agree on behavior.
 - Key repeated rows by occurrence. Preserve focus when labels or artwork change.
 - Keep styles local to the frame. Respect font scaling and reduced motion. Stop animation clocks at rest.
+
+## Motion
+
+Make navigation and player controls work with instant state changes. Provide immediate feedback for press, focus and selection. Leave animated page transitions and mini-player expansion until the main flows are complete.
 
 ## Visual review
 
 Verify Zinc (light) and Graphite (dark) in English and French. Include long titles, missing artwork and unavailable sources. Check touch, keyboard focus and TalkBack where applicable.
 
-Run `./dev test web` for headless input and label checks. Inspect scrolling and transitions on a real device. Submit screenshots of both themes for approval before moving to the next UI slice.
+Run `./dev test web` for headless input and label checks. Inspect scrolling on a real device. Check transitions when implemented. Submit screenshots of both themes for approval before moving to the next UI slice.

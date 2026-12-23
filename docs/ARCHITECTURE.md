@@ -2,6 +2,12 @@
 
 The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memory. It takes explicit inputs and returns decisions. Adapters will perform I/O and feed events back to the core. Blood checks permissions where services are provided. `./dev check core` also scans public signatures for `std.sys` and `std.os` dependencies.
 
+## Application boundary (M2.1)
+
+Keep the core independent of windows, UI packages and platform APIs. The application coordinates commands, reads and adapter events through typed Blood calls. A view can be replaced without migrating library or session state.
+
+For example, a row requests a favorite change by item ID. The library stores the change once. Each visible occurrence reads the same result and retains its own focus. Exercise that path in a headless test before wiring up the screen.
+
 ## Library
 
 [Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows. A search result can play before anyone saves it.
