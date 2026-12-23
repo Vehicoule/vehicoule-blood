@@ -1,19 +1,20 @@
-# Storage probe
+# Library and session restart probe
 
 Run `./dev setup` then `./dev test storage --verbose` from the repository root.
-This exercises [D20](../../docs/MIGRATION.md#storage-experiment-for-d20) with Blood 0.0.19 and bsqlite 0.1.0 on a disposable database.
+This exercises [D20](../../docs/MIGRATION.md#storage-experiment-for-d20) with Blood 0.0.19 and bsqlite 0.1.0.
 
-The [runner](roundtrip.mjs) builds the [probe](main.blood) in a temporary directory.
-A writer commits two occurrences of the same recording and selects the second at 4,000 ms, paused.
-A separate reader checks the version, queue order, identity, position and pause flag.
-It then appends another duplicate and checks that its key exceeds the previous maximum.
+The [runner](roundtrip.mjs) builds the probe in a temporary directory. Each case starts with a fresh database. A writer uses the [storage adapter](../../storage/checkpoint.blood) to save a real [domain fixture](domain.blood) with a favorite, a named playlist containing a duplicate, a shuffled queue with repeat enabled, video progress and a reading passage.
 
-| Writer exit | Expected selection | Expected position |
-| --- | --- | --- |
-| Clean close | Second | 4,000 ms |
-| Killed between the selection and position updates | Second | 4,000 ms |
-| Killed after commit and before close | First | 8,000 ms |
+A new process restores the complete checkpoint with a fresh session ID and checks that playback is paused. It disables shuffle, verifies the selected occurrence in original order and resumes explicitly. It then saves updated progress through the application's borrowed views and checks a second restore.
 
-The writer signals on stderr and blocks on stdin. The runner waits for that signal, sends SIGKILL and waits for exit before starting the reader. Each case uses a fresh database. Timeouts fail the run and the runner removes the temporary directory.
+| Writer exit | Album 77 | Selected occurrence | Position |
+| --- | --- | --- | --- |
+| Clean close | Absent | Second | 4,000 ms |
+| Killed after a library update inside an uncommitted transaction | Absent | Second | 4,000 ms |
+| Killed after the adapter saves and closes | Present | First | 8,000 ms |
 
-This verifies process termination at two defined points on macOS. Power failure, migrations, malformed databases, Android storage and the full library checkpoint remain untested. The database contains synthetic rows. The application still runs entirely in memory.
+The interrupted writer signals on stderr and blocks on stdin. The runner sends SIGKILL at that signal and waits for exit before starting the reader. A timeout fails the case. The runner cleans up the temporary directory.
+
+Two further cases inject a future schema version and invalid library JSON. Both load and overwrite must fail, leaving the original invalid value in place.
+
+Tests cover macOS process termination at defined points. They do not simulate a power failure, storage hardware faults, or termination during the database engine's commit. Schema migrations, Android storage and large-library performance remain open.

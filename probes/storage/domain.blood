@@ -1,0 +1,76 @@
+namespace storageprobe
+
+priv fn initial_state() -> storage.Restored fails { bsqlite.Error } {
+    let library = vehicoule.Library.new()
+    let song = vehicoule.Recording { id: 8 }
+    let p = vehicoule.Playlist { id: 4 }
+    let _ = library.save(.Track(song))
+    library.set_favorite(.Track(song), true)
+    if !library.create_playlist(p, "Écoute") { fail bsqlite.Error.Corrupt }
+    if !library.append_many(p, [song, song]) { fail bsqlite.Error.Corrupt }
+    let s = vehicoule.Sessions.new(1)
+    let _ = s.enqueue(song)
+    let second = s.enqueue(song)
+    let .Some(music) = s.play_music(second) else { fail bsqlite.Error.Corrupt }
+    let _ = s.position(music.load, 4000)
+    let _ = s.set_repeat(.All)
+    let _ = s.set_shuffle(true, 13)
+    let video = s.play_video(vehicoule.Cut { id: 7 })
+    let _ = s.position(video.load, 7000)
+    s.reading.mark_passage(vehicoule.Edition { id: 9 }, vehicoule.Passage { section: 4, offset: 123 })
+    storage.Restored { library: move library, sessions: move s }
+}
+
+priv fn change_state(mut state: storage.Restored) fails { bsqlite.Error } {
+    let _ = state.library.save(.Album(77))
+    let _ = state.sessions.set_shuffle(false, 0)
+    let first = state.sessions.queue()[0]
+    let .Some(music) = state.sessions.play_music(first) else { fail bsqlite.Error.Corrupt }
+    let _ = state.sessions.position(music.load, 8000)
+}
+
+priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = storage.load(path, 2)?
+    let expected = initial_state()?
+    if committed { change_state(mut expected)? }
+    if state.library.encode() != expected.library.encode() { fail bsqlite.Error.Corrupt }
+    if state.sessions.encode() != expected.sessions.encode() { fail bsqlite.Error.Corrupt }
+    if state.sessions.active().is_some() { fail bsqlite.Error.Corrupt }
+    let _ = state.sessions.set_shuffle(false, 0)
+    let .Some(selected) = state.sessions.selected() else { fail bsqlite.Error.Corrupt }
+    let index: u64 = if committed { 0 } else { 1 }
+    if state.sessions.queue().len() != 2 || state.sessions.queue()[index] != selected { fail bsqlite.Error.Corrupt }
+    let .Some(resumed) = state.sessions.play_music(selected) else { fail bsqlite.Error.Corrupt }
+    let expected_ms: u64 = if committed { 8000 } else { 4000 }
+    if resumed.position_ms != expected_ms { fail bsqlite.Error.Corrupt }
+    let _ = state.sessions.position(resumed.load, 5250)
+    let application = app.Application.new(move state.library, move state.sessions)
+    storage.save(path, application.library_view(), application.sessions_view())?
+    let updated = storage.load(path, 3)?
+    if updated.sessions.music_ms() != 5250 || updated.sessions.active().is_some() { fail bsqlite.Error.Corrupt }
+}
+
+priv fn reject_invalid(path: str, future: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        if future { let _ = db.exec("UPDATE vehicoule_state SET version = 99")? }
+        else { let _ = db.exec("UPDATE vehicoule_state SET library = 'broken'")? }
+    }
+    let bad = try storage.load(path, 3)
+    if bad.is_ok() { fail bsqlite.Error.Corrupt }
+    let clean = initial_state()?
+    let overwrite = try storage.save(path, clean.library, clean.sessions)
+    if overwrite.is_ok() { fail bsqlite.Error.Corrupt }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT version, library FROM vehicoule_state")?
+    if rows.rows.len() != 1 { fail bsqlite.Error.Corrupt }
+    if future {
+        let .Some(version) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+        if version.as_i64() != .Some(99) { fail bsqlite.Error.Corrupt }
+    } else {
+        let .Some(cell) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+        if cell.as_str() != .Some("broken") { fail bsqlite.Error.Corrupt }
+    }
+}

@@ -23,6 +23,8 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D18 | Deliver the first complete user journey in music while preserving cut and edition identities. | One stream, save and restart exercises the application, provider and storage boundaries early. |
 | D19 | Use Material 3 Expressive as the control reference for Blood. Reuse the Flutter navigation and layout ideas selectively. | Shared semantics and interaction states let compact and desktop layouts evolve independently. Visual approval remains open. |
 | D23 | Copy the current album track order when adding it to a playlist. | Updated album metadata or a revised tracklist must preserve user edits, duplicate rows and the queue. |
+| D24 | Scope queue identities to a session and keep original order during shuffle. | Unshuffling restores the user’s order with membership edits preserved. Delayed actions cannot target a new duplicate. |
+| D25 | Restore persisted sessions paused with a fresh host session ID. | Keep progress and occurrence serials without accepting callbacks from the previous process. |
 
 ## Under evaluation
 

@@ -11,7 +11,7 @@ priv fn source_group(path: str) -> str {
     }
     if !source || !path.contains("/") { return "" }
     let group = path.split("/")[0].clone()
-    if group != "core" && group != "app" && group != "tools" && group != "probes" { return "" }
+    if group != "core" && group != "app" && group != "storage" && group != "tools" && group != "probes" { return "" }
     if path.ends_with("_tests.blood") { return "$group tests" }
     move group
 }
@@ -30,7 +30,7 @@ priv fn stats(paths: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
         totals.insert(move group, n)
     }
     let report = "nonblank lines (tracked sources)"
-    for group in ["core", "app", "tools", "probes"] {
+    for group in ["core", "app", "storage", "tools", "probes"] {
         let code = totals.lookup(group) ?? 0
         let tests = totals.lookup("$group tests") ?? 0
         report.push("\n$group  $code source lines, $tests test lines")

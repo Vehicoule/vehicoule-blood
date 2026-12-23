@@ -4,13 +4,13 @@ The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memo
 
 ## Application boundary (M2.1)
 
-The [workspace](../workspace.blood) contains two packages with no host capabilities. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
+The [workspace](../workspace.blood) keeps core and app free of host capabilities. The storage adapter and its diagnostic depend on the core and have explicit filesystem access. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
 
 Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
 
 ## Library
 
-[Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows and key them by PlaylistEntry. Removing or moving a row returns PlaylistEdited for that playlist. A move resolves both entries before changing order. Passing no destination moves the row to the end. An unknown or already removed entry produces no change. IDs are unique within a library lifetime. Recreating the library from disk will require restoring the allocator as well as the entries. A search result can play before anyone saves it.
+[Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows and key them by PlaylistEntry. Removing or moving a row returns PlaylistEdited for that playlist. A move resolves both entries before changing order. Passing no destination moves the row to the end. An unknown or already removed entry produces no change. IDs are unique within a library lifetime. The library checkpoint preserves both the entries and the allocator high-water mark. A search result can play before anyone saves it.
 
 [Metadata](../core/metadata.blood) stores display titles, artist credits and optional artwork references by recording. The application lends the same details to each occurrence. Updating a title or receiving a cover does not save the recording or change playback.
 
@@ -28,11 +28,21 @@ Fixtures supply [canonical IDs](../core/identity.blood). Link sources only after
 
 ## Sessions and views
 
-[Sessions](../core/sessions.blood) keeps one active music or video load. The host assigns a fresh session ID to each new queue. Entries and loads carry this ID so callbacks cannot cross sessions. An entry identifies a slot in the append-only music queue. Each play attempt gets a fresh load, even for the same entry. Accept position and end events only for that load. An end event returns `Ignored`, `Stopped` or `Advanced` with the next playback request. Video pauses music until explicit resume. Moving a session into a checkpoint preserves progress and the load counter. Restoration always starts paused.
+[Sessions](../core/sessions.blood) keeps one active music or video load. The host assigns a fresh session ID to each new queue. Entries and loads carry this ID so callbacks cannot cross sessions. An entry identifies one occurrence by a session-scoped serial. Reordering never renumbers entries. Each play attempt gets a fresh load, even for the same entry. Accept position and end events only for that load. An end event returns `Ignored`, `Stopped` or `Advanced` with the next playback request. Video pauses music until explicit resume. Moving a session into a checkpoint preserves progress and the load counter. Restoration always starts paused.
+
+Shuffle moves the selected entry to the front and randomizes the remainder with an explicit seed. Reordering during shuffle changes only the effective order. Additions and removals affect both orders. Disabling shuffle restores the original order with those membership changes. Removing the selected entry clears music progress and stops music without interrupting video. Repeat-one restarts the selected entry with a fresh load. Repeat-all wraps at the end of the effective order.
+
+The [transport commands](../app/transport.blood) expose a borrowed queue to the host. Stop and error callbacks must carry a load ID. A late stop for a previous play attempt cannot pause the current one. Each seek carries a serial within the load. While a request is pending, the UI can display its target and untagged position samples are ignored. Only the newest response can commit a position. A rejection retains the last confirmed sample. The host must resolve each current request, including timeouts, and discard samples queued before a successful seek before forwarding new samples. Decoder integration remains open.
 
 [Reading](../core/reading.blood) can proceed alongside playback. Reflowable text uses a section and UTF-8 byte offset within that section. Fixed pages belong to a specific layout of an edition.
 
 Keep the session alive across window recreation. Views own focus, gestures and layout. Position updates should redraw only visible time controls. Platform adapters handle files, audio focus, system controls, decoding and surfaces off the drawing thread.
+
+## Persistence
+
+The host calls [storage.save](../storage/checkpoint.blood) with borrowed library and session views at an explicit checkpoint. The adapter writes both versioned JSON payloads in one bsqlite transaction. It validates existing data before replacement. Treat read errors as a recovery case and preserve the original file. The adapter currently rewrites the whole checkpoint, so keep it off the frame path and avoid saving every playback tick.
+
+On restart, supply a fresh session ID. Queue occurrence serials, selection, progress, original order, effective order and repeat survive. The new session starts paused. Load IDs expire. Resolve sources again with the device catalog. Track details and artwork are not part of this checkpoint. The host must supply them separately.
 
 ## Providers
 

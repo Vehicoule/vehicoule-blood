@@ -100,6 +100,7 @@ test "workspace reports reject targets and accept JSON" {
 
 test "stats separate test files and omit dependencies and generated sources" {
     assert source_group("app/a name.blood") == "app"
+    assert source_group("storage/checkpoint.blood") == "storage"
     assert source_group("app/a_tests.blood") == "app tests"
     assert source_group("probes/render/android/cc") == "probes"
     assert source_group("core/generated/example.blood") == ""

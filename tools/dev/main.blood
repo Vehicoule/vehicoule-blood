@@ -69,7 +69,7 @@ priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
 priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
     let steps: Vec<Step> = []
     if r.action == "stats" {
-        steps.push(step("stats", "../..", "git", ["ls-files", "-z", "--", "core", "app", "tools", "probes", "dev"]))
+        steps.push(step("stats", "../..", "git", ["ls-files", "-z", "--", "core", "app", "storage", "tools", "probes", "dev"]))
         return steps
     }
     if r.action == "bench" {
@@ -121,6 +121,11 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
             _ => "../../probes/$target"
         }
         if r.action == "check" {
+            if target == "storage" {
+                steps.push(step("storage.check", "../..", "blood", ["check", "storage", "probes/storage"]))
+                steps.push(step("storage.lint", "../..", "blood", ["lint", "storage", "probes/storage"]))
+                continue
+            }
             steps.push(step("$target.check", cwd, "blood", ["check"]))
             let files: Vec<str> = match target {
                 "web" => ["lint", "frame.blood"]

@@ -1,0 +1,134 @@
+namespace vehicoule
+
+@derive(std.Json)
+priv struct SnapshotItem {
+    kind: str
+    id: u64
+}
+
+@derive(std.Json)
+priv struct SnapshotRow {
+    serial: u64
+    recording: u64
+}
+
+@derive(std.Json)
+priv struct SnapshotPlaylist {
+    id: u64
+    name: Option<str>
+    rows: Vec<SnapshotRow>
+}
+
+@derive(std.Json)
+priv struct LibrarySnapshot {
+    version: u64
+    serial: u64
+    saved: Vec<SnapshotItem>
+    favorites: Vec<SnapshotItem>
+    playlists: Vec<SnapshotPlaylist>
+}
+
+pub struct InvalidLibrarySnapshot {}
+
+priv fn encode_item(item: Item) -> SnapshotItem {
+    match item {
+        .Track { recording } => SnapshotItem { kind: "track", id: recording.id }
+        .Album { id } => SnapshotItem { kind: "album", id }
+        .Video { cut } => SnapshotItem { kind: "video", id: cut.id }
+        .Book { edition } => SnapshotItem { kind: "book", id: edition.id }
+    }
+}
+
+priv fn decode_item(s: SnapshotItem) -> Option<Item> {
+    match s.kind {
+        "track" => .Some(.Track { recording: Recording { id: s.id } })
+        "album" => .Some(.Album { id: s.id })
+        "video" => .Some(.Video { cut: Cut { id: s.id } })
+        "book" => .Some(.Book { edition: Edition { id: s.id } })
+        _ => .None
+    }
+}
+
+/// Serialize the full library state: saved items, favorites, playlists with
+/// original entry serials and names, and the serial high water mark.
+pub fn Library.encode(lib: Library) -> str {
+    let saved: Vec<SnapshotItem> = []
+    for item in lib.saved.items_view() {
+        saved.push(encode_item(item))
+    }
+    let favorites: Vec<SnapshotItem> = []
+    for item in lib.favorites.items_view() {
+        favorites.push(encode_item(item))
+    }
+    let playlists: Vec<SnapshotPlaylist> = []
+    for p in lib.playlists.keys_view() {
+        let rows: Vec<SnapshotRow> = []
+        if lib.playlists.get_view(p) is .Some(lib_rows) {
+            for row in lib_rows.view_of() {
+                rows.push(SnapshotRow { serial: row.entry.serial, recording: row.track.id })
+            }
+        }
+        let name: Option<str> = lib.playlist_names.lookup(p)
+        playlists.push(SnapshotPlaylist { id: p.id, name: move name, rows: move rows })
+    }
+    std.json.encode(LibrarySnapshot {
+        version: 1,
+        serial: lib.serial,
+        saved: move saved,
+        favorites: move favorites,
+        playlists: move playlists
+    })
+}
+
+/// Restore a library from its snapshot. Rejects malformed data, unsupported
+/// versions, duplicate playlist or item IDs, duplicate or out-of-range entry
+/// serials, and unknown item kinds.
+pub fn Library.decode(data: str) -> Library fails { InvalidLibrarySnapshot } {
+    let snap: LibrarySnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidLibrarySnapshot {} }
+    if snap.version != 1 { fail InvalidLibrarySnapshot {} }
+
+    let playlist_ids: Set<u64> = Set.new()
+    let entry_serials: Set<u64> = Set.new()
+    for p in snap.playlists {
+        if !playlist_ids.insert(p.id) { fail InvalidLibrarySnapshot {} }
+        for row in p.rows {
+            if row.serial == 0 || row.serial > snap.serial { fail InvalidLibrarySnapshot {} }
+            if !entry_serials.insert(row.serial) { fail InvalidLibrarySnapshot {} }
+        }
+    }
+
+    let saved_items: Set<Item> = Set.new()
+    for s in snap.saved {
+        let .Some(item) = decode_item(s) else { fail InvalidLibrarySnapshot {} }
+        if !saved_items.insert(item) { fail InvalidLibrarySnapshot {} }
+    }
+    let favorite_items: Set<Item> = Set.new()
+    for s in snap.favorites {
+        let .Some(item) = decode_item(s) else { fail InvalidLibrarySnapshot {} }
+        if !favorite_items.insert(item) { fail InvalidLibrarySnapshot {} }
+    }
+
+    let lib = Library.new()
+    lib.serial = snap.serial
+    for item in saved_items.items_view() {
+        let _ = lib.saved.insert(item)
+    }
+    for item in favorite_items.items_view() {
+        let _ = lib.favorites.insert(item)
+    }
+    for p in snap.playlists {
+        let pid = p.id
+        let pname = p.name.clone()
+        let rows: Vec<PlaylistRow> = []
+        for row in p.rows {
+            let entry = PlaylistEntry { serial: row.serial }
+            rows.push(PlaylistRow { entry, track: Recording { id: row.recording } })
+        }
+        let playlist = Playlist { id: pid }
+        lib.playlists.insert(playlist, move rows)
+        if pname is .Some(n) {
+            lib.playlist_names.insert(playlist, move n)
+        }
+    }
+    move lib
+}

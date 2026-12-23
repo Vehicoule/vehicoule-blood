@@ -32,12 +32,13 @@ Work in parallel on domain behavior, shared Blood UI and host experiments. The p
 
 Model recording, cut and edition identity from the start. Add medium-specific fields when a workflow needs them. Preserve attribution and external identifiers separately from canonical IDs. Keep saved items, favorites, playlist edits, history, bookmarks and progress portable. Device paths, file permissions, caches, temporary stream URLs, download availability and audio devices stay local.
 
-### Phase 1 progress
+### Phase 1 and 2 progress
 
 - In memory, [track metadata](../core/metadata_tests.blood) supports a title, artist credit and optional artwork reference. [Playlist edits](../core/library_tests.blood) support append, removal and moves by occurrence. [Application tests](../app/application_tests.blood) cover repeated commands and unchanged playback.
 - [Artists and albums](../core/music.blood) have separate identities and ordered tracklists. [Playlist actions](../app/playlists.blood) include creation, rename, deletion, batch additions and adding a whole album. [Availability](../app/availability_tests.blood) reflects the device catalog without mutating saved state.
-- The [storage probe](../probes/storage/README.md) restores synthetic queue rows after clean exits and process termination on either side of a commit on macOS. The product still needs a versioned adapter, real library data and migration tests.
-- Next, verify a compact Library layout with missing artwork and unavailable recordings. Exercise an editable queue against a fake playback backend independently of the view.
+- [Queue tests](../core/queue_tests.blood) cover moves, removal, reversible shuffle, repeat and stale events. [Application tests](../app/transport_tests.blood) exercise delayed failures without a decoder.
+- The [storage adapter](../storage/checkpoint.blood) writes versioned library and session data. The [restart probe](../probes/storage/README.md) exercises clean exit, interrupted writes, future versions and malformed payloads on macOS. Migrations, Android storage, metadata caching and performance at scale remain open.
+- Next, verify a compact Library layout with missing artwork and unavailable recordings. Connect playback requests to an asynchronous backend. [Controlled events](../app/backend_tests.blood) cover reversed seek acknowledgments and failures on retired loads.
 - The [M2 stages](#m2-stages) track the rendering trial and visual review independently.
 
 ## M1 scenarios

@@ -1,111 +1,5 @@
 namespace storageprobe
 
-/// Schema version stored in the meta table. Readers reject unknown versions.
-priv const SCHEMA_VERSION: str = "1"
-
-priv fn integer(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { bsqlite.Error } {
-    let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Corrupt }
-    cell.as_i64() ?? fail bsqlite.Error.Corrupt
-}
-
-/// Process A: create a fresh database, write two duplicate queue rows for the
-/// same recording, select the second occurrence at 4000 ms paused, commit.
-priv fn write_checkpoint(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
-        let _ = tx.exec("CREATE TABLE queue (id INTEGER PRIMARY KEY, recording_id TEXT NOT NULL, position INTEGER NOT NULL)")?
-        let _ = tx.exec("CREATE TABLE checkpoint (id INTEGER PRIMARY KEY CHECK (id = 1), selected_queue_id INTEGER NOT NULL, position_ms INTEGER NOT NULL, paused INTEGER NOT NULL)")?
-        let _ = tx.exec_params(
-            "INSERT INTO meta (key, value) VALUES (?, ?)",
-            [bsqlite.OwnedVal.text("schema_version"), bsqlite.OwnedVal.text(SCHEMA_VERSION)],
-        )?
-        // Two queue entries for the same recording: duplicates are preserved.
-        let _ = tx.exec_params(
-            "INSERT INTO queue (recording_id, position) VALUES (?, ?)",
-            [bsqlite.OwnedVal.text("rec-1"), bsqlite.OwnedVal.Int(0)],
-        )?
-        let _ = tx.exec_params(
-            "INSERT INTO queue (recording_id, position) VALUES (?, ?)",
-            [bsqlite.OwnedVal.text("rec-1"), bsqlite.OwnedVal.Int(1)],
-        )?
-        // Select the second occurrence at 4000 ms, paused.
-        let rs = tx.query_params(
-            "SELECT id FROM queue WHERE recording_id = ? ORDER BY position",
-            [bsqlite.OwnedVal.text("rec-1")],
-        )?
-        let second_id: i64 = integer(rs, 1, 0)?
-        let _ = tx.exec_params(
-            "INSERT INTO checkpoint (id, selected_queue_id, position_ms, paused) VALUES (1, ?, ?, ?)",
-            [bsqlite.OwnedVal.Int(second_id), bsqlite.OwnedVal.Int(4000), bsqlite.OwnedVal.bool(true)],
-        )?
-    })?
-}
-
-/// Read-only phase: verify identities, order, selected occurrence, position
-/// and paused state from the committed checkpoint.
-priv fn verify_checkpoint(path: str, committed: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-
-    let meta = db.query_params(
-        "SELECT value FROM meta WHERE key = ?",
-        [bsqlite.OwnedVal.text("schema_version")],
-    )?
-    let version = if meta.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
-    if version != SCHEMA_VERSION { fail bsqlite.Error.Corrupt }
-
-    let queue = db.query("SELECT id, recording_id, position FROM queue ORDER BY position")?
-    if queue.rows.len() != 2 { fail bsqlite.Error.Corrupt }
-    let rec0 = if queue.cell(0, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
-    let rec1 = if queue.cell(1, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
-    if rec0 != "rec-1" || rec1 != "rec-1" { fail bsqlite.Error.Corrupt }
-    let pos0 = integer(queue, 0, 2)?
-    let pos1 = integer(queue, 1, 2)?
-    if pos0 != 0 || pos1 != 1 { fail bsqlite.Error.Corrupt }
-    let id0 = integer(queue, 0, 0)?
-    let id1 = integer(queue, 1, 0)?
-
-    let cp = db.query("SELECT selected_queue_id, position_ms, paused FROM checkpoint WHERE id = 1")?
-    if cp.rows.len() != 1 { fail bsqlite.Error.Corrupt }
-    let selected = integer(cp, 0, 0)?
-    if id0 <= 0 || id1 <= 0 || id0 == id1 { fail bsqlite.Error.Corrupt }
-    let expected = if committed { id0 } else { id1 }
-    if selected != expected { fail bsqlite.Error.Corrupt }
-    let position_ms = integer(cp, 0, 1)?
-    let target: i64 = if committed { 8000 } else { 4000 }
-    if position_ms != target { fail bsqlite.Error.Corrupt }
-    let paused = integer(cp, 0, 2)?
-    if paused != 1 { fail bsqlite.Error.Corrupt }
-
-    std.sys.Stdio.eprintln("reader phase 1: selected=$selected, position=$position_ms, paused=true")
-}
-
-/// Read-write phase: append a duplicate queue row and confirm its key is fresh.
-priv fn append_duplicate(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-
-    let max_rs = db.query("SELECT COALESCE(MAX(id), 0) FROM queue")?
-    let max_id = integer(max_rs, 0, 0)?
-
-    if max_id <= 0 { fail bsqlite.Error.Corrupt }
-    let _ = db.exec_params(
-        "INSERT INTO queue (recording_id, position) VALUES (?, ?)",
-        [bsqlite.OwnedVal.text("rec-1"), bsqlite.OwnedVal.Int(2)],
-    )?
-
-    let new_rs = db.query_params(
-        "SELECT id FROM queue WHERE recording_id = ? AND position = ?",
-        [bsqlite.OwnedVal.text("rec-1"), bsqlite.OwnedVal.Int(2)],
-    )?
-    let new_id = integer(new_rs, 0, 0)?
-    if new_id <= max_id { fail bsqlite.Error.Constraint }
-
-    std.sys.Stdio.eprintln("reader phase 2: appended duplicate, fresh id=$new_id (max was $max_id)")
-}
-
 /// The harness holds stdin open and kills this process at the signal.
 priv fn barrier() needs { std.sys.Stdio } fails { bsqlite.Error } {
     let input = std.bytes.Bytes.new()
@@ -115,24 +9,33 @@ priv fn barrier() needs { std.sys.Stdio } fails { bsqlite.Error } {
 }
 
 priv fn interrupt_write(path: str, after_commit: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let state = storage.load(path, 2)?
+    change_state(mut state)?
+    if after_commit {
+        storage.save(path, state.library, state.sessions)?
+        barrier()?
+        return
+    }
+    // Stop after changing just the library inside an uncommitted transaction.
+    let contents = state.library.encode()
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec("UPDATE checkpoint SET selected_queue_id = (SELECT id FROM queue WHERE position = 0)")?
-        if !after_commit { barrier()? }
-        let _ = tx.exec("UPDATE checkpoint SET position_ms = 8000")?
+        let changed = tx.exec_params("UPDATE vehicoule_state SET library = ?", [bsqlite.OwnedVal.text(contents)])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+        barrier()?
     })?
-    barrier()?
 }
 
 priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     match mode {
-        "write" => write_checkpoint(path)?
-        "before" | "after" => interrupt_write(path, mode == "after")?
-        "read" | "read-updated" => {
-            verify_checkpoint(path, mode == "read-updated")?
-            append_duplicate(path)?
+        "save" => {
+            let state = initial_state()?
+            storage.save(path, state.library, state.sessions)?
         }
+        "restore" | "updated" => check_state(path, mode == "updated")?
+        "future" | "damaged" => reject_invalid(path, mode == "future")?
+        "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }
 }
