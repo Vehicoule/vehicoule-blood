@@ -80,7 +80,9 @@ The adapter embeds public trust data, the two signed Wasm releases and recorded 
 
 The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. The [Android measurements](../probes/providers/MEASURE.md#android-14-emulator-arm64) cover 18 complete offline runs across three fresh processes.
 
-Run `sh probes/providers/host.sh` for nine Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
+Run `sh probes/providers/host.sh` for 13 Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
+
+The [cancellation tests](../probes/providers/host/src/cancellation.rs) exercise the pinned runtime directly. A cancelled call is refused before execution and the grant remains usable. Disabling LRCLIB or retiring its grant while a recorded HTTP response is held back causes the host to reject the result. Reactivation restores service. The fixture transport has no per-call token. Cancellation during live I/O and pure Wasm computation remains unverified.
 
 ## Next
 

@@ -225,3 +225,9 @@ mod limits;
 
 #[cfg(test)]
 mod negative;
+
+#[cfg(test)]
+mod cancellation;
+
+#[cfg(test)]
+mod test_support;
