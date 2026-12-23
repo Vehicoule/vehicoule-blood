@@ -49,3 +49,34 @@ pub fn Application.pause(mut app: Application, load: vehicoule.Load) -> bool {
 pub fn Application.ended(mut app: Application, load: vehicoule.Load) -> vehicoule.EndResult {
     app.sessions.ended(load)
 }
+
+/// Only the backend confirmation changes the resumable position.
+@derive(Copy, Eq)
+pub struct Seek {
+    pub load: vehicoule.Load
+    pub target_ms: u64
+    priv serial: u64
+}
+
+pub fn Application.seek(mut app: Application, load: vehicoule.Load, target_ms: u64) -> Option<Seek> {
+    let .Some(current) = app.active() else { return .None }
+    if current.load != load { return .None }
+    app.seek_serial += 1
+    let request = Seek { load, target_ms, serial: app.seek_serial }
+    app.pending = .Some(request)
+    .Some(request)
+}
+
+pub fn Application.pending_seek(app: Application) -> Option<Seek> {
+    let .Some(request) = app.pending else { return .None }
+    let .Some(current) = app.active() else { return .None }
+    if current.load == request.load { .Some(request) } else { .None }
+}
+
+/// None means the backend rejected the seek. Preserve the last confirmed sample.
+pub fn Application.finish_seek(mut app: Application, request: Seek, actual_ms: Option<u64>) -> bool {
+    if app.pending_seek() != .Some(request) { return false }
+    app.pending = .None
+    if actual_ms is .Some(ms) { let _ = app.sessions.position(request.load, ms) }
+    true
+}
