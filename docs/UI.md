@@ -4,7 +4,7 @@ Make playback or reading the primary action. Show the source and make saving and
 
 ## Art direction under review
 
-Use Material 3 Expressive for controls and implement them in Blood. Start with one compact Music layout in Zinc and Graphite. Use the Material 3 Design Kit pages **App bars**, **Buttons**, **Lists** and **Navigation** to check geometry, typography and states. FigCraft can read the supplied file. Some vector strokes, variable bindings and prototype actions were lost on import. Check those details against the original before implementing them.
+Use Material 3 Expressive for controls and implement them in Blood. Start with one compact Music layout in Zinc and Graphite. Use the [control references](CONTROLS.md) and Material 3 Design Kit pages **App bars**, **Buttons**, **Lists** and **Navigation** to check geometry, typography and states. FigCraft can read the supplied file. Some vector strokes, variable bindings and prototype actions were lost on import. Check those details against the original before implementing them.
 
 Keep the Flutter media selector, grouped tracks, artwork and mini-player above the bottom navigation. Keep Home, Explore and Library available in Music, Video and Books. Switching to Books should preserve the current destination and keep music playing. Use artwork for color and keep the controls legible with missing or bright covers.
 
