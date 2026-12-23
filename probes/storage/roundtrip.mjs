@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -31,24 +31,32 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'garbage', 'truncated', 'zero_bytes', 'zero_version', 'future_payload', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')
     if (phase === 'first') await interrupt(binary, phase, db)
     run('save')
+    if (phase === 'garbage') writeFileSync(db, Buffer.alloc(4096, 0x58))
+    if (phase === 'truncated') truncateSync(db, 16)
+    if (phase === 'zero_bytes') truncateSync(db, 0)
     if (phase === 'before' || phase === 'after') {
       await interrupt(binary, phase, db)
       run(phase === 'after' ? 'updated' : 'restore')
     } else run(phase === 'first' ? 'restore' : phase)
     if (phase === 'v3') {
-      await interrupt(binary, 'interrupted', db)
+      const legacy = readFileSync(db)
+      for (const point of ['deleted', 'interrupted']) {
+        await interrupt(binary, point, db)
+        assert.deepEqual(readFileSync(db), legacy)
+      }
       run('upgrade_v3')
       run('restore')
     }
     if (phase === 'large') { run('reopen'); run('mutate'); run('mutated') }
     if (phase === 'upgrade') run('upgraded')
     if (phase === 'migrate') run('migrated')
+    if (['restore', 'migrate', 'upgrade', 'v3'].includes(phase)) run('schema')
     console.log(phase + ' library checkpoint passed')
   }
 } finally {

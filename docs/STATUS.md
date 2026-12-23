@@ -5,7 +5,7 @@
 ## Working baseline
 
 - [Core](../core/) and [application](../app/) cover library actions, source choice, editable queues, shuffle, repeat, seek and progress with simulated backends.
-- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v4 restores the three catalogues, stream associations and device settings alongside history and recording details. Databases v1 through v3 upgrade on save. The [restart probe](../probes/storage/README.md) verifies that a missing checkpoint row or foreign schema blocks replacement while interrupted initial creation can retry. The [macOS measurements](../probes/storage/MEASURE.md) cover 10,000 mixed items, restart and a favorite edit. Android storage remains open.
+- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v4 restores the three catalogues, stream associations and device settings alongside history and recording details. Databases v1 through v3 upgrade on save. The [restart probe](../probes/storage/README.md) covers 30 scenarios, including damaged files, missing rows, foreign schemas and interrupted upgrades. Killing the engine during commit and power-loss recovery remain untested. The [macOS measurements](../probes/storage/MEASURE.md) cover 10,000 mixed items, restart and a favorite edit. Android storage remains open.
 - [Rendering](../probes/render/) and [web](../probes/web/) stay in place for reproducibility. The Library visual was rejected. No production player or Blood provider integration has been demonstrated.
 - Manual music navigation, bounded LRC parsing, catalogue-checked video playback, track selection and bookmark editing work through Application with synthetic data. Checked playlist edits reject stale revisions across concurrent edits, recreation and session changes. Local file verification rejects retired callbacks and preserves canonical items on relink.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The actual Flutter shell and Android bridge remain open.
@@ -21,7 +21,7 @@
 
 ## Next
 
-1. Complete storage recovery review and verify the [API v1 proposal](core/api-v1.md) against executable compatibility fixtures.
+1. Verify the [API v1 proposal](core/api-v1.md) against executable compatibility fixtures.
 2. Evaluate full-checkpoint mutation costs before enabling frequent writes. Keep provider permissions, transport and local media verification in host adapters.
 3. Keep the [journey table](migration/parity.md) current. Actual Flutter lifecycle and asynchronous payload ownership belong to M4. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 

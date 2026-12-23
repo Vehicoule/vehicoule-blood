@@ -29,6 +29,13 @@ priv fn interrupt_write(path: str, after_commit: bool) needs { std.sys.Fs, std.s
 
 priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     match mode {
+        "schema" => {
+            let db = bsqlite.Database.open(path)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT * FROM vehicoule_state")?
+            let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+            if rows.rows.len() != 1 || rows.columns.len() != 11 || version.as_i64() != .Some(4) { fail bsqlite.Error.Mismatch }
+        }
         "save" => {
             let state = initial_state()?
             storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
@@ -39,7 +46,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "large" => save_large(path)?
         "reopen" => restore_large(path)?
         "v3" => install_v3(path)?
-        "interrupted" => interrupt_upgrade(path)?
+        "deleted" | "interrupted" => interrupt_upgrade(path, mode == "deleted")?
         "upgrade_v3" => upgrade_v3(path)?
         "upgrade" => migrate_metadata(path)?
         "upgraded" => {
@@ -69,7 +76,8 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "missing" => {
             if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
         }
-        "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
+        "garbage" | "truncated" | "zero_bytes" => check_refusal(path, mode)?
+        "zero_version" | "future_payload" | "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

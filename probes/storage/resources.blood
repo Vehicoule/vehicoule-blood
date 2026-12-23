@@ -56,11 +56,12 @@ priv fn install_v3(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("ALTER TABLE legacy RENAME TO vehicoule_state")?
 }
 
-priv fn interrupt_upgrade(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn interrupt_upgrade(path: str, after_delete: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         let _ = tx.exec("DELETE FROM vehicoule_state")?
+        if after_delete { barrier()? }
         let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN music TEXT")?
         barrier()?
     })?

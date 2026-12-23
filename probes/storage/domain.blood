@@ -76,6 +76,8 @@ priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsq
 
 priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let injection = match mode {
+        "zero_version" => "UPDATE vehicoule_state SET version = 0"
+        "future_payload" => "UPDATE vehicoule_state SET library = ?"
         "foreign" => "ALTER TABLE vehicoule_state RENAME TO unrelated"
         "empty" => "DELETE FROM vehicoule_state"
         "music" => "UPDATE vehicoule_state SET music = 'broken'"
@@ -106,8 +108,17 @@ priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlit
             let _ = db.exec("CREATE TABLE vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings)")?
             let _ = db.exec("INSERT INTO vehicoule_state SELECT * FROM staging")?
         }
-        let _ = db.exec(injection)?
+        if mode == "future_payload" {
+            let original = initial_state()?.library.encode()
+            let future = original.replace("\"version\":2", "\"version\":3")
+            if future == original { fail bsqlite.Error.Mismatch }
+            let _ = db.exec_params(injection, [bsqlite.OwnedVal.text(future)])?
+        } else { let _ = db.exec(injection)? }
     }
+    check_refusal(path, mode)?
+}
+
+priv fn check_refusal(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let expected = if mode == "future" { bsqlite.Error.Unsupported } else { bsqlite.Error.Corrupt }
     let before = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
     let .Err(read_error) = try storage.load(path, 3) else { fail bsqlite.Error.Corrupt }
