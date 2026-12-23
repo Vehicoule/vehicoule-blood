@@ -66,6 +66,8 @@ Run `sh probes/providers/device.sh` on macOS with the Android 36 SDK, build tool
 
 The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live HTTP, trust state across launches, warm instance reuse and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
 
+The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. D06 still needs Android measurements and lifecycle checks.
+
 ## Next
 
 1. Exercise the host limits and lifecycle under D06. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
