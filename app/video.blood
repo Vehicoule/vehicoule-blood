@@ -25,3 +25,9 @@ pub fn Application.select_subtitle(mut app: Application, load: vehicoule.Load, t
     app.video = .Some(move tracks)
     changed
 }
+
+/// Reject a selection made before a catalogue refresh removed or moved this cut.
+pub fn Application.play_catalog_video(mut app: Application, catalog: vehicoule.VideoCatalog, owner: vehicoule.CutOwner, cut: vehicoule.Cut) -> Option<vehicoule.Playback> {
+    if catalog.cut_owner(cut) != .Some(owner) { return .None }
+    app.play_video(cut)
+}

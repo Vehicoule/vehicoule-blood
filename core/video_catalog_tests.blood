@@ -1,0 +1,225 @@
+namespace vehicoule
+
+test "typed identities with the same number stay independent" {
+    let catalog = VideoCatalog.new()
+    assert catalog.put_film(Film { id: 1 })
+    assert catalog.put_series(Series { id: 1 })
+    assert catalog.put_season(Series { id: 1 }, Season { id: 1 })
+    assert catalog.set_episodes(Season { id: 1 }, [Episode { id: 1 }])
+    assert catalog.set_film_cuts(Film { id: 1 }, [Cut { id: 1 }])
+    assert catalog.set_episode_cuts(Episode { id: 1 }, [Cut { id: 2 }])
+    assert catalog.cut_owner(Cut { id: 1 }) == .Some(.Film(Film { id: 1 }))
+    assert catalog.cut_owner(Cut { id: 2 }) == .Some(.Episode(Episode { id: 1 }))
+    assert catalog.season_series(Season { id: 1 }) == .Some(Series { id: 1 })
+    assert catalog.episode_season(Episode { id: 1 }) == .Some(Season { id: 1 })
+    assert !catalog.put_film(Film { id: 1 })
+    assert !catalog.put_series(Series { id: 1 })
+}
+
+test "seasons need a known series and keep one owner in attachment order" {
+    let catalog = VideoCatalog.new()
+    let series_a = Series { id: 1 }
+    let series_b = Series { id: 2 }
+    let first = Season { id: 1 }
+    let second = Season { id: 2 }
+    assert !catalog.put_season(series_a, first)
+    assert catalog.season_series(first).is_none()
+    assert catalog.put_series(series_a)
+    assert catalog.put_series(series_b)
+    assert catalog.put_season(series_a, first)
+    assert catalog.put_season(series_a, first)
+    assert !catalog.put_season(series_b, first)
+    assert catalog.season_series(first) == .Some(series_a)
+    assert catalog.put_season(series_a, second)
+    let .Some(seasons) = catalog.seasons(series_a) else { fail NotFound {} }
+    assert seasons.len() == 2
+    assert seasons[0] == first
+    assert seasons[1] == second
+    assert catalog.seasons(series_b).is_none()
+    assert catalog.seasons(Series { id: 99 }).is_none()
+}
+
+test "episodes keep the supplied order and reject unknown seasons" {
+    let catalog = VideoCatalog.new()
+    let series = Series { id: 1 }
+    let season = Season { id: 1 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    let first = Episode { id: 1 }
+    let second = Episode { id: 2 }
+    let third = Episode { id: 3 }
+    assert !catalog.set_episodes(Season { id: 99 }, [first])
+    assert catalog.episode_season(first).is_none()
+    assert catalog.set_episodes(season, [second, first, third])
+    let .Some(episodes) = catalog.episodes(season) else { fail NotFound {} }
+    assert episodes.len() == 3
+    assert episodes[0] == second
+    assert episodes[1] == first
+    assert episodes[2] == third
+    assert catalog.episode_season(second) == .Some(season)
+    assert catalog.episodes(Season { id: 99 }).is_none()
+}
+
+test "a rejected episode list changes nothing" {
+    let catalog = VideoCatalog.new()
+    let series = Series { id: 1 }
+    let season_a = Season { id: 1 }
+    let season_b = Season { id: 2 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season_a)
+    assert catalog.put_season(series, season_b)
+    let a = Episode { id: 1 }
+    let b = Episode { id: 2 }
+    assert catalog.set_episodes(season_a, [a])
+    assert !catalog.set_episodes(season_a, [a, a])
+    let .Some(before) = catalog.episodes(season_a) else { fail NotFound {} }
+    assert before.len() == 1 && before[0] == a
+    assert !catalog.set_episodes(season_b, [b, a])
+    assert catalog.episodes(season_b).is_none()
+    assert catalog.episode_season(b).is_none()
+    assert catalog.episode_season(a) == .Some(season_a)
+    let .Some(after) = catalog.episodes(season_a) else { fail NotFound {} }
+    assert after.len() == 1 && after[0] == a
+}
+
+test "cuts are separately identifiable and ordered per parent" {
+    let catalog = VideoCatalog.new()
+    let film = Film { id: 1 }
+    let series = Series { id: 1 }
+    let season = Season { id: 1 }
+    let episode = Episode { id: 1 }
+    assert catalog.put_film(film)
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    assert catalog.set_episodes(season, [episode])
+    let theatrical = Cut { id: 1 }
+    let directors = Cut { id: 2 }
+    let episode_cut = Cut { id: 3 }
+    assert theatrical != directors
+    assert catalog.set_film_cuts(film, [directors, theatrical])
+    assert catalog.set_episode_cuts(episode, [episode_cut])
+    let .Some(film_cuts) = catalog.film_cuts(film) else { fail NotFound {} }
+    assert film_cuts.len() == 2
+    assert film_cuts[0] == directors
+    assert film_cuts[1] == theatrical
+    let .Some(own) = catalog.episode_cuts(episode) else { fail NotFound {} }
+    assert own.len() == 1 && own[0] == episode_cut
+    assert catalog.cut_owner(theatrical) == .Some(.Film(film))
+    assert catalog.cut_owner(directors) == .Some(.Film(film))
+    assert catalog.cut_owner(episode_cut) == .Some(.Episode(episode))
+    assert catalog.cut_owner(Cut { id: 99 }).is_none()
+}
+
+test "a rejected cut list changes nothing" {
+    let catalog = VideoCatalog.new()
+    let film = Film { id: 1 }
+    let series = Series { id: 1 }
+    let season = Season { id: 1 }
+    let episode = Episode { id: 1 }
+    assert catalog.put_film(film)
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    assert catalog.set_episodes(season, [episode])
+    let shared = Cut { id: 1 }
+    let fresh = Cut { id: 2 }
+    assert catalog.set_film_cuts(film, [shared])
+    assert !catalog.set_episode_cuts(episode, [fresh, shared])
+    assert catalog.episode_cuts(episode).is_none()
+    assert catalog.cut_owner(fresh).is_none()
+    assert catalog.cut_owner(shared) == .Some(.Film(film))
+    assert !catalog.set_film_cuts(film, [shared, shared])
+    let .Some(cuts) = catalog.film_cuts(film) else { fail NotFound {} }
+    assert cuts.len() == 1 && cuts[0] == shared
+    assert !catalog.set_film_cuts(Film { id: 99 }, [fresh])
+    assert !catalog.set_episode_cuts(Episode { id: 99 }, [fresh])
+    assert catalog.cut_owner(fresh).is_none()
+}
+
+test "re-setting a list replaces it and releases removed members" {
+    let catalog = VideoCatalog.new()
+    let film = Film { id: 1 }
+    let series = Series { id: 1 }
+    let season_a = Season { id: 1 }
+    let season_b = Season { id: 2 }
+    assert catalog.put_film(film)
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season_a)
+    assert catalog.put_season(series, season_b)
+    let a = Episode { id: 1 }
+    let b = Episode { id: 2 }
+    let c = Episode { id: 3 }
+    let cut_a = Cut { id: 1 }
+    let cut_b = Cut { id: 2 }
+    assert catalog.set_episodes(season_a, [a, b])
+    assert catalog.set_episode_cuts(a, [cut_a])
+    assert catalog.set_episode_cuts(b, [cut_b])
+    assert catalog.set_episodes(season_a, [b, c])
+    let .Some(episodes) = catalog.episodes(season_a) else { fail NotFound {} }
+    assert episodes.len() == 2
+    assert episodes[0] == b
+    assert episodes[1] == c
+    assert catalog.episode_season(a).is_none()
+    assert catalog.episode_cuts(a).is_none()
+    assert catalog.cut_owner(cut_a).is_none()
+    assert catalog.cut_owner(cut_b) == .Some(.Episode(b))
+    assert !catalog.set_episode_cuts(a, [cut_a])
+    assert catalog.set_episodes(season_b, [a])
+    assert catalog.set_episode_cuts(a, [cut_a])
+    assert catalog.cut_owner(cut_a) == .Some(.Episode(a))
+    let f1 = Cut { id: 10 }
+    let f2 = Cut { id: 11 }
+    assert catalog.set_film_cuts(film, [f1, f2])
+    assert catalog.set_film_cuts(film, [f2, f1])
+    let .Some(reordered) = catalog.film_cuts(film) else { fail NotFound {} }
+    assert reordered.len() == 2 && reordered[0] == f2 && reordered[1] == f1
+    assert catalog.set_film_cuts(film, [f1])
+    let .Some(shrunk) = catalog.film_cuts(film) else { fail NotFound {} }
+    assert shrunk.len() == 1 && shrunk[0] == f1
+    assert catalog.cut_owner(f2).is_none()
+    assert catalog.set_episode_cuts(c, [f2])
+    assert catalog.cut_owner(f2) == .Some(.Episode(c))
+}
+
+test "a supplied empty list stays distinct from a missing list" {
+    let catalog = VideoCatalog.new()
+    let series = Series { id: 1 }
+    let season = Season { id: 1 }
+    let film = Film { id: 1 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    assert catalog.put_film(film)
+    assert catalog.episodes(season).is_none()
+    assert catalog.film_cuts(film).is_none()
+    assert catalog.set_episodes(season, [])
+    assert catalog.set_film_cuts(film, [])
+    let .Some(episodes) = catalog.episodes(season) else { fail NotFound {} }
+    assert episodes.is_empty()
+    let .Some(cuts) = catalog.film_cuts(film) else { fail NotFound {} }
+    assert cuts.is_empty()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn view_total(catalog: VideoCatalog, series: Series, season: Season, film: Film, episode: Episode) -> u64 {
+    let .Some(seasons) = catalog.seasons(series) else { return 0 }
+    let .Some(episodes) = catalog.episodes(season) else { return 0 }
+    let .Some(film_cuts) = catalog.film_cuts(film) else { return 0 }
+    let .Some(own_cuts) = catalog.episode_cuts(episode) else { return 0 }
+    seasons.len() + episodes.len() + film_cuts.len() + own_cuts.len()
+}
+
+test "catalog views borrow the stored lists without allocating" {
+    let catalog = VideoCatalog.new()
+    let film = Film { id: 1 }
+    let series = Series { id: 1 }
+    let season_a = Season { id: 1 }
+    let season_b = Season { id: 2 }
+    let episode = Episode { id: 1 }
+    assert catalog.put_film(film)
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season_a)
+    assert catalog.put_season(series, season_b)
+    assert catalog.set_episodes(season_a, [episode, Episode { id: 2 }])
+    assert catalog.set_film_cuts(film, [Cut { id: 1 }, Cut { id: 2 }])
+    assert catalog.set_episode_cuts(episode, [Cut { id: 3 }])
+    assert view_total(catalog, series, season_a, film, episode) == 7
+}

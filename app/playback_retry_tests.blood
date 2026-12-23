@@ -1,0 +1,213 @@
+namespace app
+
+test "transient failures fall back once per source and preserve the last position" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let provider = vehicoule.Provider { id: 1 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    let file: vehicoule.Source = .File(2)
+    let copy: vehicoule.Source = .Download(5)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.link(item, copy)?
+    catalog.set_enabled(provider, true)
+    let sessions = vehicoule.Sessions.new(40)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 1 })?
+    let .Some(playback) = sessions.play_music(entry) else { fail NotFound {} }
+    let load = playback.load
+
+    let retry = PlaybackRetry.new()
+    let .Some(first) = retry.begin(load, item, catalog, 0) else { fail NotFound {} }
+    assert first == RetryRequest { load, source: copy }
+    assert retry.current() == .Some(first)
+    assert retry.progress(first, 400)
+    assert retry.failed(load, copy, .Transient, catalog) == .Retry { request: RetryRequest { load, source: file }, position_ms: 400 }
+    assert retry.progress(RetryRequest { load, source: file }, 450)
+    assert !retry.progress(first, 1)
+    assert retry.failed(load, file, .Transient, catalog) == .Retry { request: RetryRequest { load, source: stream }, position_ms: 450 }
+    assert retry.failed(load, stream, .Transient, catalog) == .Stopped
+    assert retry.current().is_none()
+    assert !retry.progress(first, 500)
+    // The request is over; late reports change nothing and links stay intact.
+    assert retry.failed(load, stream, .Transient, catalog) == .Ignored
+    assert retry.failed(load, copy, .Transient, catalog) == .Ignored
+    assert catalog.resolve(item) == .Some(copy)
+    assert catalog.owner(copy) == .Some(item)
+}
+
+test "stale loads and duplicate source reports are ignored" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 2 })
+    let provider = vehicoule.Provider { id: 2 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    let file: vehicoule.Source = .File(2)
+    let copy: vehicoule.Source = .Download(5)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.link(item, copy)?
+    catalog.set_enabled(provider, true)
+    let sessions = vehicoule.Sessions.new(41)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 2 })?
+    let .Some(first_play) = sessions.play_music(entry) else { fail NotFound {} }
+    let .Some(second_play) = sessions.play_music(entry) else { fail NotFound {} }
+    let stale = first_play.load
+    let load = second_play.load
+    assert stale != load
+
+    let retry = PlaybackRetry.new()
+    let .Some(old) = retry.begin(stale, item, catalog, 0) else { fail NotFound {} }
+    let .Some(current) = retry.begin(load, item, catalog, 0) else { fail NotFound {} }
+    assert old != current && current == RetryRequest { load, source: copy }
+    // A failure or a position sample for the superseded load changes nothing.
+    assert retry.failed(stale, copy, .Transient, catalog) == .Ignored
+    assert !retry.progress(old, 999)
+    assert retry.current() == .Some(current)
+    assert retry.progress(current, 120)
+    assert retry.failed(load, copy, .Transient, catalog) == .Retry { request: RetryRequest { load, source: file }, position_ms: 120 }
+    // Duplicate and foreign source reports for the current load are ignored.
+    assert retry.failed(load, copy, .Transient, catalog) == .Ignored
+    assert retry.failed(load, stream, .Transient, catalog) == .Ignored
+    assert retry.current() == .Some(RetryRequest { load, source: file })
+    assert retry.failed(load, file, .Transient, catalog) == .Retry { request: RetryRequest { load, source: stream }, position_ms: 120 }
+}
+
+test "policy denial, revocation and cancellation stop the request without retrying" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 3 })
+    let provider = vehicoule.Provider { id: 3 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    let file: vehicoule.Source = .File(2)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.set_enabled(provider, true)
+    let sessions = vehicoule.Sessions.new(42)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 3 })?
+    for failure in [PlaybackFailure.PolicyDenied, PlaybackFailure.Revoked, PlaybackFailure.Cancelled] {
+        let .Some(playback) = sessions.play_music(entry) else { fail NotFound {} }
+        let load = playback.load
+        let retry = PlaybackRetry.new()
+        let .Some(request) = retry.begin(load, item, catalog, 0) else { fail NotFound {} }
+        assert request.source == file
+        assert retry.failed(load, file, failure, catalog) == .Stopped
+        assert retry.current().is_none()
+        assert retry.begin(load, item, catalog, 0).is_none()
+        // The denial is final for this request; later reports cannot revive it.
+        assert retry.failed(load, file, .Transient, catalog) == .Ignored
+        assert retry.failed(load, stream, .Transient, catalog) == .Ignored
+        // Links and saved state survive; a fresh load starts a new request.
+        assert catalog.resolve(item) == .Some(file)
+        let .Some(next_play) = sessions.play_music(entry) else { fail NotFound {} }
+        let .Some(fresh) = retry.begin(next_play.load, item, catalog, 0) else { fail NotFound {} }
+        assert fresh == RetryRequest { load: next_play.load, source: file }
+    }
+}
+
+test "a new load replaces the current request and resets exclusions" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 4 })
+    let other: vehicoule.Item = .Track(vehicoule.Recording { id: 5 })
+    let file: vehicoule.Source = .File(2)
+    let copy: vehicoule.Source = .Download(5)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, copy)?
+    let sessions = vehicoule.Sessions.new(43)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 4 })?
+    let .Some(first_play) = sessions.play_music(entry) else { fail NotFound {} }
+    let .Some(second_play) = sessions.play_music(entry) else { fail NotFound {} }
+    let .Some(third_play) = sessions.play_music(entry) else { fail NotFound {} }
+
+    let retry = PlaybackRetry.new()
+    let .Some(first) = retry.begin(first_play.load, item, catalog, 0) else { fail NotFound {} }
+    assert first.source == copy
+    assert retry.failed(first_play.load, copy, .Transient, catalog) == .Retry { request: RetryRequest { load: first_play.load, source: file }, position_ms: 0 }
+    // A repeated begin for the current load keeps the request and its exclusions.
+    let .Some(again) = retry.begin(first_play.load, item, catalog, 0) else { fail NotFound {} }
+    assert again == RetryRequest { load: first_play.load, source: file }
+    assert retry.failed(first_play.load, file, .Transient, catalog) == .Stopped
+    // A fresh load resets exclusions; an item without sources leaves no request.
+    let .Some(second) = retry.begin(second_play.load, item, catalog, 0) else { fail NotFound {} }
+    assert second == RetryRequest { load: second_play.load, source: copy }
+    assert retry.begin(third_play.load, other, catalog, 0).is_none()
+    assert retry.current().is_none()
+    assert retry.failed(second_play.load, copy, .Transient, catalog) == .Ignored
+}
+
+test "provider access is rechecked on every retry" {
+    let item: vehicoule.Item = .Video(vehicoule.Cut { id: 9 })
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let stream_a: vehicoule.Source = .Stream { provider: a, entry: 1 }
+    let stream_b: vehicoule.Source = .Stream { provider: b, entry: 2 }
+    let file: vehicoule.Source = .File(3)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, stream_a)?
+    catalog.link(item, stream_b)?
+    catalog.set_enabled(a, true)
+    catalog.set_enabled(b, true)
+    let sessions = vehicoule.Sessions.new(44)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 9 })?
+    let .Some(playback) = sessions.play_music(entry) else { fail NotFound {} }
+    let load = playback.load
+
+    let retry = PlaybackRetry.new()
+    let .Some(first) = retry.begin(load, item, catalog, 0) else { fail NotFound {} }
+    assert first.source == file
+    // Disabling a provider removes its stream from the next resolution.
+    catalog.set_enabled(a, false)
+    assert retry.failed(load, file, .Transient, catalog) == .Retry { request: RetryRequest { load, source: stream_b }, position_ms: 0 }
+    catalog.set_enabled(b, false)
+    assert retry.failed(load, stream_b, .Transient, catalog) == .Stopped
+    // Re-enabled access is picked up by a fresh request.
+    catalog.set_enabled(a, true)
+    let .Some(next_play) = sessions.play_music(entry) else { fail NotFound {} }
+    let .Some(again) = retry.begin(next_play.load, item, catalog, 0) else { fail NotFound {} }
+    assert again.source == file
+    assert retry.failed(next_play.load, file, .Transient, catalog) == .Retry { request: RetryRequest { load: next_play.load, source: stream_a }, position_ms: 0 }
+}
+
+test "fallback resumes the confirmed seek and retires old decoder callbacks" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(81))
+    let catalog = vehicoule.Catalog.new()
+    let retry = PlaybackRetry.new()
+    let cut = vehicoule.Cut { id: 9 }
+    catalog.link(.Video(cut), .File(1))?
+    catalog.link(.Video(cut), .File(2))?
+    let .Some(video) = model.play_video(cut) else { fail NotFound {} }
+    let .Some(first) = model.begin_source(mut retry, catalog) else { fail NotFound {} }
+    let .Some(seek) = model.seek(video.load, 220) else { fail NotFound {} }
+    assert model.finish_seek(seek, .Some(219))
+    assert model.source_sample(retry, first, .None, 42) == .None
+    let .Some(pending) = model.seek(video.load, 500) else { fail NotFound {} }
+    let .Retry { request, position_ms } = model.source_failed(mut retry, first, .Transient, catalog) else { fail NotFound {} }
+    assert position_ms == 219 && request.source == .File(2)
+    assert request.load != video.load
+    assert model.ended(video.load) == .Ignored
+    assert !model.finish_seek(pending, .Some(500))
+    assert model.source_sample(retry, first, .Some(seek), 999) == .None
+    assert model.source_sample(retry, request, .None, 230) == .Position(request.load)
+    assert model.source_failed(mut retry, first, .Revoked, catalog) == .Ignored
+    assert model.source_failed(mut retry, request, .PolicyDenied, catalog) == .Stopped
+    assert model.video_ms(cut) == .Some(230)
+    assert model.active().is_none()
+}
+
+test "replacing music decoders keeps exclusions and the selected occurrence" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(82))
+    let catalog = vehicoule.Catalog.new()
+    let retry = PlaybackRetry.new()
+    let song = vehicoule.Recording { id: 2 }
+    catalog.link(.Track(song), .File(1))?
+    catalog.link(.Track(song), .File(2))?
+    let entry = model.enqueue(song)?
+    let _ = model.enqueue(song)?
+    let .Some(music) = model.play_music(entry) else { fail NotFound {} }
+    let .Some(first) = model.begin_source(mut retry, catalog) else { fail NotFound {} }
+    assert model.source_sample(retry, first, .None, 42) == .Position(music.load)
+    let .Retry { request, position_ms } = model.source_failed(mut retry, first, .Transient, catalog) else { fail NotFound {} }
+    assert request.load != music.load && position_ms == 42
+    assert model.begin_source(mut retry, catalog) == .Some(request)
+    assert model.ended(music.load) == .Ignored
+    assert model.source_failed(mut retry, request, .Transient, catalog) == .Stopped
+    assert model.selected() == .Some(entry) && model.active().is_none()
+}

@@ -1,0 +1,136 @@
+namespace app
+
+priv fn edit_entry(app: Application, playlist: vehicoule.Playlist, slot: u64) -> vehicoule.PlaylistEntry fails { NotFound } {
+    let .Some(rows) = app.tracks(playlist) else { fail NotFound {} }
+    if slot >= rows.len() { fail NotFound {} }
+    rows[slot].entry
+}
+
+test "typed remove distinguishes success, missing occurrence and missing playlist" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let q = vehicoule.Playlist { id: 2 }
+    let track = vehicoule.Recording { id: 7 }
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.create_playlist(q, "Other") == .PlaylistEdited(q)
+    assert app.append_track(p, track) == .Success
+    assert app.append_track(p, track) == .Success
+    assert app.append_track(q, track) == .Success
+    let first = edit_entry(app, p, 0)?
+    let second = edit_entry(app, p, 1)?
+    let foreign = edit_entry(app, q, 0)?
+    assert first != second
+    assert app.remove_occurrence(vehicoule.Playlist { id: 99 }, first) == .MissingPlaylist
+    assert app.remove_occurrence(p, foreign) == .MissingOccurrence
+    assert app.remove_occurrence(p, first) == .Success
+    assert app.remove_occurrence(p, first) == .MissingOccurrence
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 1 && rows[0].entry == second && rows[0].track == track
+    let .Some(other_rows) = app.tracks(q) else { fail NotFound {} }
+    assert other_rows.len() == 1 && other_rows[0].entry == foreign
+}
+
+test "typed move distinguishes success, unchanged, missing occurrence and missing playlist" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 3 }
+    let q = vehicoule.Playlist { id: 4 }
+    let a = vehicoule.Recording { id: 1 }
+    let b = vehicoule.Recording { id: 2 }
+    let c = vehicoule.Recording { id: 3 }
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.create_playlist(q, "Other") == .PlaylistEdited(q)
+    assert app.append_track(p, a) == .Success
+    assert app.append_track(p, b) == .Success
+    assert app.append_track(p, c) == .Success
+    assert app.append_track(q, a) == .Success
+    let ea = edit_entry(app, p, 0)?
+    let eb = edit_entry(app, p, 1)?
+    let ec = edit_entry(app, p, 2)?
+    let foreign = edit_entry(app, q, 0)?
+    assert app.move_occurrence(vehicoule.Playlist { id: 99 }, ea, .None) == .MissingPlaylist
+    assert app.move_occurrence(p, foreign, .None) == .MissingOccurrence
+    assert app.move_occurrence(p, ea, .Some(foreign)) == .MissingOccurrence
+    assert app.move_occurrence(p, ea, .Some(ea)) == .Unchanged
+    assert app.move_occurrence(p, ea, .Some(eb)) == .Unchanged
+    assert app.move_occurrence(p, ec, .None) == .Unchanged
+    assert app.move_occurrence(p, ec, .Some(ea)) == .Success
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 3 && rows[0].entry == ec && rows[1].entry == ea && rows[2].entry == eb
+    assert app.move_occurrence(p, ea, .None) == .Success
+    let .Some(after) = app.tracks(p) else { fail NotFound {} }
+    assert after[0].entry == ec && after[1].entry == eb && after[2].entry == ea
+    assert app.move_occurrence(p, ea, .None) == .Unchanged
+}
+
+test "typed rename distinguishes success, unchanged, invalid name and missing playlist" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 5 }
+    assert app.set_playlist_name(p, "Mix") == .MissingPlaylist
+    assert app.set_playlist_name(p, "") == .InvalidName
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.set_playlist_name(p, "Road") == .Success
+    let .Some(name) = app.playlist_name(p) else { fail NotFound {} }
+    assert name == "Road"
+    assert app.set_playlist_name(p, "Road") == .Unchanged
+    assert app.set_playlist_name(p, " Road ") == .Unchanged
+    assert app.set_playlist_name(p, "") == .InvalidName
+    assert app.set_playlist_name(p, "   ") == .InvalidName
+    let .Some(still) = app.playlist_name(p) else { fail NotFound {} }
+    assert still == "Road"
+}
+
+test "typed append rejects a missing destination without creating it" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 6 }
+    let track = vehicoule.Recording { id: 9 }
+    assert app.append_track(p, track) == .MissingPlaylist
+    assert app.tracks(p).is_none()
+    assert app.playlists().is_empty()
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.append_track(p, track) == .Success
+    assert app.append_track(p, track) == .Success
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 2 && rows[0].entry != rows[1].entry && rows[0].track == track && rows[1].track == track
+}
+
+test "typed append reports capacity when entry serials are exhausted" {
+    let source = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 7 }
+    assert source.create_playlist(p, "Mix")
+    let encoded = source.encode()
+    let data = encoded.replace("\"serial\":0", "\"serial\":18446744073709551613")
+    assert data != encoded
+    let library = vehicoule.Library.decode(data)?
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let track = vehicoule.Recording { id: 4 }
+    assert app.append_track(p, track) == .Success
+    assert app.append_track(p, track) == .Capacity
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 1
+}
+
+test "typed edits preserve playback, favorites and saved items" {
+    let library = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 8 }
+    let track = vehicoule.Recording { id: 3 }
+    assert library.create_playlist(p, "Mix")
+    assert library.append(p, track)
+    assert library.append(p, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(track)?
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(move library, move sessions)
+    let item: vehicoule.Item = .Track(track)
+    assert app.save(item) == .Saved(item)
+    assert app.set_favorite(item, true) == .Favorite(item)
+    let first = edit_entry(app, p, 0)?
+    let second = edit_entry(app, p, 1)?
+    assert app.move_occurrence(p, second, .Some(first)) == .Success
+    assert app.remove_occurrence(p, first) == .Success
+    assert app.set_playlist_name(p, "Road") == .Success
+    assert app.append_track(p, track) == .Success
+    assert app.active() == .Some(active)
+    assert app.is_favorite(item) && app.items().len() == 1
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 2 && rows[0].entry == second && rows[1].track == track
+}

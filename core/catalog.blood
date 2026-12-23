@@ -14,14 +14,43 @@ pub enum Source {
 @derive(Copy)
 pub struct SourceConflict { pub existing: Item }
 
+/// A file or download was passed where only a stream can be reassigned.
+@derive(Copy, Eq)
+pub struct NotStream {}
+
+/// The current owner differs from the expected one. `existing` names the
+/// actual owner, or `.None` when the source is not linked.
+@derive(Copy, Eq)
+pub struct ReassignConflict { pub existing: Option<Item> }
+
+@derive(Copy, Eq)
+pub struct ReceiptExhausted {}
+
+/// The receipt was already undone, or the source was relinked, unlinked or
+/// reassigned again since the receipt was issued.
+@derive(Copy, Eq)
+pub struct StaleReceipt {}
+
+/// Opaque receipt for one explicit stream reassignment. Callers hold it and
+/// pass it back to Catalog.undo; its fields stay private.
+@derive(Copy, Eq)
+pub struct Reassignment {
+    priv source: Source
+    priv from: Item
+    priv index: u64
+    priv generation: u64
+}
+
 pub struct Catalog {
     priv owners: Map<Source, Item>
     priv sources: Map<Item, Vec<Source>>
     priv enabled: Set<Provider>
+    priv last_receipt: u64 = 0
+    priv receipts: Map<Source, Reassignment>
 }
 
 pub fn Catalog.new() -> Catalog {
-    Catalog { owners: Map.new(), sources: Map.new(), enabled: Set.new() }
+    Catalog { owners: Map.new(), sources: Map.new(), enabled: Set.new(), receipts: Map.new() }
 }
 
 /// The caller must establish equivalence before linking a source.
@@ -38,6 +67,7 @@ pub fn Catalog.owner(c: Catalog, source: Source) -> Option<Item> { c.owners.look
 
 pub fn Catalog.unlink(mut c: Catalog, source: Source) {
     let .Some(item) = c.owners.remove(source) else { return }
+    let _ = c.receipts.remove(source)
     let .Some(sources) = c.sources.remove(item) else { return }
     sources.retain { s => s != source }
     if !sources.is_empty() { c.sources.insert(item, move sources) }
@@ -46,6 +76,69 @@ pub fn Catalog.unlink(mut c: Catalog, source: Source) {
 pub fn Catalog.set_enabled(mut c: Catalog, provider: Provider, enabled: bool) {
     if enabled { let _ = c.enabled.insert(provider) }
     else { let _ = c.enabled.remove(provider) }
+}
+
+/// Move a stream to a new owner after an explicit correction. The current
+/// owner must match `expected`; a mismatch fails with ReassignConflict naming
+/// the actual owner. Other sources keep their order and the stream is appended
+/// to the new owner's fallbacks. Reassigning to the current owner changes no
+/// order but still issues a receipt. Files and downloads are refused.
+pub fn Catalog.reassign(mut c: Catalog, source: Source, expected: Item, target: Item) -> Reassignment fails { NotStream, ReassignConflict, ReceiptExhausted } {
+    match source {
+        .Stream { .. } => {}
+        _ => fail NotStream {}
+    }
+    let current = c.owners.lookup(source)
+    if current != .Some(expected) { fail ReassignConflict { existing: current } }
+    let .Some(list) = c.sources.get_view(expected) else { fail ReassignConflict { existing: current } }
+    let .Some(index) = source_index(list.view_of(), source) else { fail ReassignConflict { existing: current } }
+    if c.last_receipt == std.u64.MAX { fail ReceiptExhausted {} }
+    if expected != target {
+        let .Some(from_list) = c.sources.remove(expected) else { fail ReassignConflict { existing: current } }
+        from_list.retain { s => s != source }
+        if !from_list.is_empty() { c.sources.insert(expected, move from_list) }
+        c.sources.push_entry(target, source)
+        c.owners.insert(source, target)
+    }
+    c.last_receipt += 1
+    let generation = c.last_receipt
+    let receipt = Reassignment { source, from: expected, index, generation }
+    c.receipts.insert(source, receipt)
+    receipt
+}
+
+/// The position of a source in a fallback list, recorded in receipts.
+priv fn source_index(sources: [Source], source: Source) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i] == source { return .Some(i) }
+    }
+    .None
+}
+
+/// Undo one reassignment. The receipt is single-use and bound to the source's
+/// history: any later change to that source (relink, unlink, reassignment or
+/// undo) makes it stale. The stream returns to its original fallback position,
+/// or the nearest valid one when the owner's list shrank; other sources keep
+/// their order.
+pub fn Catalog.undo(mut c: Catalog, receipt: Reassignment) fails { StaleReceipt } {
+    if c.receipts.lookup(receipt.source) != .Some(receipt) { fail StaleReceipt {} }
+    let .Some(owner) = c.owners.lookup(receipt.source) else { fail StaleReceipt {} }
+    if owner == receipt.from {
+        let _ = c.receipts.remove(receipt.source)
+        return
+    }
+    let .Some(owner_list) = c.sources.remove(owner) else { fail StaleReceipt {} }
+    owner_list.retain { s => s != receipt.source }
+    if !owner_list.is_empty() { c.sources.insert(owner, move owner_list) }
+    let from_list: Vec<Source> = c.sources.remove(receipt.from) ?? []
+    let restored: Vec<Source> = Vec.with_capacity(from_list.len() + 1)
+    let at = std.num.min(receipt.index, from_list.len())
+    for i in 0..at { restored.push(from_list[i]) }
+    restored.push(receipt.source)
+    for i in at..from_list.len() { restored.push(from_list[i]) }
+    c.sources.insert(receipt.from, move restored)
+    c.owners.insert(receipt.source, receipt.from)
+    let _ = c.receipts.remove(receipt.source)
 }
 
 /// Prefer an explicit download. Otherwise preserve link order among usable sources.

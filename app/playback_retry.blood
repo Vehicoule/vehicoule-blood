@@ -1,0 +1,144 @@
+namespace app
+
+/// Backend failure reported for one source attempt. Only Transient is
+/// eligible for fallback; Revoked, PolicyDenied and Cancelled are final.
+@derive(Copy, Eq)
+pub enum PlaybackFailure {
+    Transient
+    Revoked
+    PolicyDenied
+    Cancelled
+}
+
+/// Identity of the current request. The host tags every backend callback
+/// with this load and source; any mismatch is stale.
+@derive(Copy, Eq)
+pub struct RetryRequest {
+    pub load: vehicoule.Load
+    pub source: vehicoule.Source
+}
+
+@derive(Copy, Eq)
+pub enum RetryOutcome {
+    Ignored
+    Retry { request: RetryRequest, position_ms: u64 }
+    Stopped
+}
+
+@derive(Copy)
+priv struct Attempt {
+    priv request: RetryRequest
+    priv item: vehicoule.Item
+}
+
+/// Pure source-fallback coordinator for playback. One current request,
+/// scoped by load. Exclusions last for a single request and never revoke
+/// catalog links or saved state. Each source is attempted at most once per
+/// request, so retries cannot loop.
+pub struct PlaybackRetry {
+    priv last_load: Option<vehicoule.Load> = .None
+    priv attempt: Option<Attempt>
+    priv excluded: Vec<vehicoule.Source>
+    priv position_ms: u64
+}
+
+pub fn PlaybackRetry.new() -> PlaybackRetry {
+    PlaybackRetry { attempt: .None, excluded: [], position_ms: 0 }
+}
+
+/// Begin a request for one load, replacing any previous request. A repeated
+/// begin for the current load returns the current request unchanged. Supply
+/// a fresh load for each new request; a stopped load must not be reused.
+/// Returns the first source to attempt, or None when none is usable.
+pub fn PlaybackRetry.begin(mut r: PlaybackRetry, load: vehicoule.Load, item: vehicoule.Item, catalog: vehicoule.Catalog, position_ms: u64) -> Option<RetryRequest> {
+    if r.attempt is .Some(attempt) {
+        if attempt.request.load == load { return .Some(attempt.request) }
+    }
+    if r.last_load == .Some(load) { return .None }
+    r.last_load = .Some(load)
+    r.attempt = .None
+    r.excluded.clear()
+    r.position_ms = position_ms
+    let .Some(source) = catalog.resolve(item) else { return .None }
+    let request = RetryRequest { load, source }
+    r.attempt = .Some(Attempt { request, item })
+    .Some(request)
+}
+
+pub fn PlaybackRetry.current(r: PlaybackRetry) -> Option<RetryRequest> {
+    let .Some(attempt) = r.attempt else { return .None }
+    .Some(attempt.request)
+}
+
+/// Record the last position on the current load so a retry resumes there.
+pub fn PlaybackRetry.progress(mut r: PlaybackRetry, request: RetryRequest, ms: u64) -> bool {
+    let .Some(attempt) = r.attempt else { return false }
+    if attempt.request != request { return false }
+    r.position_ms = ms
+    true
+}
+
+/// Apply a backend failure tagged with its load and source. Stale or
+/// duplicate reports are Ignored. Final failures stop the request without
+/// retrying, so an explicit policy denial is never bypassed. A Transient
+/// failure excludes the source for this request only and resolves the next
+/// one, preserving the last position.
+pub fn PlaybackRetry.failed(mut r: PlaybackRetry, load: vehicoule.Load, source: vehicoule.Source, failure: PlaybackFailure, catalog: vehicoule.Catalog) -> RetryOutcome {
+    let .Some(attempt) = r.attempt else { return .Ignored }
+    if attempt.request.load != load || attempt.request.source != source { return .Ignored }
+    if failure != .Transient {
+        r.attempt = .None
+        return .Stopped
+    }
+    r.excluded.push(source)
+    let next = catalog.resolve_excluding(attempt.item, r.excluded.view_of())
+    let .Some(next_source) = next else {
+        r.attempt = .None
+        return .Stopped
+    }
+    let request = RetryRequest { load, source: next_source }
+    r.attempt = .Some(Attempt { request, item: attempt.item })
+    .Retry { request, position_ms: r.position_ms }
+}
+
+/// Resolve the active item from the queue or video session. The adapter
+/// keeps one coordinator alongside the application.
+pub fn Application.begin_source(app: Application, mut retry: PlaybackRetry, catalog: vehicoule.Catalog) -> Option<RetryRequest> {
+    let .Some(current) = app.active() else { return .None }
+    let .Some(item) = app.playing_item() else { return .None }
+    retry.begin(current.load, item, catalog, current.position_ms)
+}
+
+pub fn Application.source_sample(mut app: Application, retry: PlaybackRetry, request: RetryRequest, seek: Option<Seek>, ms: u64) -> Change {
+    if retry.current() != .Some(request) { return .None }
+    if seek is .Some(tag) {
+        if tag.load != request.load { return .None }
+        return app.position_after_seek(tag, ms)
+    }
+    app.position(request.load, ms)
+}
+
+/// Read the confirmed position at failure time, including completed seeks.
+/// An outstanding seek belongs to the failed decoder and cannot complete later.
+pub fn Application.source_failed(mut app: Application, mut retry: PlaybackRetry, request: RetryRequest, failure: PlaybackFailure, catalog: vehicoule.Catalog) -> RetryOutcome {
+    let .Some(current) = app.active() else { return .Ignored }
+    if current.load != request.load || !retry.progress(request, current.position_ms) { return .Ignored }
+    let result = retry.failed(request.load, request.source, failure, catalog)
+    if result == .Stopped { let _ = app.pause(request.load) }
+    let .Retry { request: next, position_ms } = result else { return result }
+    let .Some(attempt) = retry.attempt else { return .Stopped }
+    let resumed = match current.playing {
+        .Music(entry) => app.play_music(entry)
+        .Video(cut) => app.play_video(cut)
+    }
+    let .Some(playback) = resumed else {
+        retry.attempt = .None
+        let _ = app.pause(request.load)
+        return .Stopped
+    }
+    // A replacement decoder gets a fresh load, but shares the exclusion list.
+    let replacement = RetryRequest { load: playback.load, source: next.source }
+    retry.last_load = .Some(playback.load)
+    retry.attempt = .Some(Attempt { request: replacement, item: attempt.item })
+    .Retry { request: replacement, position_ms }
+}

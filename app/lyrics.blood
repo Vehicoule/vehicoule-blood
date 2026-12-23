@@ -15,3 +15,10 @@ pub fn Application.lyrics(app: Application) -> Option<view vehicoule.Lyrics> fro
     if app.lyrics is .Some(timeline) { return .Some(timeline) }
     .None
 }
+
+/// Ignore retired callbacks before spending the parser budget.
+pub fn Application.receive_lrc(mut app: Application, load: vehicoule.Load, text: str) -> Change fails { vehicoule.LrcTooLarge } {
+    let .Some(current) = app.active() else { return .None }
+    if current.load != load || current.playing is .Video { return .None }
+    app.set_lyrics(load, vehicoule.Lyrics.parse_lrc(text)?)
+}

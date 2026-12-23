@@ -1,0 +1,72 @@
+namespace vehicoule
+
+// Portable progress conflict detection for cross-device sync. Pure value
+// logic: no transport, no clocks, no paths or URLs. Two offline edits merge
+// against a common base; divergent edits conflict instead of picking a
+// winner by time or position.
+
+/// A portable progress value and the slot that identifies it. Video position
+/// belongs to one cut, a reflowable reading position to one edition, and a
+/// fixed page to one layout of an edition. Distinct slots never share state.
+/// Positions are zero-based; a lower position than the base is a valid
+/// rewind, not a stale edit.
+@derive(Copy, Eq)
+pub enum PortableProgress {
+    Video { cut: Cut, ms: u64 }
+    Passage { edition: Edition, passage: Passage }
+    Page { layout: Layout, page: u64 }
+}
+
+/// The slot a progress value belongs to, without its position. Only edits
+/// within one slot can conflict; separate cuts, editions and layouts merge
+/// independently.
+@derive(Copy, Eq, Hash)
+pub enum ProgressSlot {
+    Video { cut: Cut }
+    Passage { edition: Edition }
+    Page { layout: Layout }
+}
+
+pub fn PortableProgress.slot(p: PortableProgress) -> ProgressSlot {
+    match p {
+        .Video { cut, ms: _ } => .Video { cut: cut }
+        .Passage { edition, passage: _ } => .Passage { edition: edition }
+        .Page { layout, page: _ } => .Page { layout: layout }
+    }
+}
+
+/// The conservative outcome of merging two offline edits against a common
+/// base. No clock, position order or device priority breaks a tie.
+@derive(Copy, Eq)
+pub enum ProgressMerge {
+    /// The edits agree or only one side changed the slot. `progress` is the
+    /// resolved value; .None leaves the slot without a value, so an explicit
+    /// clear survives an unchanged side.
+    Resolved { progress: Option<PortableProgress> }
+    /// Both sides changed the slot differently. A person must resolve it.
+    Conflict
+}
+
+/// True when both present values belong to the same slot; an absent side
+/// imposes no constraint.
+priv fn same_slot(a: Option<PortableProgress>, b: Option<PortableProgress>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x.slot() == y.slot() }
+    }
+    true
+}
+
+/// Merge two offline edits to one slot against the common base value. A side
+/// whose value equals the base made no net edit; a side with .None where the
+/// base had a value explicitly cleared the slot. Equal edits resolve to that
+/// edit, a unilateral change resolves to the changed side, and a clear wins
+/// over an unchanged side. Divergent changes — a clear against a changed
+/// value, a rewind against a forward edit — conflict. Values from different
+/// slots never merge; they conflict instead.
+pub fn merge_progress(base: Option<PortableProgress>, left: Option<PortableProgress>, right: Option<PortableProgress>) -> ProgressMerge {
+    if !same_slot(base, left) || !same_slot(base, right) || !same_slot(left, right) { return .Conflict }
+    if left == right { return .Resolved { progress: left } }
+    if left == base { return .Resolved { progress: right } }
+    if right == base { return .Resolved { progress: left } }
+    .Conflict
+}

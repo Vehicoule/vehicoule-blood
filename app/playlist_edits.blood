@@ -1,0 +1,55 @@
+namespace app
+
+/// Outcome of a validated playlist edit. Unlike Change, a failure stays
+/// distinguishable from a no-op, so command and error fixtures can tell a
+/// missing playlist, a missing occurrence, an invalid name and an exhausted
+/// entry serial space apart.
+@derive(Copy, Eq)
+pub enum PlaylistEdit {
+    Success
+    Unchanged
+    MissingPlaylist
+    MissingOccurrence
+    InvalidName
+    Capacity
+}
+
+/// Remove one occurrence. A stale or foreign entry is a missing occurrence,
+/// not a silent no-op.
+pub fn Application.remove_occurrence(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry) -> PlaylistEdit {
+    if app.library.remove_entry(playlist, entry) { return .Success }
+    if app.library.tracks(playlist).is_none() { .MissingPlaylist } else { .MissingOccurrence }
+}
+
+/// Move one occurrence before another, or to the end when before is None.
+/// An occurrence already in the requested position is unchanged.
+pub fn Application.move_occurrence(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry, before: Option<vehicoule.PlaylistEntry>) -> PlaylistEdit {
+    if app.library.move_entry(playlist, entry, before) { return .Success }
+    let .Some(rows) = app.library.tracks(playlist) else { return .MissingPlaylist }
+    let entry_found = false
+    let before_found = before.is_none()
+    for row in rows {
+        if row.entry == entry { entry_found = true }
+        if before == .Some(row.entry) { before_found = true }
+    }
+    if !entry_found || !before_found { return .MissingOccurrence }
+    .Unchanged
+}
+
+/// Rename a playlist. The name is validated before the playlist state, so a
+/// blank name is invalid even for a missing playlist; the current name is
+/// unchanged, not an error.
+pub fn Application.set_playlist_name(mut app: Application, playlist: vehicoule.Playlist, move name: str) -> PlaylistEdit {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return .InvalidName }
+    if app.library.tracks(playlist).is_none() { return .MissingPlaylist }
+    if app.library.rename_playlist(playlist, move trimmed) { .Success } else { .Unchanged }
+}
+
+/// Append one recording to an existing playlist. A missing destination is
+/// rejected instead of auto-created, and a refused append reports an
+/// exhausted entry serial space.
+pub fn Application.append_track(mut app: Application, playlist: vehicoule.Playlist, track: vehicoule.Recording) -> PlaylistEdit {
+    if app.library.tracks(playlist).is_none() { return .MissingPlaylist }
+    if app.library.append(playlist, track) { .Success } else { .Capacity }
+}

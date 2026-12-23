@@ -43,6 +43,9 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D41 | Store recording metadata in database v2 alongside library and session JSON. Upgrade v1 inside the save transaction. | Restored favorites and queues need display details even when their provider is offline. |
 | D42 | Order history privacy controls with access events. Retain the sequence across clear and opt-out. | A delayed observation should never repopulate cleared history. |
 | D43 | Use zero-based pages and UTF-8 byte offsets within edition sections. Validate bookmark bounds before opening. | Reflow and translation change the mapping between visible pages and text positions. The content adapter verifies character boundaries. |
+| D44 | Validate the expected stream owner before explicit correction. Keep a single-use receipt for the latest correction per linked source in its originating catalogue. | Undo restores the previous fallback index where possible. Unlinking or a later correction invalidates that receipt. |
+| D45 | Retry only transient playback failures. Carry forward the confirmed position and exclusions, allocate a fresh load and discard pending seeks. Permanent focus loss cancels automatic resume even during an interruption. | Old decoder callbacks cannot advance the queue or move the replacement playhead. Cancellation, revoked access and policy denial stop the request. |
+| D46 | Compare offline progress against a common base per cut, edition or layout. Preserve unilateral clears and rewinds. Surface divergent edits as conflicts. | The furthest position can discard intentional rereading. Transport and conflict UI remain open under D22. |
 
 ## Under evaluation
 

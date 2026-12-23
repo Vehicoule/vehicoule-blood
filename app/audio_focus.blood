@@ -1,0 +1,178 @@
+namespace app
+
+// Pure audio focus policy for one playback load at a time. The host adapter
+// owns an AudioFocus beside the Application, tags platform focus callbacks
+// with the current load and applies the returned decision to the player.
+// Loads follow D13: each play attempt mints a fresh load, so focus state
+// never outlives its load. No audio backend or I/O lives here; focus request
+// denial and becoming-noisy stay adapter concerns.
+
+/// How focus was lost. The adapter maps platform constants to these kinds.
+@derive(Copy, Eq)
+pub enum FocusLoss {
+    /// Pause now. A later gain resumes unless the user paused in between.
+    Transient
+    /// Keep playing at reduced gain. A later gain restores full gain.
+    Duck
+    /// Stop now. A later gain never resumes this load.
+    Permanent
+}
+
+/// One focus input, tagged with the load it belongs to. An action for any
+/// other load is stale: it changes nothing and returns .None.
+@derive(Copy, Eq)
+pub enum FocusAction {
+    /// A fresh load starts buffering and holds focus. The adapter starts it
+    /// at full gain and requests focus itself; any previous load's focus
+    /// state is discarded.
+    Begin { load: vehicoule.Load }
+    /// Buffering finished and audio started. Only a buffering load starts.
+    Started { load: vehicoule.Load }
+    /// The user paused. A later gain must not resume this load.
+    ManualPause { load: vehicoule.Load }
+    /// The load ended, failed or was replaced. Forget it.
+    Retire { load: vehicoule.Load }
+    /// Focus returned to this load.
+    Gained { load: vehicoule.Load }
+    /// Focus moved to another app.
+    Lost { load: vehicoule.Load, kind: FocusLoss }
+}
+
+/// What the adapter applies to the player after an action.
+@derive(Copy, Eq)
+pub enum FocusDecision {
+    /// Nothing changes.
+    None
+    /// Pause now; a buffering load must not start when it finishes.
+    Pause
+    /// Resume a focus-paused load; it starts when ready.
+    Resume
+    /// Lower the gain; playback continues.
+    Duck
+    /// Restore full gain after ducking.
+    Restore
+    /// Stop and release the load; it never resumes.
+    Stop
+}
+
+/// The focus state of one load. Every live state carries the load it fences.
+@derive(Copy, Eq)
+pub enum FocusState {
+    Idle
+    /// Buffering with focus held; audio may start.
+    Buffering { load: vehicoule.Load }
+    /// Playing at full gain with focus held.
+    Playing { load: vehicoule.Load }
+    /// Playing or starting at reduced gain after a ducking loss.
+    Ducked { load: vehicoule.Load }
+    /// Auto-paused by a transient loss; a gain resumes.
+    Paused { load: vehicoule.Load }
+    /// Manual pause or permanent loss; a gain never resumes.
+    Halted { load: vehicoule.Load }
+}
+
+/// Pure audio focus state; the adapter owns the player and applies decisions.
+pub struct AudioFocus {
+    priv state: FocusState
+}
+
+pub fn AudioFocus.new() -> AudioFocus {
+    AudioFocus { state: .Idle }
+}
+
+pub fn AudioFocus.state(f: AudioFocus) -> FocusState { f.state }
+
+/// The load this state fences, if any.
+pub fn AudioFocus.load(f: AudioFocus) -> Option<vehicoule.Load> {
+    match f.state {
+        .Idle => .None
+        .Buffering { load } => .Some(load)
+        .Playing { load } => .Some(load)
+        .Ducked { load } => .Some(load)
+        .Paused { load } => .Some(load)
+        .Halted { load } => .Some(load)
+    }
+}
+
+/// Apply one action and return the decision for the player. Stale actions
+/// and repeated inputs return .None and change nothing.
+pub fn AudioFocus.apply(mut f: AudioFocus, action: FocusAction) -> FocusDecision {
+    let current = f.state
+    match action {
+        .Begin { load } => {
+            if f.load() == .Some(load) { return .None }
+            f.state = .Buffering { load }
+            .None
+        }
+        .Started { load } => {
+            if f.load() != .Some(load) { return .None }
+            match current {
+                .Buffering { load: _ } => {
+                    f.state = .Playing { load }
+                }
+                _ => {}
+            }
+            .None
+        }
+        .ManualPause { load } => {
+            if f.load() != .Some(load) { return .None }
+            match current {
+                .Buffering { load: _ } | .Playing { load: _ } | .Ducked { load: _ } | .Paused { load: _ } => {
+                    f.state = .Halted { load }
+                }
+                _ => {}
+            }
+            .None
+        }
+        .Retire { load } => {
+            if f.load() != .Some(load) { return .None }
+            f.state = .Idle
+            .None
+        }
+        .Gained { load } => {
+            if f.load() != .Some(load) { return .None }
+            match current {
+                .Paused { load: _ } => {
+                    f.state = .Playing { load }
+                    .Resume
+                }
+                .Ducked { load: _ } => {
+                    f.state = .Playing { load }
+                    .Restore
+                }
+                _ => .None
+            }
+        }
+        .Lost { load, kind } => {
+            if f.load() != .Some(load) { return .None }
+            match current {
+                .Paused { .. } if kind == .Permanent => {
+                    f.state = .Halted { load }
+                    .Stop
+                }
+                .Buffering { load: _ } | .Playing { load: _ } | .Ducked { load: _ } => {
+                    match kind {
+                        .Transient => {
+                            f.state = .Paused { load }
+                            .Pause
+                        }
+                        .Duck => {
+                            match current {
+                                .Ducked { load: _ } => .None
+                                _ => {
+                                    f.state = .Ducked { load }
+                                    .Duck
+                                }
+                            }
+                        }
+                        .Permanent => {
+                            f.state = .Halted { load }
+                            .Stop
+                        }
+                    }
+                }
+                _ => .None
+            }
+        }
+    }
+}
