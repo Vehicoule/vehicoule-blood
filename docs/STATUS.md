@@ -32,13 +32,13 @@
 
 ## M5 provider coverage
 
-The [pinned catalogue](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/catalog/index.json) at revision 9 lists two music guests. YTM 0.4.1 declares search and stream resolution. LRCLIB 0.3.0 declares lyrics. This inventory establishes declared coverage only. Verify trust and replay the published binaries separately.
+The [pinned catalogue](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/catalog/index.json) at revision 9 lists two music guests. YTM 0.4.1 declares search and stream resolution. LRCLIB 0.3.0 declares lyrics. [Offline replay](../probes/providers/replay.sh) passed 32 checks across both published binaries on Apple Silicon. Run `sh probes/providers/replay.sh` with the pinned sibling and cached Cargo dependencies. The official runner verifies the catalogue against its pinned trust anchor at the current time, checks each artifact and replays recorded HTTP responses for search, resolution, catalogue browsing and lyrics. The catalogue expires on 2027-01-21 at 23:10:46 UTC. Refresh the pin after expiry. This test uses fresh trust state per run and does not cover rollback across launches, live HTTP or the Blood host.
 
 Neither guest declares video or books. The [contract methods](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/contract/CONTRACT.md#5-methods) include stream resolution but lack a way to retrieve a book's edition structure and content. Exercise local video and book files for decoding, reading, source loss and resume. Keep remote discovery and resolution open until compatible signed guests exist and the book content contract is defined.
 
 ## Next
 
-1. Run signed Wasm providers from the pinned sibling through a bounded host. Start with offline catalogue verification, controlled search, resolution and lyrics. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
+1. Run signed Wasm providers from the pinned sibling through a bounded host. Connect verified guest results to Blood actions for controlled search, resolution and lyrics. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 
