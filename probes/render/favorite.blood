@@ -1,0 +1,44 @@
+namespace rendercheck
+
+// Frame side in points (docs/CONTROLS.md: Favorite = icon button, square, medium, 56 x 56).
+priv const FAVORITE_PT: f32 = 56.0
+priv const FAVORITE_RADIUS: f32 = 16.0
+priv const FAVORITE_ICON_PT: f32 = 24.0
+
+priv struct FavoriteLabels {
+    add: str
+    remove: str
+}
+
+/// The parent supplies an occurrence key and the recording's shared favorite state.
+/// The button owns focus and accessibility. The heart is decorative.
+priv fn favorite_toggle<Msg>(mut v: ui.View<Msg>, key: str, selected: bool, labels: FavoriteLabels, theme: ui.tokens.Theme, move msg: Msg) {
+    let t = if theme is .Dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let tint = if selected { t.accent } else { t.muted }
+    let bg = if selected { t.accent.with_alpha(0.16) } else { ui.Color.clear() }
+    let hover_bg = t.accent.with_alpha(0.10)
+    let pressed_bg = t.accent.with_alpha(0.24)
+    let symbol = if selected { "heart.fill" } else { "heart" }
+    let label = if selected { labels.remove } else { labels.add }
+    v.stack(key, ui.Box { w: .Fixed(FAVORITE_PT), h: .Fixed(FAVORITE_PT) }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            // A zero-size font keeps the localized label out of the pixels; it remains the
+            // accessibility name of the hit target.
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(pressed_bg)
+            radius: FAVORITE_RADIUS
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        let inset = (FAVORITE_PT - FAVORITE_ICON_PT) * 0.5
+        v.col("overlay", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(inset) }), h: .Fill }) { mut v =>
+            v.decorative()
+            v.system_symbol("heart", symbol, FAVORITE_ICON_PT, FAVORITE_ICON_PT, 2u8, .Color { color: tint })
+        }
+    }
+}

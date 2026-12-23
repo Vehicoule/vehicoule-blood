@@ -67,7 +67,7 @@ The optional Android bridge exposed three localized buttons and chapter text to 
 | M2.0b · Blood upgrade trial | Complete. [Upstream trial](../probes/render/README.md#upstream-trial) confirmed automatic text wrapping. Keep 0.0.19 until a release or a blocking issue warrants a migration. |
 | M2.1 · Application boundary | Complete in memory. [Headless tests](../app/application_tests.blood) recreate playlist rows during playback and [save items independently of favorites](../app/save_tests.blood). |
 | M2.2 · Art direction | In progress. Review one [Material 3 Expressive layout](UI.md#art-direction-under-review) in Zinc and Graphite on mobile, then adapt it to desktop. Agree on a direction before building the screen. |
-| M2.3 · Components | Build the [Blood controls](UI.md#blood-components) the first screen needs. Verify input, labels and focus. |
+| M2.3 · Components | The [favorite probe](../probes/render/favorite_tests.blood) checks pointer input, keyboard focus, duplicate rows and localized semantics in a headless scene. Native icon rendering and visual review remain open. |
 | M2.4 · Library | Connect the screen to the in-memory core on Android and macOS. Toggle a favorite and verify that every occurrence updates. |
 
 ## Release criteria
