@@ -4,13 +4,10 @@ namespace rendercheck
 // A short buffer is a size query and must remain untouched.
 @export("vehicoule_texels")
 pub fn texels(id: u32, mut dst: [u8]) -> u64 {
-    let need = match id {
-        1 => 144u64 * 144 * 4
-        2 | 3 => 320u64 * 180 * 4
-        _ => return 0
-    }
+    if id == 0 || id > 10 { return 0 }
+    let need = if id == 1 { 144u64 * 144 * 4 } else { 320u64 * 180 * 4 }
     if dst.len < need { return need }
-    let bytes = if id == 1 { cover_rgba() } else { sea_pixels(id == 3, false) }
+    let bytes = if id == 1 { cover_rgba() } else { sea_at(id - 2, false) }
     for i in 0..need { dst[i] = bytes[i] }
     need
 }
@@ -24,9 +21,10 @@ test "Vulkan size queries never write and full uploads return RGBA" {
     let dst = sea_pixels(false, true)
     assert texels(1, mut dst.view_of_mut()) == 144 * 144 * 4
     assert dst[0] == 248 && dst[1] == 236 && dst[2] == 214 && dst[3] == 255
-    for late in [false, true] {
-        assert texels(if late { 3 } else { 2 }, mut dst.view_of_mut()) == 320 * 180 * 4
-        let i = (69u64 * 320 + (if late { 224 } else { 96 })) * 4
+    assert texels(11, mut short) == 0
+    for index in 0..9 {
+        assert texels(index.to_u32() + 2, mut dst.view_of_mut()) == 320 * 180 * 4
+        let i = (69u64 * 320 + (96 + index * 16)) * 4
         assert dst[i] == 255 && dst[i + 1] == 232 && dst[i + 2] == 172 && dst[i + 3] == 255
     }
 }

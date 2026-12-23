@@ -10,6 +10,7 @@ priv struct Sample {
     frame: ui.ImageId
     large: bool = false
     android: bool = false
+    second_cue: bool = false
     lines: Vec<str> = []
 }
 
@@ -93,12 +94,14 @@ priv fn draw_sample(s: Sample, mut v: ui.View<Msg>) {
         let width = ui.nonneg_f32(v.width() - 48.0)
         let height = width * 0.5625
         v.stack("film", ui.Box { style: image, w: .Fixed(width), h: .Fixed(height) }) { v =>
-            // Android preloads two slots. Metal replaces the contents of one slot.
-            let frame = if s.android && s.light { ui.ImageId.external(ui.ExternalSlot { raw: 2 }) } else { s.frame }
-            v.image("frame", ui.Size { w: width, h: height }, frame)
+            v.image("frame", ui.Size { w: width, h: height }, s.frame)
             v.col("overlay", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(14.0) }) { v =>
-                v.text("subtitle", if s.french { "La mer est calme." } else { "The sea is calm." },
-                    v.style(label(white, 16.0, ui.FACE_SEMIBOLD)))
+                let cue = if s.second_cue {
+                    if s.french { "Le soleil se couche." } else { "The sun is setting." }
+                } else {
+                    if s.french { "La mer est calme." } else { "The sea is calm." }
+                }
+                v.text("subtitle", cue, v.style(label(white, 16.0, ui.FACE_SEMIBOLD)))
             }
         }
         v.text("section", if s.french { "CHAPITRE  01" } else { "CHAPTER  01" }, small)

@@ -42,7 +42,7 @@ awk '
     }
     if (l == "    const BloodVkTextFramePrep *tprep) {") { print "    const BloodVkTextFramePrep *tprep, const BloodVkImageExpPrep *iprep) {"; m5++; next }
     if (l == "        blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);") {
-        print; print "    }"; print "    if (iprep->has_upload) { blood_vk_image_exp_record_upload(r->img_pass, f->cmd_buf);"; m6++; next
+        print; print "    }"; print "    if (iprep->cover_upload || iprep->video_upload) { blood_vk_image_exp_record_upload(r->img_pass, f->cmd_buf, iprep);"; m6++; next
     }
     if (l == "    if (draw_nq > 0u || tprep->total_quads > 0u) {") { print "    if (draw_nq > 0u || tprep->total_quads > 0u || iprep->total_imgs > 0u) {"; m7++; next }
     if (l == "            if (tprep->band_counts[b] > 0u) {") {

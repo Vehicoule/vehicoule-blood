@@ -1,0 +1,46 @@
+namespace rendercheck
+
+priv struct Motion {
+    index: u32
+    origin: u32 = 0
+    start: u64 = 0
+}
+
+// External IDs select immutable staging samples for one Vulkan image.
+priv fn sample_image(index: u32) -> ui.ImageId {
+    ui.ImageId.external(ui.ExternalSlot { raw: index + 1 })
+}
+
+// Use elapsed time so a delayed tick skips samples instead of extending playback.
+priv fn advance(mut motion: Motion, light: bool, now: u64, snap: bool) -> bool {
+    let target = if light { 8u32 } else { 0u32 }
+    if snap { motion.index = target }
+    if motion.index == target { return false }
+    if now <= motion.start { return true }
+    let steps = (now - motion.start) / 100000000
+    let distance = if light { 8 - motion.origin } else { motion.origin }
+    if steps >= distance.to_u64() {
+        motion.index = target
+        return false
+    }
+    let next = if light { motion.origin + steps.to_u32() } else { motion.origin - steps.to_u32() }
+    if (light && next > motion.index) || (!light && next < motion.index) { motion.index = next }
+    true
+}
+
+test "frame clock skips late samples, ignores stale ticks and stops at rest" {
+    let m = Motion { index: 0, start: 10 }
+    assert !advance(mut m, false, 10, false)
+    assert advance(mut m, true, 9, false)
+    assert advance(mut m, true, 300000010, false) && m.index == 3
+    assert advance(mut m, true, 100000010, false) && m.index == 3
+    assert !advance(mut m, true, 800000010, false) && m.index == 8
+    assert !advance(mut m, true, 900000010, false)
+    m.origin = 8
+    m.start = 1000000000
+    assert advance(mut m, false, 1500000000, false) && m.index == 3
+    m.origin = 3
+    m.start = 1500000000
+    assert advance(mut m, true, 1600000000, false) && m.index == 4
+    assert !advance(mut m, true, 1600000001, true) && m.index == 8
+}

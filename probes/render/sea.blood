@@ -1,11 +1,16 @@
 namespace rendercheck
 
-// Two synthetic frames with the light in a different place. No decoder.
+
 priv fn sea_pixels(late: bool, bgra: bool) -> Vec<u8> {
+    sea_at(if late { 8 } else { 0 }, bgra)
+}
+
+// Nine synthetic samples, from left to right.
+priv fn sea_at(index: u32, bgra: bool) -> Vec<u8> {
     let bytes = Vec.with_capacity<u8>(320 * 180 * 4)
     for y in 0..180 {
         for x in 0..320 {
-            let dx = x.to_i32() - (if late { 224 } else { 96 })
+            let dx = x.to_i32() - (96 + index.to_i32() * 16)
             let dy = y.to_i32() - 69
             let band = (x / 10 + y * 31 + (x * y) / 137) % 17
             let r = 65 + y * 17 / 10

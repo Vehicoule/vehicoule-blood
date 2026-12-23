@@ -1,5 +1,5 @@
 // Self-contained Vulkan 1.1 RGBA image experiment spliced into build output only.
-// Fetches cover (id 1, 144x144) and video frames (id 2/3, 320x180) via Blood
+// Fetches cover (id 1, 144x144) and video frames (ids 2..10, 320x180) via Blood
 // callback vehicoule_texels() in blood_vk_create (outside Blood execution: zero
 // FFI reentry), drawing in band order with rounded clipping before text.
 #pragma once
@@ -8,14 +8,15 @@
 
 extern uint64_t vehicoule_texels(uint32_t id, uint8_t *dst, size_t cap);
 
-#define BLOOD_VK_IMG_SLOTS     3u
+#define BLOOD_VK_IMG_SLOTS     2u
 #define BLOOD_VK_IMG_MAX_INSTS 256u
-#define BLOOD_VK_IMG_STAGING   (144u * 144u * 4u + 2u * 320u * 180u * 4u)
+#define BLOOD_VK_IMG_STAGING   (144u * 144u * 4u + 9u * 320u * 180u * 4u)
 
 typedef struct BloodVkImageExpVk { BloodVkTextVk base; PFN_vkCmdDraw CmdDraw; } BloodVkImageExpVk;
 typedef struct BloodVkImageExpPrep {
     uint32_t total_imgs, band_counts[BLOOD_VK_TEXT_BUCKETS], band_offsets[BLOOD_VK_TEXT_BUCKETS];
-    bool has_upload;
+    bool cover_upload;
+    uint32_t video_upload; // One-based source index, zero means unchanged.
 } BloodVkImageExpPrep;
 typedef struct VkImageGpu { float rect[4], uv[4], tint[4], clip[4], clip_radii[4]; } VkImageGpu;
 static_assert(sizeof(VkImageGpu) == 80u, "VkImageGpu stride must be 80 bytes");
@@ -26,7 +27,6 @@ typedef struct ImSpec { uint32_t id, w, h, bytes, staging_off; } ImSpec;
 static const ImSpec k_im_specs[BLOOD_VK_IMG_SLOTS] = {
     { 1u, 144u, 144u, 144u * 144u * 4u, 0u },
     { 2u, 320u, 180u, 320u * 180u * 4u, 144u * 144u * 4u },
-    { 3u, 320u, 180u, 320u * 180u * 4u, 144u * 144u * 4u + 320u * 180u * 4u },
 };
 
 struct BloodVkImageExp {
@@ -40,7 +40,8 @@ struct BloodVkImageExp {
     uint8_t tex_slots[BLOOD_VK_TEXT_FRAMES][BLOOD_VK_IMG_MAX_INSTS];
     ImSlot slots[BLOOD_VK_IMG_SLOTS];
     ImageInst scratch[BLOOD_VK_IMG_MAX_INSTS];
-    bool any_ready, uploaded;
+    bool any_ready, cover_uploaded;
+    uint32_t video_sample;
 };
 static void im_note_lost(VkResult rc, bool *lost) { if (rc == VK_ERROR_DEVICE_LOST && lost != NULL) *lost = true; }
 static uint32_t im_find_mem(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits,
@@ -220,8 +221,13 @@ static BloodVkImageExp *blood_vk_image_exp_create(const BloodVkImageExpVk *vk, V
     uint8_t *dst_base = (uint8_t *)im->staging.mapped;
     for (uint32_t i = 0u; i < BLOOD_VK_IMG_SLOTS; i++) {
         const ImSpec *sp = &k_im_specs[i];
-        if (vehicoule_texels(sp->id, NULL, 0u) != (uint64_t)sp->bytes) continue;
-        if (vehicoule_texels(sp->id, dst_base + sp->staging_off, sp->bytes) != (uint64_t)sp->bytes) continue;
+        // Written once, before queue submission. No CPU/GPU staging reuse race.
+        uint32_t count = i == 0u ? 1u : 9u;
+        for (uint32_t j = 0u; j < count; ++j) {
+            uint8_t *dst = dst_base + sp->staging_off + j * sp->bytes;
+            if (vehicoule_texels(sp->id + j, NULL, 0u) != sp->bytes ||
+                vehicoule_texels(sp->id + j, dst, sp->bytes) != sp->bytes) goto fail;
+        }
         if (!im_create_slot(im, i, lost)) { if (lost != NULL && *lost) goto fail; continue; }
         im->any_ready = true;
     }
@@ -237,7 +243,7 @@ static void blood_vk_image_exp_prepare(BloodVkImageExp *im, uint32_t frame_idx,
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
     if (im == NULL || im->pipeline == VK_NULL_HANDLE || frame_idx >= BLOOD_VK_TEXT_FRAMES) return;
-    if (!im->uploaded && im->any_ready) out->has_upload = true;
+    out->cover_upload = im->slots[0].ready && !im->cover_uploaded;
     if (images == NULL || nm == 0u || !im->any_ready) return;
     uint32_t cap = nm > BLOOD_VK_IMG_MAX_INSTS ? BLOOD_VK_IMG_MAX_INSTS : nm, base_n = 0u, ov_n = 0u, out_n = 0u;
     ui_partition_images_banded(images, nm, fb_cn, im->scratch, cap, &base_n, NULL, NULL, &ov_n, NULL, NULL);
@@ -249,8 +255,12 @@ static void blood_vk_image_exp_prepare(BloodVkImageExp *im, uint32_t frame_idx,
         if (!vk_finite4(rect) || !vk_finite4(uv)) continue;
         uint32_t slot = UINT32_MAX;
         if (src->image == 1u) slot = 0u;
-        else if (src->image == (UI_IMAGE_EXTERNAL | 1u)) slot = 1u;
-        else if (src->image == (UI_IMAGE_EXTERNAL | 2u)) slot = 2u;
+        else if ((src->image & UI_IMAGE_EXTERNAL) != 0u) {
+            uint32_t sample = src->image & ~UI_IMAGE_EXTERNAL;
+            if (sample == 0u || sample > 9u || !im->slots[1].ready) continue;
+            slot = 1u;
+            if (sample != im->video_sample) out->video_upload = sample;
+        }
         if (slot >= BLOOD_VK_IMG_SLOTS || !im->slots[slot].ready) continue;
         uint32_t flags = src->flags;
         if ((flags & UI_FLAG_CLIP_INDEX) != 0u) {
@@ -273,15 +283,24 @@ static void blood_vk_image_exp_prepare(BloodVkImageExp *im, uint32_t frame_idx,
     }
     out->total_imgs = out_n;
 }
-static void blood_vk_image_exp_record_upload(const BloodVkImageExp *im, VkCommandBuffer cmd) {
+static void blood_vk_image_exp_record_upload(const BloodVkImageExp *im, VkCommandBuffer cmd, const BloodVkImageExpPrep *prep) {
     if (im == NULL || cmd == VK_NULL_HANDLE || im->staging.buf == VK_NULL_HANDLE) return;
     const BloodVkTextVk *vk = &im->vk.base;
     for (uint32_t i = 0u; i < BLOOD_VK_IMG_SLOTS; i++) {
         const ImSlot *sl = &im->slots[i];
-        if (!sl->ready) continue;
+        if (i == 0u ? !prep->cover_upload : !prep->video_upload) continue;
+        VkDeviceSize offset = sl->staging_off;
+        if (i == 1u) offset += (prep->video_upload - 1u) * k_im_specs[1].bytes;
         VkImageMemoryBarrier bar = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = sl->img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u } };
-        vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &bar);
-        const VkBufferImageCopy reg = { .bufferOffset = sl->staging_off, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, .imageExtent = { sl->w, sl->h, 1u } };
+        // Serialize an overwrite after prior fragment reads on the same queue.
+        VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        if (i == 1u && im->video_sample != 0u) {
+            bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            src_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        }
+        vk->CmdPipelineBarrier(cmd, src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &bar);
+        const VkBufferImageCopy reg = { .bufferOffset = offset, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, .imageExtent = { sl->w, sl->h, 1u } };
         vk->CmdCopyBufferToImage(cmd, im->staging.buf, sl->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
         bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -307,5 +326,9 @@ static void blood_vk_image_exp_draw_band(const BloodVkImageExp *im, VkCommandBuf
 }
 static void blood_vk_image_exp_commit_submit(BloodVkImageExp *im, const BloodVkImageExpPrep *prep) {
     if (im == NULL || prep == NULL) return;
-    if (prep->has_upload) im->uploaded = true;
+    if (prep->cover_upload) im->cover_uploaded = true;
+    if (prep->video_upload) {
+        im->video_sample = prep->video_upload;
+        __android_log_print(ANDROID_LOG_DEBUG, "VehicouleProbe", "submitted sample %u", im->video_sample);
+    }
 }
