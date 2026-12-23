@@ -7,12 +7,13 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 flutter create --no-pub --platforms="$platform" --org org.vehicoule --project-name bloodprobe "$out/app"
 cp -R "$shell/lib" "$shell/fonts" "$shell/pubspec.yaml" "$shell/pubspec.lock" "$out/app/"
-cp client.dart lifecycle.dart owner.dart wire.dart "$out/app/lib/"
+cp shell_path.dart client.dart lifecycle.dart owner.dart wire.dart "$out/app/lib/"
 cp flutter/shell.dart.in "$out/app/lib/blood_probe.dart"
 dest="$PWD/.blood/shell"
 mkdir -p "$dest"
 (cd "$out/app" && flutter pub get --offline --enforce-lockfile)
 if [ "$platform" = android ]; then
+    cp flutter/MainActivity.kt.in "$out/app/android/app/src/main/kotlin/org/vehicoule/bloodprobe/MainActivity.kt"
     sh android.sh "$out/app/android/app/src/main/jniLibs"
     sed -i '' 's/minSdk = flutter.minSdkVersion/minSdk = 28/;s/ndkVersion = flutter.ndkVersion/ndkVersion = "30.0.16248370"/' "$out/app/android/app/build.gradle.kts"
     (cd "$out/app" && flutter build apk --debug --no-pub --target-platform android-arm64 -t lib/blood_probe.dart)

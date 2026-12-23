@@ -1,6 +1,11 @@
 import 'dart:async';
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
+import 'dart:math' show Random;
+
+import 'package:flutter/services.dart' show MethodChannel;
+
+import 'shell_path.dart';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart' show PlaybackShell, VehicouleApp;
@@ -10,13 +15,48 @@ import 'client.dart';
 import 'lifecycle.dart';
 import 'owner.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const VehicouleApp(home: BloodShell()));
+  try {
+    final String? root;
+    if (Platform.isAndroid) {
+      root = await const MethodChannel('bloodprobe/support')
+          .invokeMethod<String>('directory');
+    } else {
+      final home = Platform.environment['HOME'];
+      if (home == null) throw StateError('Missing home');
+      root = (await Directory(
+        '$home/Library/Application Support',
+      ).create(recursive: true)).path;
+    }
+    final checkpoint = selectShellPath(root!, 'org.vehicoule.bloodprobe');
+    final rng = Random.secure();
+    final session = (rng.nextInt(1 << 31) << 32) | rng.nextInt(1 << 32);
+    final path = Platform.isAndroid
+        ? 'libvehicoule_owner.so'
+        : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
+    final owner = WireOwner(
+      DynamicLibrary.open(path),
+      session,
+      checkpoint: checkpoint,
+    );
+    runApp(VehicouleApp(home: BloodShell(owner, session.toString())));
+  } catch (error) {
+    debugPrint('Blood startup failed: $error');
+    runApp(
+      const MaterialApp(
+        home: Scaffold(
+          body: Center(child: Text('Could not open the debug library.')),
+        ),
+      ),
+    );
+  }
 }
 
 class BloodShell extends StatefulWidget {
-  const BloodShell({super.key});
+  const BloodShell(this.owner, this.session, {super.key});
+  final WireOwner owner;
+  final String session;
   @override
   State<BloodShell> createState() => _BloodShellState();
 }
@@ -35,11 +75,12 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    final path = Platform.isAndroid
-        ? 'libvehicoule_owner.so'
-        : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
-    owner = WireOwner(DynamicLibrary.open(path), 6, shell: true);
-    lifecycle = ShellLifecycle(BridgeClient(owner.exchange), '6', item);
+    owner = widget.owner;
+    lifecycle = ShellLifecycle(
+      BridgeClient(owner.exchange),
+      widget.session,
+      item,
+    );
     unawaited(attach());
   }
 

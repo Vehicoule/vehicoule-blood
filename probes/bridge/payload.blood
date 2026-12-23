@@ -9,11 +9,12 @@ namespace bridgeprobe
 // vc_wire_read returns the response size in bytes; a caller buffer at least that
 // large is filled with the JSON array of raw reply envelopes and consumes the
 // response once, while an undersized buffer stays untouched and the response
-// stays pending. No I/O happens on any path.
+// stays pending. Only persistent handles write through on favorite edits.
 
 priv struct WireBridge {
     priv session: app.WireSession
     priv pending: Option<str>
+    priv checkpoint: Option<Checkpoint> = .None
 }
 
 /// Embed each raw dispatch envelope as one element of a single JSON array.
@@ -48,13 +49,31 @@ priv fn box_wire(move model: app.Application) -> u64 {
 
 @export("vc_wire_send")
 pub fn wire_send(handle: u64, input: [u8]) -> i32 {
+    provide { std.sys.FsSys, std.sys.SystemFs } { dispatch_wire(handle, input) }
+}
+
+priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
     if input.len() > app.MAX_WIRE_COMMAND_BYTES { return -1 }
     let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
     let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
         if bridge.pending is .Some(_) {
             0
         } else {
+            let item: Option<vehicoule.Item> = if bridge.checkpoint.is_some() {
+                changed_favorite(text)
+            } else { .None }
+            let previous = if item is .Some(key) { bridge.session.model.is_favorite(key) } else { false }
             let replies = bridge.session.dispatch(text)
+            if item is .Some(key) {
+                if previous != bridge.session.model.is_favorite(key) {
+                    if bridge.checkpoint is .Some(checkpoint) {
+                        if !persist(checkpoint, bridge.session.model) {
+                            let _ = bridge.session.model.set_favorite(key, previous)
+                            return -3
+                        }
+                    }
+                }
+            }
             let payload = encode_envelopes(replies)
             // Bound control responses before marking the handle busy.
             if payload.len() > 8192 {

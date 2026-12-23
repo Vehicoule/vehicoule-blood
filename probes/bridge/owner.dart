@@ -20,7 +20,12 @@ typedef _Listener = Void Function(Int64, Int32, Pointer<Uint8>);
 
 /// One Dart isolate owns a native session. Stop before replacing it.
 class WireOwner {
-  WireOwner(DynamicLibrary lib, int session, {bool shell = false}) {
+  WireOwner(
+    DynamicLibrary lib,
+    int session, {
+    bool shell = false,
+    String? checkpoint,
+  }) {
     final start = lib
         .lookupFunction<
           Int32 Function(Uint64, Pointer<NativeFunction<_Listener>>),
@@ -38,7 +43,42 @@ class WireOwner {
           void Function(Pointer<Uint8>)
         >('vca_release');
     _listener = NativeCallable<_Listener>.listener(_receive);
-    final code = start(session, _listener.nativeFunction);
+    late final int code;
+    try {
+      if (checkpoint == null) {
+        code = start(session, _listener.nativeFunction);
+      } else {
+        final open = lib
+            .lookupFunction<
+              Int32 Function(
+                Uint64,
+                Pointer<NativeFunction<_Listener>>,
+                Pointer<Uint8>,
+                Size,
+              ),
+              int Function(
+                int,
+                Pointer<NativeFunction<_Listener>>,
+                Pointer<Uint8>,
+                int,
+              )
+            >('vca_persistent_start');
+        final path = utf8.encode(checkpoint);
+        if (path.isEmpty || path.length > 4096)
+          throw ArgumentError('Checkpoint path');
+        final input = _malloc(path.length);
+        if (input == nullptr) throw StateError('Allocation failed');
+        try {
+          input.asTypedList(path.length).setAll(0, path);
+          code = open(session, _listener.nativeFunction, input, path.length);
+        } finally {
+          _release(input);
+        }
+      }
+    } catch (_) {
+      _listener.close();
+      rethrow;
+    }
     if (code != 0) {
       _listener.close();
       throw StateError('Cannot start owner ($code)');

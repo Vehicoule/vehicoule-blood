@@ -16,6 +16,7 @@ node --input-type=module - "$dart_bin" "$out" <<'JS'
 import { execFileSync } from 'node:child_process'
 const [dart, out] = process.argv.slice(2)
 execFileSync(dart, ["owner_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
+execFileSync(dart, ["durable_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
 execFileSync(dart, ["lifecycle_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
 for (const options of [[], ['--cross-thread']]) {
   execFileSync(dart, ['async.dart', out + '/async.dylib', out + '/probe.dylib', ...options],

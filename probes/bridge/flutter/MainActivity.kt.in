@@ -1,0 +1,16 @@
+package org.vehicoule.bloodprobe
+
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    override fun configureFlutterEngine(engine: FlutterEngine) {
+        super.configureFlutterEngine(engine)
+        MethodChannel(engine.dartExecutor.binaryMessenger, "bloodprobe/support")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "directory") result.success(noBackupFilesDir.absolutePath)
+                else result.notImplemented()
+            }
+    }
+}

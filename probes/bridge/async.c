@@ -71,6 +71,8 @@ static struct {
   bool started;
   bool simulate_open_failure;
   bool shell;
+  size_t path_len;
+  uint8_t path[4096];
   bool stop_requested;
   bool gate_closed; // test hook: the owner parks before each dequeue
   bool ready;
@@ -157,7 +159,7 @@ static void vca_owner_loop(uint64_t handle) {
       uint8_t *out = malloc(WIRE_RESPONSE_CAP);
       int32_t size = -1;
       const int32_t sent = out ? vc_wire_send(handle, cmd->input, cmd->size) : -1;
-      if (sent == -2) size = -2;
+      if (sent < 0) size = sent;
       if (sent == 1 && blood_last_trap_code() == 0) {
         uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
         if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
@@ -188,7 +190,8 @@ static void *vca_owner_main(void *unused) {
     start_error = VCA_ERR_ENTER;
   } else {
     if (!g.simulate_open_failure) {
-      if (g.shell) handle = vc_shell_open(g.session);
+      if (g.path_len) handle = vc_persistent_open(g.session, g.path, g.path_len);
+      else if (g.shell) handle = vc_shell_open(g.session);
       else handle = g.wire ? vc_wire_open(g.session) : vc_open(g.session);
     }
     if (handle == 0) {
@@ -221,7 +224,8 @@ static void *vca_owner_main(void *unused) {
 }
 
 static int32_t start_owner(uint64_t session, vca_listener listener,
-                           wire_listener wire, bool simulate_open_failure, bool shell) {
+                           wire_listener wire, bool simulate_open_failure, bool shell,
+                           const uint8_t *path, size_t path_len) {
   if (!listener && !wire) return VCA_ERR_ARG;
 
   pthread_mutex_lock(&g.lock);
@@ -231,6 +235,8 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
   }
   g.session = session;
   g.shell = shell;
+  g.path_len = path_len;
+  if (path_len) memcpy(g.path, path, path_len);
   g.simulate_open_failure = simulate_open_failure;
   g.listener = listener;
   g.wire = wire;
@@ -268,15 +274,21 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
 }
 
 int32_t vca_start(uint64_t session, vca_listener listener, bool simulate_open_failure) {
-  return start_owner(session, listener, NULL, simulate_open_failure, false);
+  return start_owner(session, listener, NULL, simulate_open_failure, false, NULL, 0);
 }
 
 int32_t vca_wire_start(uint64_t session, wire_listener listener) {
-  return start_owner(session, NULL, listener, false, false);
+  return start_owner(session, NULL, listener, false, false, NULL, 0);
 }
 
 int32_t vca_shell_start(uint64_t session, wire_listener listener) {
-  return start_owner(session, NULL, listener, false, true);
+  return start_owner(session, NULL, listener, false, true, NULL, 0);
+}
+
+int32_t vca_persistent_start(uint64_t session, wire_listener listener,
+                            const uint8_t *path, size_t len) {
+  if (!path || !len || len > sizeof(g.path)) return VCA_ERR_ARG;
+  return start_owner(session, NULL, listener, false, true, path, len);
 }
 
 static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input, size_t size) {
