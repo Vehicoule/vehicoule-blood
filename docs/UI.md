@@ -4,7 +4,9 @@ Make playback or reading the primary action. Show the source and make saving and
 
 ## Art direction under review
 
-Explore immersive artwork with neutral Zinc and Graphite controls and continuous-curvature (G2) corners. The first mobile study is unapproved. Revisit the Flutter design's compact media selector, labeled playback action, wide and narrow discovery covers and grouped recent items. Keep controls legible over light, dark and missing artwork.
+Use the Flutter compact layout as the starting point for the mobile Home study. Keep the media selector, grouped tracks, asymmetric discovery covers and separate circular playback control. Test extending the featured artwork behind the title and fading it into the page. Preserve contrast for the labeled playback action over light, dark and missing artwork.
+
+Keep Zinc and Graphite controls neutral. Test continuous-curvature (G2) corners against the host renderer. The combined design is still under review.
 
 Keep Home, Explore and Library available in Music, Video and Books. Test switching media without losing the current destination or interrupting music when opening a book. The selector placement and palette remain open.
 
