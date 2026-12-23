@@ -24,3 +24,12 @@ The music client is the reference for interaction and failure handling. Video an
 4. **Connect one real stream.** Use the pinned provider contract. Disable the provider during playback, switch to a verified local copy and resume. Repeat with a different video cut and a different book edition to check progress isolation.
 
 Keep platform operations in adapters. The old Pigeon and UniFFI bridges solved communication between Dart, Kotlin and Rust. Blood views can call the application directly. Introduce a host bridge only for a platform capability that needs one.
+
+## Storage experiment for D20
+
+Blood 0.0.19 lists `bsqlite.Database.open_rw`, `exec_params`, `query_params` and `transaction_immediate` in the shipped package signatures. They require filesystem access. Keep the experiment in an adapter outside core and app. The signatures alone establish neither crash recovery nor compatibility with the reference database.
+
+1. In a fresh temporary directory, process A creates a versioned database. Save one favorite, two playlist occurrences and two queue entries for the same recording. Select the second queue entry at 4,000 ms. Save a video position and a reading passage in the same checkpoint. Commit, close and exit.
+2. Process B opens the same file with no shared memory or playback backend. Verify entry identities, order, selected occurrence, positions and paused state. Append a duplicate and ensure its key is fresh. Resolve availability against an empty device catalog. The saved item must still exist.
+3. Repeat with a writer that signals after updating the selection and before updating progress in a transaction. Terminate it at that signal. A fresh reader must recover the previous complete checkpoint. Repeat after commit and expect the new checkpoint. Bound every wait, reap children and clean up the directory on failures.
+4. Test migration from the preceding schema, an unsupported future version and a damaged file. Never silently replace user data with an empty library. Compare indexed lookup and batch import on Android and macOS before choosing a backend.
