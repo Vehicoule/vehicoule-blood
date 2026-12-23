@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'dense', 'migrate', 'upgrade', 'v3', 'garbage', 'truncated', 'zero_bytes', 'zero_version', 'future_payload', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'dense', 'migrate', 'upgrade', 'v3', 'v4', 'garbage', 'truncated', 'zero_bytes', 'zero_version', 'future_payload', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'provider_refs', 'refs_null', 'refs_future', 'refs_conflict', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')
@@ -53,11 +53,20 @@ try {
       run('upgrade_v3')
       run('restore')
     }
+    if (phase === 'v4') {
+      const legacy = readFileSync(db)
+      for (const point of ['deleted_v4', 'interrupted_v4']) {
+        await interrupt(binary, point, db)
+        assert.deepEqual(readFileSync(db), legacy)
+      }
+      run('upgrade_v4')
+      run('restore')
+    }
     if (phase === 'large') { run('reopen'); run('mutate'); run('mutated') }
     if (phase === 'dense') { run('dense_reopen'); run('mutate'); run('dense_mutated') }
     if (phase === 'upgrade') run('upgraded')
     if (phase === 'migrate') run('migrated')
-    if (['restore', 'migrate', 'upgrade', 'v3'].includes(phase)) run('schema')
+    if (['restore', 'migrate', 'upgrade', 'v3', 'v4'].includes(phase)) run('schema')
     console.log(phase + ' library checkpoint passed')
   }
 } finally {

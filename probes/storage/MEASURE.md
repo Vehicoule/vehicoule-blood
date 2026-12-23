@@ -36,7 +36,7 @@ The mutation case includes a full load, one in-memory change, outgoing and exist
 
 ## Dense v4 catalogue
 
-Run `VEHICOULE_DENSE=1 node probes/storage/measure.mjs --runs 5`. The [dense fixture](catalog_scale.blood) adds 2,500 albums, 100 artists, 7,500 occurrences, 2,500 editions, 1,250 films and 10,000 stream associations. Reopen and post-edit verification check the catalogue in separate processes.
+Historical baseline before D62. The [dense fixture](catalog_scale.blood) adds 2,500 albums, 100 artists, 7,500 occurrences, 2,500 editions, 1,250 films and 10,000 stream associations. Reopen and post-edit verification check the catalogue in separate processes.
 
 Five release runs on the same M5 produced a 3,231,744-byte database.
 
@@ -47,6 +47,18 @@ Five release runs on the same M5 produced a 3,231,744-byte database.
 | Load, edit favorite and rewrite | 41.453 | 40.084–46.327 | 59965440 |
 
 The first startup sample took 217 ms. Subtracting that independent startup yields negative values. Use the raw wall measurements above. Coalesce progress writes off the UI thread and remeasure on devices.
+
+## Dense v5 catalogue
+
+Run `VEHICOULE_DENSE=1 node probes/storage/measure.mjs --runs 5`. The current fixture includes four explicit provider bindings and 10,000 opaque media IDs in addition to the v4 content. Reopen and post-edit checks look up every binding in both directions. The script reads the database version using macOS SQLite after the timed operations.
+
+Five release runs on Apple M5 produced a 3,866,624-byte database. Measurements include process launch.
+
+| Operation | Median wall ms | Wall range ms | Maximum RSS bytes |
+| --- | ---: | ---: | ---: |
+| Save | 34.117 | 32.880–47.116 | 50,249,728 |
+| Reopen and verify | 11.648 | 11.222–14.430 | 36,585,472 |
+| Load, edit favorite and rewrite | 47.160 | 45.444–52.195 | 62,537,728 |
 
 ## Limits
 

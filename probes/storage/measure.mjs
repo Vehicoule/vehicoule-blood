@@ -173,6 +173,7 @@ async function main() {
       stdio: ['ignore', 2, 2]
     })
     const runs = []
+    let databaseVersion
     for (let index = 0; index < options.runs; index += 1) {
       const db = join(dir, `run-${index + 1}.db`)
       const startup = await measureProcess(binary, [], options.timeoutMs, 2)
@@ -182,6 +183,12 @@ async function main() {
       const reopenedBytes = statSync(db).size
       const mutate = await measureProcess(binary, ['mutate', db], options.timeoutMs)
       await measureProcess(binary, [dense ? 'dense_mutated' : 'mutated', db], options.timeoutMs)
+      // Inspect the persisted version outside the timing window.
+      const version = Number(output('/usr/bin/sqlite3', ['-readonly', db, 'SELECT version FROM vehicoule_state']))
+      if (!Number.isSafeInteger(version) || version < 1 || (databaseVersion !== undefined && version !== databaseVersion)) {
+        throw new Error('Missing or inconsistent checkpoint version')
+      }
+      databaseVersion = version
       runs.push({
         run: index + 1,
         startup,
@@ -203,7 +210,7 @@ async function main() {
       })
     }
     console.log(JSON.stringify({
-      databaseVersion: 4,
+      databaseVersion,
       dense,
       build: 'release',
       itemCount: 10000,

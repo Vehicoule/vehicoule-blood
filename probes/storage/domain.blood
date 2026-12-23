@@ -85,12 +85,16 @@ priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlit
         "video" => "UPDATE vehicoule_state SET video = 'broken'"
         "streams" => "UPDATE vehicoule_state SET streams = 'broken'"
         "settings" => "UPDATE vehicoule_state SET settings = 'broken'"
+        "provider_refs" => "UPDATE vehicoule_state SET provider_refs = 'broken'"
+        "refs_null" => "UPDATE vehicoule_state SET provider_refs = NULL"
+        "refs_future" => "UPDATE vehicoule_state SET provider_refs = '{\"version\":2,\"providers\":[],\"media\":[]}'"
+        "refs_conflict" => "UPDATE vehicoule_state SET provider_refs = '{\"version\":1,\"providers\":[{\"plugin\":\"org.vehicoule.ytm\",\"provider\":2},{\"plugin\":\"org.vehicoule.ytm\",\"provider\":3}],\"media\":[]}'"
         "future" => "UPDATE vehicoule_state SET version = 99"
         "damaged" => "UPDATE vehicoule_state SET library = 'broken'"
         "history" => "UPDATE vehicoule_state SET history = 'broken'"
         "metadata" => "UPDATE vehicoule_state SET metadata = 'broken'"
         "session" => "UPDATE vehicoule_state SET sessions = 'broken'"
-        "multiple" => "INSERT INTO vehicoule_state SELECT 2,version,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state"
+        "multiple" => "INSERT INTO vehicoule_state SELECT 2,version,library,sessions,metadata,history,music,books,video,streams,settings,provider_refs FROM vehicoule_state"
         "null" => "UPDATE vehicoule_state SET sessions = NULL"
         "text" => "UPDATE vehicoule_state SET version = '1'"
         "real" => "UPDATE vehicoule_state SET version = 1.5"
@@ -101,11 +105,11 @@ priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlit
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
         // Simulate a foreign schema without the application's column constraints.
-        if mode == "multiple" || mode == "null" || mode == "text" {
-            let _ = db.exec("CREATE TABLE staging (id, version, library, sessions, metadata, history, music, books, video, streams, settings)")?
-            let _ = db.exec("INSERT INTO staging SELECT id,version,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state")?
+        if mode == "multiple" || mode == "null" || mode == "text" || mode == "refs_null" {
+            let _ = db.exec("CREATE TABLE staging (id, version, library, sessions, metadata, history, music, books, video, streams, settings, provider_refs)")?
+            let _ = db.exec("INSERT INTO staging SELECT id,version,library,sessions,metadata,history,music,books,video,streams,settings,provider_refs FROM vehicoule_state")?
             let _ = db.exec("DROP TABLE vehicoule_state")?
-            let _ = db.exec("CREATE TABLE vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings)")?
+            let _ = db.exec("CREATE TABLE vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings, provider_refs)")?
             let _ = db.exec("INSERT INTO vehicoule_state SELECT * FROM staging")?
         }
         if mode == "future_payload" {
@@ -145,6 +149,7 @@ priv fn migrate_library(path: str) needs { std.sys.Fs } fails { bsqlite.Error } 
     let edition = vehicoule.Edition { id: 9 }
     if old.library.items().len() != 1 || old.library.items()[0] != .Book(edition) { fail bsqlite.Error.Corrupt }
     if old.library.bookmarks.len() != 0 { fail bsqlite.Error.Corrupt }
+    check_no_new_grants(old.resources)?
     let place: vehicoule.BookmarkLocation = .Page { layout: vehicoule.Layout { edition, id: 8 }, page: 17 }
     if !old.library.bookmarks.add(vehicoule.BookmarkId { id: 7 }, "Map", place) { fail bsqlite.Error.Corrupt }
     storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
@@ -160,6 +165,7 @@ priv fn migrate_metadata(path: str) needs { std.sys.Fs } fails { bsqlite.Error }
         let _ = db.exec("ALTER TABLE legacy RENAME TO vehicoule_state")?
     }
     let old = storage.load(path, 8)?
+    check_no_new_grants(old.resources)?
     if old.history.record(.Album(1), 1) || !old.history.set_recording(false, 2) { fail bsqlite.Error.Corrupt }
     storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
 }

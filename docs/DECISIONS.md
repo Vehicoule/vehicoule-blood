@@ -61,6 +61,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D59 | Add five versioned payloads in checkpoint v4. Restore stream identity and order with all providers disabled until host verification. | File handles, downloads, permissions and correction receipts expire on restart. Older versions upgrade in the same transaction as the replacement row. |
 | D60 | Keep language, theme, region and disabled providers device-local. Defaults for the headless adapter are English, system theme and world region. | Local opt-outs can restrict host permissions. A preference cannot grant access. Revisit locale selection during Flutter integration. |
 | D61 | Use [API v1 fixtures](core/api-v1.md) for Flutter compatibility. Encode u64 as canonical decimal strings and cap these control messages at 4096 bytes. | Preserve precision in Dart JSON. Guard request order per host session and recover via attachment snapshots. The M4 native transport must preserve these semantics. |
+| D62 | Persist explicit provider and media bindings in checkpoint v5. Keep the registry and its bounded codec in core. | Link order and opaque IDs survive together. Legacy stream numbers cannot identify a plugin by themselves. The host must reacquire grants independently. |
 
 ## Under evaluation
 

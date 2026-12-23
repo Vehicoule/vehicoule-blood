@@ -46,6 +46,10 @@ priv fn dense_source(id: u64) -> vehicoule.Source {
     return .Stream { provider, entry: id / 4 }
 }
 
+priv fn dense_plugin_id(p: u64) -> str { "org.vehicoule.dense.${p}" }
+
+priv fn dense_media_id(id: u64) -> str { "m${id}" }
+
 // Album k lists three ordered occurrences: two on disc 1, then one without
 // a disc number. Recordings wrap around the 2,500 recording ids.
 priv fn dense_occurrences(k: u64) -> Vec<vehicoule.TrackOccurrence> {
@@ -127,15 +131,28 @@ priv fn dense_streams(mut c: vehicoule.Catalog) fails { bsqlite.Error } {
     }
 }
 
+// Each of the four stream providers takes an opaque plugin ID, and every
+// mixed item binds an opaque media ID to its stream entry under that plugin.
+priv fn dense_provider_refs(mut refs: vehicoule.ProviderRefs) fails { bsqlite.Error } {
+    for p in 0..4 {
+        refs.bind_provider(dense_plugin_id(p), vehicoule.Provider { id: p }) catch { _ => fail bsqlite.Error.Corrupt }
+    }
+    for id in 0..DENSE_ITEMS {
+        refs.bind_media(dense_plugin_id(id % 4), dense_media_id(id), id / 4) catch { _ => fail bsqlite.Error.Corrupt }
+    }
+}
+
 /// Build the dense catalogue fixture: 2,500 albums with artists and ordered
 /// occurrences, 2,500 editions with chapters and fixed layouts, 1,250 films
-/// owning the 2,500 cuts, and one stream link per mixed item. No I/O.
+/// owning the 2,500 cuts, one stream link per mixed item, and explicit opaque
+/// provider and media refs for every stream source. No I/O.
 pub fn dense_resources() -> storage.Resources fails { bsqlite.Error } {
     let r = storage.Resources.new()
     dense_music(mut r.music)?
     dense_books(mut r.books)?
     dense_video(mut r.video)?
     dense_streams(mut r.streams)?
+    dense_provider_refs(mut r.provider_refs)?
     move r
 }
 
@@ -206,6 +223,19 @@ priv fn check_dense_streams(c: vehicoule.Catalog) fails { bsqlite.Error } {
     }
 }
 
+priv fn check_dense_provider_refs(refs: vehicoule.ProviderRefs) fails { bsqlite.Error } {
+    for p in 0..4 {
+        let provider = vehicoule.Provider { id: p }
+        if refs.provider_for(dense_plugin_id(p)) != .Some(provider) { fail bsqlite.Error.Corrupt }
+        if refs.plugin_for(provider) != .Some(dense_plugin_id(p)) { fail bsqlite.Error.Corrupt }
+    }
+    for id in 0..DENSE_ITEMS {
+        let entry = id / 4
+        if refs.entry_for(dense_plugin_id(id % 4), dense_media_id(id)) != .Some(entry) { fail bsqlite.Error.Corrupt }
+        if refs.media_for(dense_plugin_id(id % 4), entry) != .Some(dense_media_id(id)) { fail bsqlite.Error.Corrupt }
+    }
+}
+
 /// Verify a dense fixture, fresh or restored from a checkpoint, against its
 /// deterministic definition. Linear time, no I/O.
 pub fn check_dense(r: storage.Resources) fails { bsqlite.Error } {
@@ -213,5 +243,6 @@ pub fn check_dense(r: storage.Resources) fails { bsqlite.Error } {
     check_dense_books(r.books)?
     check_dense_video(r.video)?
     check_dense_streams(r.streams)?
+    check_dense_provider_refs(r.provider_refs)?
     if r.settings.encode() != vehicoule.DeviceSettings.new().encode() { fail bsqlite.Error.Corrupt }
 }

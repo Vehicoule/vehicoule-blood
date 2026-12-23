@@ -34,7 +34,8 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
             defer bsqlite.Database.close(move db)
             let rows = db.query("SELECT * FROM vehicoule_state")?
             let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
-            if rows.rows.len() != 1 || rows.columns.len() != 11 || version.as_i64() != .Some(4) { fail bsqlite.Error.Mismatch }
+            if rows.rows.len() != 1 || rows.columns.len() != 12 || version.as_i64() != .Some(5) { fail bsqlite.Error.Mismatch }
+            if rows.columns[11].name != "provider_refs" { fail bsqlite.Error.Mismatch }
         }
         "save" => {
             let state = initial_state()?
@@ -46,14 +47,18 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "large" | "dense" => save_large(path, mode == "dense")?
         "reopen" | "dense_reopen" => restore_large(path, mode == "dense_reopen")?
         "v3" => install_v3(path)?
+        "v4" => install_v4(path)?
         "deleted" | "interrupted" => interrupt_upgrade(path, mode == "deleted")?
+        "deleted_v4" | "interrupted_v4" => interrupt_upgrade_v4(path, mode == "deleted_v4")?
         "upgrade_v3" => upgrade_v3(path)?
+        "upgrade_v4" => upgrade_v4(path)?
         "upgrade" => migrate_metadata(path)?
         "upgraded" => {
             let state = storage.load(path, 9)?
             let expected = initial_state()?
             if state.history.recording() || state.history.next_sequence() != .Some(3) { fail bsqlite.Error.Corrupt }
             if state.metadata.encode() != expected.metadata.encode() || state.sessions.encode() != expected.sessions.encode() || state.library.encode() != expected.library.encode() { fail bsqlite.Error.Corrupt }
+            check_no_new_grants(state.resources)?
         }
         "migrate" => migrate_library(path)?
         "migrated" => {
@@ -64,6 +69,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
             if mark.name != "Map" || mark.location != place { fail bsqlite.Error.Corrupt }
             if state.library.items().len() != 1 || state.library.items()[0] != .Book(edition) { fail bsqlite.Error.Corrupt }
             if state.sessions.encode() != initial_state()?.sessions.encode() { fail bsqlite.Error.Corrupt }
+            check_no_new_grants(state.resources)?
         }
         "first" => {
             let db = bsqlite.Database.open_rw(path)?
@@ -77,7 +83,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
             if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
         }
         "garbage" | "truncated" | "zero_bytes" => check_refusal(path, mode)?
-        "zero_version" | "future_payload" | "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
+        "zero_version" | "future_payload" | "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "provider_refs" | "refs_null" | "refs_future" | "refs_conflict" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

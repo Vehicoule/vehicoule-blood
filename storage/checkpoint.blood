@@ -8,13 +8,14 @@ pub struct Resources {
     pub video: vehicoule.VideoCatalog
     pub streams: vehicoule.Catalog
     pub settings: vehicoule.DeviceSettings
+    pub provider_refs: vehicoule.ProviderRefs = vehicoule.ProviderRefs.new()
 }
 
 pub fn Resources.new() -> Resources {
     Resources {
         music: vehicoule.Music.new(), books: vehicoule.Books.new(),
         video: vehicoule.VideoCatalog.new(), streams: vehicoule.Catalog.for_host(),
-        settings: vehicoule.DeviceSettings.new()
+        settings: vehicoule.DeviceSettings.new(), provider_refs: vehicoule.ProviderRefs.new()
     }
 }
 
@@ -32,9 +33,9 @@ priv fn text(rows: bsqlite.RowSet, col: u64) -> str fails { bsqlite.Error } {
 }
 
 priv fn check_columns(rows: bsqlite.RowSet) fails { bsqlite.Error } {
-    let names = ["id", "version", "library", "sessions", "metadata", "history", "music", "books", "video", "streams", "settings"]
+    let names = ["id", "version", "library", "sessions", "metadata", "history", "music", "books", "video", "streams", "settings", "provider_refs"]
     let n = rows.columns.len()
-    if n != 4 && n != 5 && n != 6 && n != names.len() { fail bsqlite.Error.Corrupt }
+    if n != 4 && n != 5 && n != 6 && n != 11 && n != names.len() { fail bsqlite.Error.Corrupt }
     for i in 0..n {
         if rows.columns[i].name != names[i] { fail bsqlite.Error.Corrupt }
     }
@@ -52,6 +53,7 @@ priv fn decode(rows: bsqlite.RowSet, session: u64) -> Restored fails { bsqlite.E
         2 => 5
         3 => 6
         4 => 11
+        5 => 12
         _ => fail bsqlite.Error.Unsupported
     }
     if rows.columns.len() != expected { fail bsqlite.Error.Corrupt }
@@ -71,13 +73,17 @@ priv fn parse_state(data: [str], session: u64) -> Restored fails { bsqlite.Error
     let history = if data.len() >= 4 {
         vehicoule.History.decode(data[3]) catch { _ => fail bsqlite.Error.Corrupt }
     } else { vehicoule.History.new(0) }
-    let resources = if data.len() == 9 {
+    let resources = if data.len() == 9 || data.len() == 10 {
+        let provider_refs = if data.len() == 10 {
+            vehicoule.ProviderRefs.decode(data[9]) catch { _ => fail bsqlite.Error.Corrupt }
+        } else { vehicoule.ProviderRefs.new() }
         Resources {
             music: vehicoule.Music.decode(data[4]) catch { _ => fail bsqlite.Error.Corrupt },
             books: vehicoule.Books.decode(data[5]) catch { _ => fail bsqlite.Error.Corrupt },
             video: vehicoule.VideoCatalog.decode(data[6]) catch { _ => fail bsqlite.Error.Corrupt },
             streams: vehicoule.Catalog.decode_streams(data[7]) catch { _ => fail bsqlite.Error.Corrupt },
-            settings: vehicoule.DeviceSettings.decode(data[8]) catch { _ => fail bsqlite.Error.Corrupt }
+            settings: vehicoule.DeviceSettings.decode(data[8]) catch { _ => fail bsqlite.Error.Corrupt },
+            provider_refs: move provider_refs
         }
     } else { Resources.new() }
     Restored { resources: move resources, history: move history, library: move library, sessions: move sessions, metadata: move metadata }
@@ -108,9 +114,10 @@ pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bs
 
 /// Validate both versions before replacing a checkpoint in one transaction.
 pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions, metadata: vehicoule.Metadata, history: vehicoule.History, resources: Resources) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let provider_refs = resources.provider_refs.encode() catch { _ => fail bsqlite.Error.Corrupt }
     let data = [library.encode(), sessions.encode(), metadata.encode(), history.encode(),
         resources.music.encode(), resources.books.encode(), resources.video.encode(),
-        resources.streams.encode_streams(), resources.settings.encode()]
+        resources.streams.encode_streams(), resources.settings.encode(), provider_refs]
     let _ = parse_state(data, 0)?
     let values: Vec<bsqlite.OwnedVal> = []
     for payload in data { values.push(bsqlite.OwnedVal.text(payload)) }
@@ -124,19 +131,19 @@ pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions,
         let fresh = schema.rows.is_empty()
         if fresh && exists { fail bsqlite.Error.Corrupt }
         if fresh {
-            let _ = tx.exec("CREATE TABLE vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL, music TEXT NOT NULL, books TEXT NOT NULL, video TEXT NOT NULL, streams TEXT NOT NULL, settings TEXT NOT NULL)")?
+            let _ = tx.exec("CREATE TABLE vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL, music TEXT NOT NULL, books TEXT NOT NULL, video TEXT NOT NULL, streams TEXT NOT NULL, settings TEXT NOT NULL, provider_refs TEXT NOT NULL)")?
         } else { require_checkpoint(mut tx)? }
         let rows = tx.query(READ)?
         if !fresh {
             let _ = decode(rows, 0)?
             let _ = tx.exec("DELETE FROM vehicoule_state")?
         } else { check_columns(rows)? }
-        let columns = ["metadata", "history", "music", "books", "video", "streams", "settings"]
+        let columns = ["metadata", "history", "music", "books", "video", "streams", "settings", "provider_refs"]
         for i in (rows.columns.len() - 4)..columns.len() {
             let name = columns[i]
             let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN ${name} TEXT")?
         }
-        let changed = tx.exec_params("INSERT INTO vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings) VALUES(1,4,?,?,?,?,?,?,?,?,?)", values.view_of())?
+        let changed = tx.exec_params("INSERT INTO vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings, provider_refs) VALUES(1,5,?,?,?,?,?,?,?,?,?,?)", values.view_of())?
         if changed != 1 { fail bsqlite.Error.Corrupt }
     })?
 }

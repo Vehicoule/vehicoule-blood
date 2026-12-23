@@ -1,5 +1,30 @@
 namespace storageprobe
 
+/// Encoded provider refs snapshot, or Corrupt when the snapshot is invalid.
+priv fn refs_encode(refs: vehicoule.ProviderRefs) -> str fails { bsqlite.Error } {
+    refs.encode() catch { _ => fail bsqlite.Error.Corrupt }
+}
+
+/// Fail when any plugin or media binding exists.
+priv fn require_empty_refs(refs: vehicoule.ProviderRefs) fails { bsqlite.Error } {
+    let data = refs_encode(refs)?
+    let empty = refs_encode(vehicoule.ProviderRefs.new())?
+    if data != empty { fail bsqlite.Error.Corrupt }
+}
+
+/// Bind the opaque plugin and media IDs of the fixture stream.
+priv fn bind_fixture_refs(mut refs: vehicoule.ProviderRefs) fails { bsqlite.Error } {
+    refs.bind_provider("org.vehicoule.ytm", vehicoule.Provider { id: 2 }) catch { _ => fail bsqlite.Error.Corrupt }
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 3) catch { _ => fail bsqlite.Error.Corrupt }
+}
+
+/// Fail when a pre-v5 restore invented stream grants or provider refs.
+priv fn check_no_new_grants(r: storage.Resources) fails { bsqlite.Error } {
+    let fresh = storage.Resources.new()
+    if r.streams.encode_streams() != fresh.streams.encode_streams() { fail bsqlite.Error.Corrupt }
+    require_empty_refs(r.provider_refs)?
+}
+
 priv fn resource_fixture() -> storage.Resources fails { bsqlite.Error } {
     let r = storage.Resources.new()
     let artist = vehicoule.Artist { id: 5 }
@@ -25,6 +50,7 @@ priv fn resource_fixture() -> storage.Resources fails { bsqlite.Error } {
     let _ = r.streams.reassign(stream, .Track(vehicoule.Recording { id: 4 }), .Track(song)) catch { _ => fail bsqlite.Error.Corrupt }
     r.streams.link(.Track(song), .Download(1)) catch { _ => fail bsqlite.Error.Corrupt }
     r.streams.link(.Track(song), .File(2)) catch { _ => fail bsqlite.Error.Corrupt }
+    bind_fixture_refs(mut r.provider_refs)?
     r.settings.set_disabled(provider, true)
     r.settings.set_theme(.Graphite)
     if !r.settings.set_language("fr") || !r.settings.set_region("FR") { fail bsqlite.Error.Corrupt }
@@ -32,10 +58,16 @@ priv fn resource_fixture() -> storage.Resources fails { bsqlite.Error } {
 }
 
 priv fn check_resources(mut r: storage.Resources, expected: storage.Resources) fails { bsqlite.Error } {
+    let actual_refs = refs_encode(r.provider_refs)?
+    let expected_refs = refs_encode(expected.provider_refs)?
     if r.music.encode() != expected.music.encode() || r.books.encode() != expected.books.encode() ||
        r.video.encode() != expected.video.encode() || r.streams.encode_streams() != expected.streams.encode_streams() ||
-       r.settings.encode() != expected.settings.encode() { fail bsqlite.Error.Corrupt }
+       r.settings.encode() != expected.settings.encode() || actual_refs != expected_refs { fail bsqlite.Error.Corrupt }
     let provider = vehicoule.Provider { id: 2 }
+    if r.provider_refs.provider_for("org.vehicoule.ytm") != .Some(provider) ||
+       r.provider_refs.plugin_for(provider) != .Some("org.vehicoule.ytm") ||
+       r.provider_refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") != .Some(3) ||
+       r.provider_refs.media_for("org.vehicoule.ytm", 3) != .Some("dQw4w9WgXcQ") { fail bsqlite.Error.Corrupt }
     let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
     if r.streams.resolve(item).is_some() || r.streams.owner(.File(2)).is_some() ||
        r.streams.owner(.Download(1)).is_some() { fail bsqlite.Error.Corrupt }
@@ -72,5 +104,6 @@ priv fn upgrade_v3(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let expected = initial_state()?
     if old.history.encode() != expected.history.encode() || old.resources.settings.encode() != vehicoule.DeviceSettings.new().encode() ||
        old.resources.music.album(12).is_some() { fail bsqlite.Error.Corrupt }
+    check_no_new_grants(old.resources)?
     storage.save(path, old.library, old.sessions, old.metadata, old.history, resource_fixture()?)?
 }
