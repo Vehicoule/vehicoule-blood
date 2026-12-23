@@ -2,7 +2,7 @@ Package {
     name: "storageprobe"
     entry: "storageprobe.main"
     caps: [.Fs, .Env, .Clock, .Stdio]
-    ffi: Ffi { symbols: ["vc_storage_dense_step"] }
+    ffi: Ffi { symbols: ["vc_storage_dense_step", "vc_storage_android_migration_check"] }
     deps: [
         Dep { name: "vehicoule" }
         Dep { name: "app" }

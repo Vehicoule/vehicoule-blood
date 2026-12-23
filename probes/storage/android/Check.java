@@ -17,6 +17,8 @@ public final class Check extends Activity {
 
     private static native int runStep(byte[] path, int step);
 
+    private static native int runMigrationCheck(byte[] dir);
+
     private static native long peakRss();
 
     private static byte[] utf8Path(File file) {
@@ -28,6 +30,33 @@ public final class Check extends Activity {
         new File(db.getAbsolutePath() + "-wal").delete();
         new File(db.getAbsolutePath() + "-shm").delete();
         new File(db.getAbsolutePath() + "-journal").delete();
+    }
+
+    private static void deleteRecursively(File file) {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteRecursively(child);
+        }
+        file.delete();
+    }
+
+    /** Runs the v1/v4 -> v5 migration and corruption refusal suite in a fresh
+     *  temp dir under getFilesDir() and removes every migration DB afterwards. */
+    private String runMigrationSuite() {
+        File dir = new File(getFilesDir(), "migration-check");
+        deleteRecursively(dir);
+        try {
+            if (!dir.mkdirs() && !dir.isDirectory()) {
+                throw new IllegalStateException("migration dir");
+            }
+            int rc = runMigrationCheck(utf8Path(dir));
+            if (rc != 0) throw new IllegalStateException("migration check rc=" + rc);
+            String line = "PASS · Android v1/v4->v5 migration and corruption refusal";
+            Log.i(TAG, line);
+            return line;
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     private static String fmtMs(long nanos) {
@@ -46,7 +75,7 @@ public final class Check extends Activity {
         TextView status = new TextView(this);
         status.setGravity(Gravity.CENTER);
         status.setTextSize(17);
-        status.setText("Running dense v5 storage benchmark…");
+        status.setText("Running storage migration and dense v5 benchmark…");
         setContentView(status);
         new Thread(() -> {
             String result;
@@ -54,6 +83,8 @@ public final class Check extends Activity {
                 long start = System.nanoTime();
                 System.loadLibrary("storagecheck");
                 long loaded = System.nanoTime();
+
+                String migrationLine = runMigrationSuite();
 
                 File persisted = new File(getFilesDir(), "persisted-dense-v5.db");
                 byte[] persistedPath = utf8Path(persisted);
@@ -123,7 +154,8 @@ public final class Check extends Activity {
                 }
 
                 long rss = peakRss();
-                result = "PASS · Dense v5 SQLite (" + RUNS + " runs)\n\n"
+                result = migrationLine + "\n\n"
+                        + "PASS · Dense v5 SQLite (" + RUNS + " runs)\n\n"
                         + "10,000 items · 2,500 tracks · 10,000 bindings\n"
                         + restartLine + "\n\n"
                         + summaryLine("Save", saveNs) + "\n"
