@@ -2,6 +2,12 @@
 
 Make playback or reading the primary action. Show the source and make saving and downloading separate choices. If a stream becomes unavailable, keep the item visible and offer another verified source when available.
 
+## Art direction under review
+
+Compare two mobile home screens with the same content. The expressive design emphasizes shaped controls and selection. The immersive design extends artwork behind the interface. Start from black and white, vary tint and contrast, and test continuous-curvature (G2) corners against the device silhouette.
+
+Keep Home, Explore and Library available in Music, Video and Books. Test switching media without losing the current destination or interrupting music when opening a book. The selector placement and palette remain open.
+
 ## Blood components
 
 The [playback button](../probes/web/frame.blood) shows the interaction pattern. The parent supplies a stable key, localized labels, current state and a typed message. The button emits the message. In the app, the session confirms the resulting state.
