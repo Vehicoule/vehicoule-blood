@@ -12,6 +12,7 @@ pub enum SearchProviderStatus {
     Pending
     Succeeded
     Failed
+    TimedOut
 }
 
 @derive(Copy, Eq)
@@ -31,8 +32,7 @@ priv struct ActiveSearch {
     priv request: SearchRequest
     priv providers: Vec<vehicoule.Provider>
     priv results: Map<vehicoule.Provider, Vec<vehicoule.Item>>
-    priv settled: Set<vehicoule.Provider>
-    priv failed: Set<vehicoule.Provider>
+    priv settled: Map<vehicoule.Provider, SearchProviderStatus>
     priv limit: u64
     priv cancelled: bool
 }
@@ -53,8 +53,7 @@ pub fn SearchCoordinator.new(session: u64) -> SearchCoordinator {
             request: SearchRequest { session, generation: 0 },
             providers: Vec.new(),
             results: Map.new(),
-            settled: Set.new(),
-            failed: Set.new(),
+            settled: Map.new(),
             limit: 0,
             cancelled: false,
         },
@@ -78,8 +77,7 @@ pub fn SearchCoordinator.begin(mut coordinator: SearchCoordinator, providers: [v
         request,
         providers: move ordered,
         results: Map.new(),
-        settled: Set.new(),
-        failed: Set.new(),
+        settled: Map.new(),
         limit,
         cancelled: false,
     }
@@ -112,15 +110,22 @@ pub fn SearchCoordinator.succeed(mut coordinator: SearchCoordinator, request: Se
     if !search_can_answer(coordinator, request, provider) { return false }
     let bounded = search_bounded_items(items, coordinator.active.limit)
     coordinator.active.results.insert(provider, move bounded)
-    let _ = coordinator.active.settled.insert(provider)
+    coordinator.active.settled.insert(provider, .Succeeded)
     true
 }
 
 /// Record a provider failure without inventing a transport error representation.
 pub fn SearchCoordinator.failure(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> bool {
     if !search_can_answer(coordinator, request, provider) { return false }
-    let _ = coordinator.active.failed.insert(provider)
-    let _ = coordinator.active.settled.insert(provider)
+    coordinator.active.settled.insert(provider, .Failed)
+    true
+}
+
+/// The host reports a deadline using the original request and provider.
+/// Like a response, expiry is final only if it wins the race to settle.
+pub fn SearchCoordinator.expire(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> bool {
+    if !search_can_answer(coordinator, request, provider) { return false }
+    coordinator.active.settled.insert(provider, .TimedOut)
     true
 }
 
@@ -144,9 +149,7 @@ pub fn SearchCoordinator.is_complete(coordinator: SearchCoordinator, request: Se
 /// Status remains readable for a cancelled current request until another request supersedes it.
 pub fn SearchCoordinator.status(coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> Option<SearchProviderStatus> {
     if !search_current(coordinator, request) || !coordinator.active.providers.contains(provider) { return .None }
-    if coordinator.active.failed.contains(provider) { return .Some(.Failed) }
-    if coordinator.active.settled.contains(provider) { return .Some(.Succeeded) }
-    .Some(.Pending)
+    .Some(coordinator.active.settled.lookup(provider) ?? .Pending)
 }
 
 /// Return only a complete, non-cancelled current result. Late and partial replies return None.
@@ -161,11 +164,7 @@ pub fn SearchCoordinator.snapshot(coordinator: SearchCoordinator, request: Searc
     if !search_current(coordinator, request) || coordinator.active.cancelled { return .None }
     let providers_out: Vec<SearchProviderResult> = Vec.new()
     for provider in coordinator.active.providers.view_of() {
-        let status: SearchProviderStatus = if coordinator.active.failed.contains(provider) {
-            .Failed
-        } else if coordinator.active.settled.contains(provider) {
-            .Succeeded
-        } else { .Pending }
+        let status = coordinator.active.settled.lookup(provider) ?? SearchProviderStatus.Pending
         providers_out.push(SearchProviderResult { provider, status })
     }
 

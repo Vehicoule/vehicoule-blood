@@ -168,3 +168,74 @@ test "partial search results remain scoped to the current host and disappear on 
     assert fresh.snapshot(request).is_none()
     assert !fresh.failure(request, a)
 }
+
+test "deadline preserves partial results and distinguishes failed and empty providers" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let d = vehicoule.Provider { id: 3 }
+    let e = vehicoule.Provider { id: 4 }
+    for reverse in [true, false] {
+        let .Some(q) = c.begin([a, b, d, e], 2) else { fail NotFound {} }
+        if reverse { assert c.expire(q, a) }
+        assert c.succeed(q, b, [search_track(2), search_track(1)])
+        assert c.failure(q, d)
+        assert c.succeed(q, e, [])
+        if !reverse { assert c.expire(q, a) }
+        let .Some(result) = c.results(q) else { fail NotFound {} }
+        assert search_same_items(result.items, [search_track(2), search_track(1)])
+        assert result.providers[0].status == .TimedOut
+        assert result.providers[1].status == .Succeeded
+        assert result.providers[2].status == .Failed
+        assert result.providers[3].status == .Succeeded
+        assert !c.cancel(q)
+    }
+}
+
+test "first terminal response wins even while the other provider is pending" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(q) = c.begin([a, b], 1) else { fail NotFound {} }
+    assert c.expire(q, a)
+    assert !c.expire(q, a) && !c.succeed(q, a, [search_track(99)]) && !c.failure(q, a)
+    assert c.status(q, a) == .Some(.TimedOut)
+    assert !c.is_complete(q)
+    assert c.succeed(q, b, [search_track(1)])
+    assert !c.expire(q, b)
+    let .Some(result) = c.results(q) else { fail NotFound {} }
+    assert search_same_items(result.items, [search_track(1)])
+}
+
+test "an old timer cannot expire a replacement or cancelled search" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let .Some(old) = c.begin([a], 1) else { fail NotFound {} }
+    let .Some(q) = c.begin([a], 1) else { fail NotFound {} }
+    assert !c.expire(old, a)
+    assert c.status(q, a) == .Some(.Pending)
+    assert c.cancel(q)
+    assert !c.expire(q, a) && c.snapshot(q).is_none()
+}
+
+test "unknown deadlines and rejected duplicate registrations leave the active query alone" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let .Some(empty) = c.begin([], 1) else { fail NotFound {} }
+    assert !c.expire(empty, a)
+    let .Some(q) = c.begin([a], 1) else { fail NotFound {} }
+    assert c.begin([a, a], 1).is_none()
+    assert !c.expire(q, vehicoule.Provider { id: 2 })
+    assert c.expire(q, a)
+}
+
+test "zero result limit preserves deadline status" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(q) = c.begin([a, b], 0) else { fail NotFound {} }
+    assert c.succeed(q, a, [search_track(1)])
+    assert c.expire(q, b)
+    let .Some(result) = c.results(q) else { fail NotFound {} }
+    assert result.items.is_empty() && result.providers[1].status == .TimedOut
+}
