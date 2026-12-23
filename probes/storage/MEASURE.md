@@ -60,6 +60,18 @@ Five release runs on Apple M5 produced a 3,866,624-byte database. Measurements i
 | Reopen and verify | 11.648 | 11.222–14.430 | 36,585,472 |
 | Load, edit favorite and rewrite | 47.160 | 45.444–52.195 | 62,537,728 |
 
+## Dense v5 catalogue on Android 14 emulator, arm64
+
+Build with `sh probes/storage/android.sh`, install `probes/storage/.blood/device/storage.apk` and launch `org.vehicoule.storagecheck` in fresh processes. On 2026-12-23, the release-compiled Blood 0.0.20 `cdylib` and debug-signed APK (`5,620,343` bytes, 16 KiB LOAD segment alignment verified) wrote the same `3,866,624`-byte v5 database on Android 14 arm64. Each launch runs a cross-launch persisted v5 check in app-private storage (Launch 1 saves `persisted-dense-v5.db` and checks schema v5; Launches 2 and 3 reopen, verify all 10,000 items and bidirectional provider bindings, mutate favorite 0, verify restored search binding and grant refusal, and reset for the next launch), followed by five timed fresh-DB save/reopen/mutate/verify cycles.
+
+| Launch | JNI load (ms) | Cross-launch persisted v5 | Save median (range ms) | Reopen median (range ms) | Mutate median (range ms) | Verify median (range ms) | Peak RSS (KiB) |
+| --- | ---: | --- | --- | --- | --- | --- | ---: |
+| 1 (PID 27270) | 0.511 | Saved (`3,866,624` B) | 42.372 (22.988–118.197) | 14.607 (9.983–55.757) | 61.065 (46.081–127.178) | 11.119 (10.962–57.552) | 161,896 |
+| 2 (PID 27451) | 5.757 | Reopen 34.879 ms · Mutate 147.363 ms | 24.412 (21.900–71.270) | 11.255 (9.667–35.255) | 55.590 (42.807–72.106) | 11.096 (10.618–19.976) | 162,116 |
+| 3 (PID 27577) | 7.218 | Reopen 38.412 ms · Mutate 124.106 ms | 24.245 (23.397–84.041) | 10.456 (9.403–43.681) | 48.715 (44.955–144.251) | 12.480 (11.189–22.946) | 162,556 |
+
+Times use `System.nanoTime` on a worker thread and exclude app startup. Peak RSS uses `getrusage(RUSAGE_SELF)` and includes Android, Java and shared mappings. Cold cross-launch rewrites exceeded 120 ms and warm medians remained around 49–61 ms, confirming that full checkpoint rewrites must stay off the UI thread and be coalesced.
+
 ## Limits
 
-The measurements cover one host with synthetic content. They do not establish an Android performance budget or include real media bytes. Recheck on target hardware before setting thresholds.
+The measurements cover Apple Silicon macOS and the Android 14 arm64 emulator with synthetic content. They do not predict physical mobile flash latency or include real media bytes. Recheck on target hardware before setting thresholds.

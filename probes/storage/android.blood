@@ -1,0 +1,43 @@
+namespace storageprobe
+
+// Android JNI entry point for the dense v5 storage benchmark and cross-process
+// restart verification. Steps:
+//   1 = save dense v5 (10,000 mixed items, 2,500 recording details, 10,000 media bindings)
+//   2 = reopen and verify every item, catalogue and bidirectional provider binding
+//   3 = load, clear one favorite and rewrite the full checkpoint transactionally
+//   4 = reopen after edit, verify restored search binding and grant enforcement
+//   5 = verify single-row twelve-column database schema v5
+@export("vc_storage_dense_step")
+pub fn android_dense_step(input: [u8], step: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { run_android_step(path, step) }
+}
+
+priv fn run_android_step(path: str, step: u64) -> i64 needs { std.sys.Fs } {
+    let result = try {
+        match step {
+            1 => save_large(path, true)?
+            2 => restore_large(path, true)?
+            3 => mutate_large(path)?
+            4 => verify_mutation(path, true)?
+            5 => check_schema_v5(path)?
+            _ => fail bsqlite.Error.Corrupt
+        }
+    }
+    match result {
+        .Ok(_) => 0
+        .Err(_) => -2
+    }
+}
+
+priv fn check_schema_v5(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT * FROM vehicoule_state")?
+    let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+    if rows.rows.len() != 1 || rows.columns.len() != 12 || version.as_i64() != .Some(5) {
+        fail bsqlite.Error.Mismatch
+    }
+    if rows.columns[11].name != "provider_refs" { fail bsqlite.Error.Mismatch }
+}
