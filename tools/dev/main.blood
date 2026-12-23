@@ -1,13 +1,15 @@
 namespace dev
 
+priv const TARGETS: [str; 4] = ["dev", "core", "web", "wasm"]
+
 priv const USAGE: str = """
 Usage: ./dev <command> [target] [--json] [--verbose]
-  doctor                 Check Blood, Node and Wasm tools
-  setup                  Verify tools and fetch locked dependencies
-  check [dev|web|wasm]   Check types and lint project sources
-  test  [dev|web|wasm]   Test the CLI, web frames and plugin imports
-  --json                 Emit one JSON result per step
-  --verbose              Include successful command output
+  doctor                     Check Blood, Node and Wasm tools
+  setup                      Verify tools and fetch locked dependencies
+  check [dev|core|web|wasm]  Check types and lint project sources
+  test  [dev|core|web|wasm]  Run native tests and Wasm probes
+  --json                     Emit one JSON result per step
+  --verbose                  Include successful command output
 """
 
 priv struct Request {
@@ -17,16 +19,22 @@ priv struct Request {
     verbose: bool = false
 }
 
+priv fn is_target(arg: str) -> bool {
+    for target in TARGETS {
+        if target == arg { return true }
+    }
+    false
+}
+
 priv fn parse(args: Vec<str>) -> Option<Request> {
     let actions: Vec<str> = ["doctor", "setup", "test", "check"]
-    let targets: Vec<str> = ["dev", "web", "wasm"]
     let r = Request { action: "" }
     for arg in args {
         if arg == "--json" { r.json = true }
         else if arg == "--verbose" { r.verbose = true }
         else if r.action == "" && actions.contains(arg) {
             r.action = arg.clone()
-        } else if (r.action == "check" || r.action == "test") && r.target == "" && targets.contains(arg) {
+        } else if (r.action == "check" || r.action == "test") && r.target == "" && is_target(arg) {
             r.target = arg.clone()
         } else { return .None }
     }
@@ -59,18 +67,25 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
         }
         return steps
     }
-    for target in ["dev", "web", "wasm"] {
+    for target in TARGETS {
         if r.target != "" && target != r.target { continue }
-        let cwd = if target == "dev" { "." } else { "../../probes/$target" }
+        let cwd = match target {
+            "dev" => "."
+            "core" => "../../core"
+            _ => "../../probes/$target"
+        }
         if r.action == "check" {
             steps.push(step("$target.check", cwd, "blood", ["check"]))
             let files: Vec<str> = if target == "web" { ["lint", "frame.blood"] } else { ["lint"] }
             steps.push(step("$target.lint", cwd, "blood", move files))
+            if target == "core" {
+                steps.push(step("core.api", cwd, "blood", ["map", "--sig"]))
+            }
         } else {
             if target != "wasm" {
                 steps.push(step("$target.native", cwd, "blood", ["test"]))
             }
-            if target != "dev" {
+            if target == "web" || target == "wasm" {
                 steps.push(step("$target.wasm", cwd, "node", ["check.mjs"]))
             }
         }
@@ -84,6 +99,17 @@ priv struct Report {
     ok: bool
     detail: str
     retry: str
+}
+
+// Package caps constrain the root that provides services. Check the library API too.
+priv fn api_problem(signatures: str) -> str {
+    if !signatures.contains("pub fn ") { return "No public core functions found" }
+    for line in signatures.lines() {
+        if line.contains("std.sys.") || line.contains("std.os.") {
+            return "Keep host services in adapters. Found ${line.trim()}"
+        }
+    }
+    ""
 }
 
 priv fn version_problem(name: str, version: str) -> str {
@@ -108,9 +134,13 @@ priv fn execute(s: Step, r: Request) -> Report needs { std.sys.Process } {
         err => return Report { step: s.name.clone(), ok: false, detail: "${s.cmd.program} $err", retry: move retry }
     }
     let log = "${result.stdout}\n${result.stderr}".trim()
-    let problem = if result.status is .Code(0) { version_problem(s.name, log) } else { "" }
+    let problem = if !(result.status is .Code(0)) { "" }
+    else if s.name == "core.api" { api_problem(result.stdout) }
+    else { version_problem(s.name, log) }
     let ok = result.status is .Code(0) && !result.timed_out && problem == ""
-    let detail = if !ok {
+    let detail = if s.name == "core.api" && problem != "" && !r.verbose {
+        problem.clone()
+    } else if !ok {
         if problem != "" { "$problem\n$log" } else { "${result.status}\n$log" }
     } else if r.verbose { log.clone() }
     else if !s.name.contains(".") { log.lines().get_cloned(0) ?? "" }
@@ -180,4 +210,28 @@ test "web runs native and Wasm while the provider only runs in Wasm" {
         assert guest.len() == 1
         assert guest[0].name == "wasm.wasm"
     }
+}
+
+test "core runs natively in both focused and full plans" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "core"]) else { fail NotFound {} }
+        let focused = plan(r)
+        assert focused.len() == 1
+        assert focused[0].name == "core.native"
+        let all = plan(Request { action: "test" })
+        assert all.len() == 5
+        assert all[1].name == focused[0].name
+        let checks = plan(Request { action: "check", target: "core" })
+        assert checks.len() == 3
+        assert checks[0].name == "core.check"
+        assert checks[1].name == "core.lint"
+        assert checks[2].name == "core.api"
+    }
+}
+
+test "core API rejects host services and missing signatures" {
+    assert api_problem("pub fn track() -> u64") == ""
+    assert api_problem("pub fn read() needs { std.sys.Fs }") != ""
+    assert api_problem("pub fn open() -> std.os.Fd") != ""
+    assert api_problem("") != ""
 }

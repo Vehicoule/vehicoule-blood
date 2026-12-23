@@ -1,0 +1,67 @@
+namespace vehicoule
+
+// Scan the complete link history in two passes, independently of the catalog indexes.
+priv struct Model {
+    links: Vec<(Item, Source)>
+    enabled: Set<Provider>
+}
+
+priv fn Model.link(mut model: Model, item: Item, source: Source) -> bool {
+    for pair in model.links {
+        if pair.1 == source { return pair.0 == item }
+    }
+    model.links.push((item, source))
+    true
+}
+
+priv fn Model.resolve(model: Model, item: Item) -> Option<Source> {
+    for pair in model.links {
+        if pair.0 == item && pair.1 is .Download(_) { return .Some(pair.1) }
+    }
+    for pair in model.links {
+        if pair.0 != item { continue }
+        if pair.1 is .Stream { provider, .. } && !model.enabled.contains(provider) { continue }
+        return .Some(pair.1)
+    }
+    .None
+}
+
+test "catalog matches a flat list of links after each operation" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let catalog = Catalog.new()
+    let model = Model { links: [], enabled: Set.new() }
+    let providers = [Provider { id: 1 }, Provider { id: 2 }]
+    let items: [Item; 3] = [.Track(Recording { id: 1 }), .Album(7), .Book(Edition { id: 3 })]
+    let sources: [Source; 6] = [
+        .Stream { provider: providers[0], entry: 10 },
+        .Stream { provider: providers[1], entry: 10 },
+        .File(30), .File(31), .Download(40), .Download(41)
+    ]
+    for _ in 0..50 {
+        let item = items[rng.below(items.len())]
+        let source = sources[rng.below(sources.len())]
+        match rng.below(4) {
+            0 => {
+                catalog.unlink(source)
+                model.links.retain { pair => pair.1 != source }
+            }
+            1 => {
+                let provider = providers[rng.below(providers.len())]
+                let enable = rng.below(2) == 0
+                catalog.set_enabled(provider, enable)
+                if enable { let _ = model.enabled.insert(provider) }
+                else { let _ = model.enabled.remove(provider) }
+            }
+            _ => {
+                let expected = model.link(item, source)
+                let result = try catalog.link(item, source)
+                assert result.is_ok() == expected
+                let repeated = try catalog.link(item, source)
+                assert repeated.is_ok() == expected
+            }
+        }
+        for candidate in items {
+            assert catalog.resolve(candidate) == model.resolve(candidate)
+        }
+    }
+}

@@ -1,0 +1,34 @@
+namespace vehicoule
+
+@derive(Copy, Eq, Hash)
+pub struct Playlist { pub id: u64 }
+
+pub struct Library {
+    priv saved: Set<Item>
+    priv favorites: Set<Item>
+    priv playlists: Map<Playlist, Vec<Recording>>
+}
+
+pub fn Library.new() -> Library {
+    Library { saved: Set.new(), favorites: Set.new(), playlists: Map.new() }
+}
+
+pub fn Library.save(mut lib: Library, item: Item) -> bool { lib.saved.insert(item) }
+
+pub fn Library.items(lib: Library) -> [Item] { lib.saved.items_view() }
+
+pub fn Library.set_favorite(mut lib: Library, item: Item, favorite: bool) {
+    if favorite { let _ = lib.favorites.insert(item) }
+    else { let _ = lib.favorites.remove(item) }
+}
+
+pub fn Library.is_favorite(lib: Library, item: Item) -> bool { lib.favorites.contains(item) }
+
+pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) {
+    lib.playlists.push_entry(playlist, track)
+}
+
+pub fn Library.tracks(lib: Library, playlist: Playlist) -> Option<[Recording]> from { lib } {
+    let .Some(tracks) = lib.playlists.get_view(playlist) else { return .None }
+    .Some(tracks.view_of())
+}

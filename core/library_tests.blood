@@ -1,0 +1,20 @@
+namespace vehicoule
+
+test "saving is idempotent and playlist order preserves duplicates" {
+    let library = Library.new()
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let playlist = Playlist { id: 1 }
+    assert library.save(.Track(a))
+    assert !library.save(.Track(a))
+    assert library.save(.Album(1))
+    assert library.items().len() == 2
+    library.append(playlist, a)
+    library.append(playlist, b)
+    library.append(playlist, a)
+    let .Some(tracks) = library.tracks(playlist) else { fail NotFound {} }
+    assert tracks.len() == 3
+    assert tracks[1] == b
+    assert tracks[2] == a
+    assert library.tracks(Playlist { id: 2 }).is_none()
+}

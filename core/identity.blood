@@ -1,0 +1,19 @@
+namespace vehicoule
+
+// Local fixtures supply these canonical IDs. No provider, path or title is an ID.
+@derive(Copy, Eq, Hash)
+pub struct Recording { pub id: u64 }
+
+@derive(Copy, Eq, Hash)
+pub struct Cut { pub id: u64 }
+
+@derive(Copy, Eq, Hash)
+pub struct Edition { pub id: u64 }
+
+@derive(Copy, Eq, Hash)
+pub enum Item {
+    Track { recording: Recording }
+    Album { id: u64 }
+    Video { cut: Cut }
+    Book { edition: Edition }
+}

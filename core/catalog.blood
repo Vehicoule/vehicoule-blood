@@ -1,0 +1,63 @@
+namespace vehicoule
+
+@derive(Copy, Eq, Hash)
+pub struct Provider { pub id: u64 }
+
+// Keys are device-local. The host resolves them to revocable access handles.
+@derive(Copy, Eq, Hash)
+pub enum Source {
+    Stream { provider: Provider, entry: u64 }
+    File { id: u64 }
+    Download { id: u64 }
+}
+
+@derive(Copy)
+pub struct SourceConflict { pub existing: Item }
+
+pub struct Catalog {
+    priv owners: Map<Source, Item>
+    priv sources: Map<Item, Vec<Source>>
+    priv enabled: Set<Provider>
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog { owners: Map.new(), sources: Map.new(), enabled: Set.new() }
+}
+
+/// The caller must establish equivalence before linking a source.
+pub fn Catalog.link(mut c: Catalog, item: Item, source: Source) fails { SourceConflict } {
+    if c.owners.lookup(source) is .Some(existing) {
+        if existing != item { fail SourceConflict { existing } }
+        return
+    }
+    c.owners.insert(source, item)
+    c.sources.push_entry(item, source)
+}
+
+pub fn Catalog.unlink(mut c: Catalog, source: Source) {
+    let .Some(item) = c.owners.remove(source) else { return }
+    let .Some(sources) = c.sources.remove(item) else { return }
+    sources.retain { s => s != source }
+    if !sources.is_empty() { c.sources.insert(item, move sources) }
+}
+
+pub fn Catalog.set_enabled(mut c: Catalog, provider: Provider, enabled: bool) {
+    if enabled { let _ = c.enabled.insert(provider) }
+    else { let _ = c.enabled.remove(provider) }
+}
+
+/// Prefer an explicit download. Otherwise preserve link order among usable sources.
+pub fn Catalog.resolve(c: Catalog, item: Item) -> Option<Source> {
+    let .Some(sources) = c.sources.get_view(item) else { return .None }
+    let first: Option<Source> = .None
+    for source in sources.view_of() {
+        match source {
+            .Download(_) => return .Some(source)
+            .Stream { provider, entry: _ } if !c.enabled.contains(provider) => continue
+            .Stream { .. } | .File(_) => {
+                if first.is_none() { first = .Some(source) }
+            }
+        }
+    }
+    first
+}
