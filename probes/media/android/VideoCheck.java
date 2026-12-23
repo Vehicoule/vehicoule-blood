@@ -12,8 +12,6 @@ import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.os.Bundle;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
@@ -45,9 +43,6 @@ public final class VideoCheck {
     private static final int MAX_CAPABILITY_VALUES = 64;
     private static final int MAX_IMAGE_PLANES = 4;
     private static final int MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-    private static final int MAX_FILE_BYTES = 8 * 1024 * 1024;
-    private static final int COPY_BUFFER_BYTES = 16 * 1024;
-    private static final int MAX_COPY_STEPS = MAX_FILE_BYTES / COPY_BUFFER_BYTES + 2;
 
     private static final String[] MIME_TYPES = {
         "video/avc", "video/hevc", "video/mp4v-es"
@@ -88,8 +83,9 @@ public final class VideoCheck {
         File original = new File(dir, "original.mp4");
         File offline = new File(dir, "offline.mp4");
         Fixture fixture = encode(original);
-        Check.checkpoint(dir, 2, (int) (SEEK_US / 1000));
-        copyFile(original, offline);
+        Check.seek(dir, 2, (int) (SEEK_US / 1000), target ->
+                (int) (decodeOffline(original, fixture.mime, target * 1000L) / 1000));
+        OfflineCopy.publishFixture(original, offline);
         if (!original.delete() || original.exists()) {
             throw failure("could not delete original " + original);
         }
@@ -358,7 +354,7 @@ public final class VideoCheck {
         }
     }
 
-    private static void decodeOffline(File file, String mime, long seekUs) throws Exception {
+    private static long decodeOffline(File file, String mime, long seekUs) throws Exception {
         boolean seek = seekUs > 0;
         List<DecoderCandidate> candidates = decoderCandidates(mime);
         if (candidates.isEmpty()) {
@@ -370,8 +366,7 @@ public final class VideoCheck {
             if (attempts >= MAX_DECODER_ATTEMPTS) break;
             attempts++;
             try {
-                decodeOnce(file, mime, candidate, seekUs);
-                return;
+                return decodeOnce(file, mime, candidate, seekUs);
             } catch (Exception error) {
                 if (error instanceof InterruptedIOException) throw error;
                 appendFailure(failures, decoderLabel(candidate) + (seek ? " seek" : " full"), error);
@@ -380,8 +375,9 @@ public final class VideoCheck {
         throw failure((seek ? "seek" : "full") + " decode of offline copy failed; " + failures);
     }
 
-    private static void decodeOnce(File file, String mime, DecoderCandidate candidate, long seekUs)
+    private static long decodeOnce(File file, String mime, DecoderCandidate candidate, long seekUs)
             throws Exception {
+        long landed = -1;
         boolean seek = seekUs > 0;
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec decoder = null;
@@ -518,6 +514,7 @@ public final class VideoCheck {
                                 if (image != null) image.close();
                             }
                         }
+                        if (landed < 0 && info.presentationTimeUs >= seekUs) landed = info.presentationTimeUs;
                         state.seen[frame] = true;
                         state.frames++;
                         state.previousPts = info.presentationTimeUs;
@@ -534,9 +531,11 @@ public final class VideoCheck {
                     throw failure((seek ? "seek" : "full") + " decode omitted frame " + frame);
                 }
             }
+            if (landed != seekUs) throw failure("incorrect landing " + landed);
             if (!seek && state.frames != FRAME_COUNT) {
                 throw failure("full decode returned " + state.frames + " frames");
             }
+            return landed;
         } finally {
             if (decoderStarted && decoder != null) {
                 try { decoder.stop(); } catch (RuntimeException ignored) {}
@@ -796,30 +795,6 @@ public final class VideoCheck {
         return format.containsKey(key) ? format.getInteger(key) : fallback;
     }
 
-    private static void copyFile(File source, File target) throws IOException {
-        long length = source.length();
-        if (length <= 0 || length > MAX_FILE_BYTES) {
-            throw failure("generated video has invalid size " + length);
-        }
-        if (target.exists()) throw failure("offline target already exists " + target);
-        try (FileInputStream input = new FileInputStream(source);
-                FileOutputStream output = new FileOutputStream(target)) {
-            byte[] buffer = new byte[COPY_BUFFER_BYTES];
-            long remaining = length;
-            for (int step = 0; remaining > 0; step++) {
-                if (step >= MAX_COPY_STEPS) throw failure("file copy exceeded its bound");
-                int wanted = (int) Math.min((long) buffer.length, remaining);
-                int count = input.read(buffer, 0, wanted);
-                if (count < 0) throw failure("generated video ended during copy");
-                if (count == 0) continue;
-                output.write(buffer, 0, count);
-                remaining -= count;
-            }
-            if (input.read() != -1) throw failure("generated video grew during copy");
-            output.getFD().sync();
-        }
-        if (target.length() != length) throw failure("offline copy length differs from original");
-    }
 
     private static void deleteIfExists(File file) throws IOException {
         if (file.exists() && !file.delete()) throw failure("cannot remove generated file " + file);

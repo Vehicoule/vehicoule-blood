@@ -8,3 +8,9 @@
 4. Revocation removes a published link. The [application tests](../../app/availability_tests.blood) verify fallback to an enabled stream. Cancellation or failure before publication never creates a playable source.
 
 This model performs no network, disk or integrity operations. The adapter still owns transfer cancellation, resumption validators, cleanup, storage quotas, durable recovery and access checks. A revoked job may start again only after the host obtains fresh access.
+
+## Android media diagnostic
+
+[OfflineCopy](../../probes/media/android/OfflineCopy.java) takes its expected length and SHA-256 from a generated local original. It writes a private temporary file in 64 KiB chunks, syncs it, reads it back and verifies the digest. The final authorization check precedes [exclusive rename](../../probes/media/android/check.c) with `RENAME_NOREPLACE` on API 30+. A concurrent publisher keeps its file. There is no overwrite fallback.
+
+The diagnostic covers empty and multi-chunk files, truncated and oversized input, wrong digests, revocation before, during and after transfer, and a competing writer. The audio, video, text and PDF checks all reopen verified copies after deleting their originals. Authorization is a controlled predicate. Network transfer, grant races after the final check, crash durability of the directory entry and integration with the Blood job state machine remain open.

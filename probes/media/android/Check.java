@@ -11,6 +11,32 @@ import java.nio.file.Files;
 public final class Check extends Activity {
     private static native long restore(byte[] path, int kind, long value);
 
+    interface Decoder {
+        int seek(int targetMs) throws Exception;
+    }
+
+    private static native boolean decodeSeek(byte[] path, int kind, int targetMs, Decoder decoder)
+            throws Exception;
+
+    static void seek(File dir, int kind, int targetMs, Decoder decoder) throws Exception {
+        File db = new File(dir, "resume-" + kind + ".db");
+        byte[] path = db.getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (!decodeSeek(path, kind, targetMs, decoder)) throw new AssertionError("Seek failed " + kind);
+    }
+
+    private static void interruption(File dir) throws Exception {
+        IOException interrupted = new IOException("decoder interrupted");
+        try {
+            seek(dir, 1, 900, target -> { throw interrupted; });
+            throw new AssertionError("Missing decoder exception");
+        } catch (IOException error) {
+            if (error != interrupted) throw error;
+        }
+        if (new File(dir, "resume-1.db").exists()) throw new AssertionError("Unconfirmed seek saved");
+        seek(dir, 1, 900, target -> target - 3);
+        if (resume(dir, 1) != 897) throw new AssertionError("Saved target instead of actual");
+    }
+
     static int checkpoint(File dir, int kind, int value) {
         File db = new File(dir, "resume-" + kind + ".db");
         byte[] path = db.getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -54,7 +80,9 @@ public final class Check extends Activity {
         setContentView(status);
         new Thread(() -> {
             System.loadLibrary("mediacheck");
-            String result = check("UTF-8 passage and PDF", BookCheck::run)
+            String result = check("Verified offline copies", OfflineCopy::run)
+                    + "\n" + check("Interrupted seek", Check::interruption)
+                    + "\n" + check("UTF-8 passage and PDF", BookCheck::run)
                     + "\n" + check("Stereo PCM at 800 ms", AudioCheck::run)
                     + "\n" + check("Video at 1000 ms", VideoCheck::run);
             runOnUiThread(() -> status.setText(result));

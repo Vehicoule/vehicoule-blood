@@ -4,13 +4,10 @@ import android.media.AudioFormat;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -60,7 +57,7 @@ public final class AudioCheck {
         File absent = new File(dir, "absent.wav");
 
         writeFixture(primary);
-        copyFile(primary, copy);
+        OfflineCopy.publishFixture(primary, copy);
 
         // Full decode: every frame matches the fixture and the stream ends
         // exactly at the last frame, pinning both data bounds.
@@ -77,19 +74,21 @@ public final class AudioCheck {
             int head = sought.decodeFrames(10000);
             // The codec delivers whole buffers. The prefix must end before the seek target.
             require(head >= 10000 && head < SEEK_FRAME, "unexpected decoded prefix " + head);
-            sought.seekToFrame(SEEK_FRAME);
-            int tail = sought.decodeToEnd();
-            int landed = sought.startFrame();
-            require(landed >= 0, "seek to 800 ms decoded no frames");
-            require(landed == SEEK_FRAME,
-                    "seek to 800 ms landed at frame " + landed + ", expected " + SEEK_FRAME);
-            require(tail == FRAMES - landed,
-                    "decode after seek yielded " + tail + " frames, expected " + (FRAMES - landed));
+            Check.seek(dir, 1, 800, target -> {
+                sought.seekToFrame(target * RATE / 1000);
+                int tail = sought.decodeToEnd();
+                int landed = sought.startFrame();
+                require(landed >= 0, "seek to 800 ms decoded no frames");
+                require(landed == SEEK_FRAME,
+                        "seek to 800 ms landed at frame " + landed + ", expected " + SEEK_FRAME);
+                require(tail == FRAMES - landed,
+                        "decode after seek yielded " + tail + " frames, expected " + (FRAMES - landed));
+                return landed * 1000 / RATE;
+            });
         }
 
         // Source loss: the original is deleted and must refuse to open; the
         // copy resumes at 800 ms and decodes the remainder exactly.
-        Check.checkpoint(dir, 1, 800);
         if (!primary.delete()) {
             throw new Exception("could not delete " + primary);
         }
@@ -236,19 +235,6 @@ public final class AudioCheck {
         }
     }
 
-    private static void copyFile(File from, File to) throws Exception {
-        try (InputStream in = new BufferedInputStream(new FileInputStream(from));
-                OutputStream out = new BufferedOutputStream(new FileOutputStream(to))) {
-            byte[] buffer = new byte[65536];
-            for (int n; (n = in.read(buffer)) >= 0; ) {
-                out.write(buffer, 0, n);
-            }
-        }
-        if (from.length() != to.length()) {
-            throw new Exception("copy " + to.getName() + " has " + to.length()
-                    + " bytes, expected " + from.length());
-        }
-    }
 
     private static void requireFormat(MediaFormat format, String key, int expected, String name)
             throws Exception {

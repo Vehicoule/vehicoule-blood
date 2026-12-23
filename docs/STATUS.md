@@ -80,7 +80,9 @@ The same driver activates YTM 0.4.1 for search and resolution. A round-tripped e
 
 ### Android offline media
 
-Build with `sh probes/media/android.sh` using the Android SDK, NDK and debug keystore listed below. Install `probes/media/.blood/device/media.apk` and launch `org.vehicoule.mediacheck`. On the Android 14 arm64 emulator, [BookCheck](../probes/media/android/BookCheck.java) saved the UTF-8 byte offset and PDF page through [Blood](../probes/media/android.blood) before deleting the original files. New sessions restored the coordinates from separate SQLite v5 databases. StaticLayout recovered the passage at two widths and PdfRenderer reproduced the original page pixels from the copy. The test uses generated files and reopens the databases within one process. It does not exercise a remote book provider or the Flutter reader.
+The media diagnostic requires Android API 30 or later for exclusive rename. Other APKs keep their existing minimum. Build with `sh probes/media/android.sh` using the Android SDK, NDK and debug keystore listed below. Install `probes/media/.blood/device/media.apk` and launch `org.vehicoule.mediacheck`. On the Android 14 arm64 emulator, [BookCheck](../probes/media/android/BookCheck.java) saved the UTF-8 byte offset and PDF page through [Blood](../probes/media/android.blood) before deleting the original files. New sessions restored the coordinates from separate SQLite v5 databases. StaticLayout recovered the passage at two widths and PdfRenderer reproduced the original page pixels from the copy. The test uses generated files and reopens the databases within one process. It does not exercise a remote book provider or the Flutter reader.
+
+All five checks passed on two launches on Android 14. [Offline publication](core/downloads.md#android-media-diagnostic) verifies every generated copy before the decoder or reader reopens it. The [JNI worker](../probes/media/android/check.c) keeps one Blood seek pending through a synchronous decoder callback. Audio confirms the first decoded PCM frame and video confirms the first validated presentation timestamp at or after the target. Blood rejects late samples and pauses before saving. A separate controlled interruption throws before confirmation, leaves no database and releases the handle. A subsequent request for 900 ms confirms and restores 897 ms.
 
 The same APK passed [audio recovery](../probes/media/android/AudioCheck.java) on two launches. MediaExtractor and MediaCodec decoded a two-second stereo WAV at 44.1 kHz. After deleting the original, a new Blood session restored 800 ms from SQLite. The copy started at frame 35,280 and every remaining sample matched the generated signal within two PCM units. The probe checks decoding without sending sound to an output device.
 
@@ -102,7 +104,7 @@ The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-maco
 
 ## Next
 
-1. Connect the verified local media paths to playback controls and test interruption and recovery during playback. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
+1. Exercise local discovery and source resolution for video and books. Connect decoder callbacks to real-time playback controls and platform interruptions. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

@@ -85,7 +85,7 @@ public final class BookCheck {
         String original = book.get(0);
         int start = original.indexOf(ANCHOR_MARKER);
         Check.checkpoint(dir, 3, original.substring(0, start).getBytes(StandardCharsets.UTF_8).length);
-        copy(primary, backup);
+        OfflineCopy.publishFixture(primary, backup);
         if (!primary.delete() || primary.exists()) {
             throw new Exception("BookCheck: cannot delete the original book.txt");
         }
@@ -197,7 +197,7 @@ public final class BookCheck {
         writePdf(pdfPrimary, expectedPages);
         Bitmap baseline = renderPage(pdfPrimary, 1);
         Check.checkpoint(dir, 4, 1);
-        copy(pdfPrimary, pdfBackup);
+        OfflineCopy.publishFixture(pdfPrimary, pdfBackup);
         if (!pdfPrimary.delete() || pdfPrimary.exists()) {
             throw new Exception("BookCheck: cannot delete the original book.pdf");
         }
@@ -588,7 +588,4 @@ public final class BookCheck {
         }
     }
 
-    private static void copy(File from, File to) throws IOException {
-        write(to, read(from));
-    }
 }

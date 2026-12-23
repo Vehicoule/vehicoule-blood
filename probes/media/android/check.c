@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <jni.h>
 #include "media.h"
 
@@ -13,4 +14,55 @@ JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_Check_restore(
     int trap = blood_last_trap_code();
     blood_thread_leave();
     return trap == 0 ? (jlong)result : 0;
+}
+
+// App-private paths use standard UTF-8 bytes from Java. Never fall back to
+// rename(), which could replace a concurrent winner.
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+
+static int copy_path(JNIEnv *env, jbyteArray src, char *out, size_t capacity) {
+    jsize n = (*env)->GetArrayLength(env, src);
+    if (n <= 0 || (size_t)n >= capacity) return 0;
+    (*env)->GetByteArrayRegion(env, src, 0, n, (jbyte *)out);
+    if ((*env)->ExceptionCheck(env) || memchr(out, 0, n)) return 0;
+    out[n] = 0;
+    return 1;
+}
+
+JNIEXPORT jint JNICALL Java_org_vehicoule_mediacheck_OfflineCopy_publishExclusive(
+        JNIEnv *env, jclass type, jbyteArray source, jbyteArray target) {
+    (void)type;
+    char from[4096], to[4096];
+    if (!copy_path(env, source, from, sizeof(from)) ||
+        !copy_path(env, target, to, sizeof(to))) return EINVAL;
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    return errno;
+}
+
+// Keep the Blood arena attached until the Java decoder has returned. An
+// exception leaves the checkpoint untouched and propagates after cleanup.
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_Check_decodeSeek(
+        JNIEnv *env, jclass type, jbyteArray path, jint kind, jint target, jobject decoder) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || target <= 0 || !decoder) return JNI_FALSE;
+    jclass cls = (*env)->GetObjectClass(env, decoder);
+    if (!cls) return JNI_FALSE;
+    jmethodID seek = (*env)->GetMethodID(env, cls, "seek", "(I)I");
+    if (!seek || blood_thread_enter() != 0) return JNI_FALSE;
+    uint64_t handle = vc_seek_begin(kind, target);
+    int ok = 0;
+    if (handle && !blood_last_trap_code()) {
+        jint actual = (*env)->CallIntMethod(env, decoder, seek, target);
+        if (!(*env)->ExceptionCheck(env) && actual > 0) {
+            ok = vc_seek_finish(handle, (const uint8_t *)db, strlen(db), actual)
+                && !blood_last_trap_code();
+        }
+    }
+    if (handle && (!vc_seek_close(handle) || blood_last_trap_code())) ok = 0;
+    blood_thread_leave();
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
