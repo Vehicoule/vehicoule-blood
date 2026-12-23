@@ -1,0 +1,543 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'wire.dart';
+
+/// Sends one encoded v1 command and returns the raw response lines produced
+/// for that request: exactly one reply (a result or an error envelope)
+/// alongside zero or more events.
+///
+/// The transport is injected so the client stays pure Dart and reproducible
+/// against a controlled fake. Lines may arrive late; the client drops lines
+/// for requests that were retired or timed out.
+typedef BridgeExchange = Future<List<String>> Function(String command);
+
+const Duration _defaultTimeout = Duration(seconds: 10);
+
+final BigInt _maxU64 = BigInt.parse('18446744073709551615');
+
+const Set<String> _itemKinds = <String>{'track', 'album', 'video', 'book'};
+
+/// Base class for every failure reported by [BridgeClient].
+class BridgeException implements Exception {
+  BridgeException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => '$runtimeType: $message';
+}
+
+/// The host sent a malformed or uncorrelated response line.
+class BridgeProtocolException extends BridgeException {
+  BridgeProtocolException(super.message);
+}
+
+/// The host refused a request, e.g. `stale_client`. Re-attach and retry.
+class BridgeRefusedException extends BridgeException {
+  BridgeRefusedException(this.refusal) : super('request refused: $refusal');
+
+  final String refusal;
+}
+
+/// The host failed a request, e.g. `not_running`.
+class BridgeFailedException extends BridgeException {
+  BridgeFailedException(this.code) : super('request failed: $code');
+
+  final String code;
+}
+
+/// The host answered a protocol-level `error` envelope.
+class BridgeErrorException extends BridgeException {
+  BridgeErrorException(this.code, this.id)
+    : super('protocol error $code (request $id)');
+
+  final String code;
+
+  /// The request id carried by the error, null when unrecoverable.
+  final String? id;
+}
+
+/// The injected transport itself failed.
+class BridgeTransportException extends BridgeException {
+  BridgeTransportException(this.cause) : super('transport failed: $cause');
+
+  final Object cause;
+}
+
+/// A pending request was retired by [BridgeClient.reconnect] or
+/// [BridgeClient.detach]. Its late response is dropped, never delivered.
+class BridgeRetiredException extends BridgeException {
+  BridgeRetiredException(super.message);
+}
+
+/// A library item identity as carried on the wire.
+class ItemRef {
+  ItemRef(this.kind, this.id) {
+    if (!_itemKinds.contains(kind)) {
+      throw ArgumentError.value(kind, 'kind', 'unsupported item kind');
+    }
+    _validateU64(id, 'id');
+  }
+
+  /// One of `track`, `album`, `video` or `book`.
+  final String kind;
+
+  /// Canonical unsigned 64-bit decimal string.
+  final String id;
+
+  @override
+  String toString() => '$kind:$id';
+}
+
+/// A playback load identity.
+class LoadRef {
+  LoadRef(this.session, this.serial) {
+    _validateU64(session, 'session');
+    _validateU64(serial, 'serial');
+  }
+
+  final String session;
+  final String serial;
+}
+
+/// Active playback reported by an attach snapshot.
+class ActivePlayback {
+  ActivePlayback(this.load, this.positionMs) {
+    _validateU64(positionMs, 'positionMs');
+  }
+
+  final LoadRef load;
+  final String positionMs;
+}
+
+/// Snapshot returned by a successful attach.
+class AttachSnapshot {
+  AttachSnapshot({
+    required this.session,
+    required this.generation,
+    required this.active,
+    required this.playing,
+    required this.favorite,
+  });
+
+  /// The attached client session, equal to the connection session.
+  final String session;
+
+  /// The attached client generation; later client-scoped commands carry it.
+  final String generation;
+
+  final ActivePlayback? active;
+  final ItemRef? playing;
+  final bool favorite;
+}
+
+/// Outcome of a `favorite.set` request.
+class FavoriteResult {
+  const FavoriteResult({required this.changed, this.item});
+
+  /// Whether the favorite flag actually changed.
+  final bool changed;
+
+  /// The changed item; null for a no-op.
+  final ItemRef? item;
+}
+
+/// One host event decoded from a response line.
+class BridgeEvent {
+  BridgeEvent({required this.seq, required this.change});
+
+  /// Canonical decimal sequence value, strictly increasing per session.
+  final String seq;
+
+  /// The decoded change object, e.g. a favorite or position change.
+  final Map<String, Object?> change;
+}
+
+class _Pending {
+  _Pending(this.id);
+
+  final BigInt id;
+  final Completer<Map<String, Object?>> completer =
+      Completer<Map<String, Object?>>();
+}
+
+/// Reusable pure Dart client for the v1 wire protocol ([wire.dart]).
+///
+/// Correlation is strict: every response line must carry the request session,
+/// exactly one reply must carry the request id, and event sequence values
+/// must strictly increase within one connection. Request ids increase
+/// monotonically for the whole client lifetime, including across reconnects.
+/// Every wait is bounded by [timeout]. [reconnect] and [detach] retire all
+/// pending requests with [BridgeRetiredException]; late responses for retired
+/// or timed-out requests are dropped.
+class BridgeClient {
+  BridgeClient(
+    this._exchange, {
+    Duration timeout = _defaultTimeout,
+    void Function(BridgeEvent event)? onEvent,
+  }) : _timeout = timeout,
+       _onEvent = onEvent {
+    if (timeout <= Duration.zero) {
+      throw ArgumentError.value(timeout, 'timeout', 'must be positive');
+    }
+  }
+
+  final BridgeExchange _exchange;
+  final Duration _timeout;
+
+  /// Receives every validated event. Must not throw; a throwing handler
+  /// fails the in-flight request with that error.
+  final void Function(BridgeEvent event)? _onEvent;
+
+  final Map<BigInt, _Pending> _pending = <BigInt, _Pending>{};
+  BigInt _nextId = BigInt.one;
+  int _epoch = 0;
+  String? _session;
+  String? _generation;
+  BigInt? _lastEventSeq;
+
+  /// The current session, null while detached.
+  String? get session => _session;
+
+  /// The attached client generation, null while detached or not attached.
+  String? get generation => _generation;
+
+  bool get isConnected => _session != null;
+
+  /// Establishes [session] with a `hello`. The host supplies a fresh session
+  /// id out of band. Fails while already connected; a failed hello leaves
+  /// the client detached.
+  Future<void> connect(String session) async {
+    if (_session != null) {
+      throw StateError('already connected; call reconnect or detach first');
+    }
+    await _establish(session);
+  }
+
+  /// Retires every pending request, then establishes [session] with a fresh
+  /// `hello`. Request ids keep increasing across the reconnect. Call
+  /// [attach] again before sending client-scoped commands.
+  Future<void> reconnect(String session) => _establish(session);
+
+  /// Retires every pending request and detaches. Idempotent.
+  void detach() {
+    _epoch += 1;
+    _retireAll('detached');
+    _session = null;
+    _generation = null;
+    _lastEventSeq = null;
+  }
+
+  /// Attaches to the current session and returns the snapshot. The attached
+  /// generation is stored and sent with later client-scoped commands.
+  /// Re-attaching replaces the previous client and its generation.
+  Future<AttachSnapshot> attach() async {
+    final session = _requireSession();
+    final reply = await _send('attach', <String, Object?>{}, withClient: false);
+    final applied = _expectApplied(reply);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('attach reply carries no attach value');
+    }
+    final map = value.cast<String, Object?>();
+    final client = map['client'];
+    if (client is! Map) {
+      throw BridgeProtocolException('attach value carries no client');
+    }
+    final clientMap = client.cast<String, Object?>();
+    if (clientMap['session'] != session) {
+      throw BridgeProtocolException(
+        'attach client session ${clientMap['session']} does not match $session',
+      );
+    }
+    final generation = clientMap['generation'];
+    if (generation is! String) {
+      throw BridgeProtocolException('attach client generation is not a string');
+    }
+    final active = map['active'];
+    final playing = map['playing'];
+    final favorite = map['favorite'];
+    if (favorite is! bool) {
+      throw BridgeProtocolException('attach favorite is not a boolean');
+    }
+    _generation = generation;
+    return AttachSnapshot(
+      session: session,
+      generation: generation,
+      active: active == null ? null : _parseActive(active),
+      playing: playing == null ? null : _parseItem(playing, 'attach.playing'),
+      favorite: favorite,
+    );
+  }
+
+  /// Sets the favorite flag of [item]. Requires a prior [attach]; a
+  /// `stale_client` refusal raises [BridgeRefusedException] and callers
+  /// should re-attach. Returns whether the flag changed.
+  Future<FavoriteResult> setFavorite(ItemRef item, bool value) async {
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    final reply = await _send('favorite.set', <String, Object?>{
+      'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+      'value': value,
+    }, withClient: true);
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change == null) return const FavoriteResult(changed: false);
+    if (change is! Map) {
+      throw BridgeProtocolException('favorite.set change is not an object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'favorite') {
+      throw BridgeProtocolException(
+        'favorite.set returned change kind ${changeMap['kind']}',
+      );
+    }
+    final changed = _parseItem(changeMap['item'], 'favorite.set.change.item');
+    if (changed.kind != item.kind || changed.id != item.id) {
+      throw BridgeProtocolException(
+        'favorite.set changed $changed, expected $item',
+      );
+    }
+    return FavoriteResult(changed: true, item: changed);
+  }
+
+  Future<void> _establish(String session) async {
+    _validateU64(session, 'session');
+    _epoch += 1;
+    final epoch = _epoch;
+    _retireAll('reconnected');
+    _session = session;
+    _generation = null;
+    _lastEventSeq = null;
+    try {
+      final reply = await _send(
+        'hello',
+        <String, Object?>{},
+        withClient: false,
+      );
+      _expectApplied(reply);
+    } catch (error) {
+      // A concurrent reconnect or detach already moved the client on.
+      if (epoch == _epoch) {
+        _session = null;
+        _generation = null;
+        _lastEventSeq = null;
+      }
+      rethrow;
+    }
+  }
+
+  String _requireSession() {
+    final session = _session;
+    if (session == null) throw StateError('client is detached');
+    return session;
+  }
+
+  Future<Map<String, Object?>> _send(
+    String op,
+    Map<String, Object?> args, {
+    required bool withClient,
+  }) async {
+    final session = _session;
+    if (session == null) throw StateError('client is detached');
+    final generation = _generation;
+    if (withClient && generation == null) {
+      throw StateError('client is not attached');
+    }
+    final id = _nextId;
+    _nextId = _nextId + BigInt.one;
+    final command = <String, Object?>{
+      'v': 1,
+      'kind': 'command',
+      'id': id.toString(),
+      'session': session,
+      if (withClient)
+        'client': <String, Object?>{
+          'session': session,
+          'generation': generation,
+        },
+      'op': op,
+      'args': args,
+    };
+    final pending = _Pending(id);
+    _pending[id] = pending;
+    final Future<List<String>> exchange;
+    try {
+      exchange = _exchange(jsonEncode(command));
+    } catch (error) {
+      _pending.remove(id);
+      throw BridgeTransportException(error);
+    }
+    exchange.then<void>(
+      (lines) => _handleLines(session, id, lines),
+      onError: (Object error) => _handleTransportError(id, error),
+    );
+    try {
+      return await pending.completer.future.timeout(_timeout);
+    } on TimeoutException {
+      // Late lines for a timed-out request are dropped.
+      _pending.remove(id);
+      rethrow;
+    }
+  }
+
+  void _handleLines(String session, BigInt id, List<String> lines) {
+    final pending = _pending[id];
+    if (pending == null) return; // Retired or timed out: drop late lines.
+    try {
+      Map<String, Object?>? reply;
+      final events = <Map<String, Object?>>[];
+      for (final line in lines) {
+        final Map<String, Object?> envelope;
+        try {
+          envelope = decodeReply(line);
+        } on FormatException catch (error) {
+          throw BridgeProtocolException(
+            'malformed response line: ${error.message}',
+          );
+        }
+        if (envelope['session'] != session) {
+          throw BridgeProtocolException(
+            'response session ${envelope['session']} does not match '
+            'request session $session',
+          );
+        }
+        if (envelope['kind'] == 'event') {
+          events.add(envelope);
+          continue;
+        }
+        final replyId = envelope['id'];
+        if (replyId is! String || replyId != id.toString()) {
+          throw BridgeProtocolException(
+            'response id $replyId does not match request id $id',
+          );
+        }
+        if (reply != null) {
+          throw BridgeProtocolException('multiple replies for request $id');
+        }
+        reply = envelope;
+      }
+      if (reply == null) {
+        throw BridgeProtocolException('missing reply for request $id');
+      }
+      BigInt? lastSeq = _lastEventSeq;
+      for (final event in events) {
+        final seq = BigInt.parse(event['seq'] as String);
+        if (lastSeq != null && seq <= lastSeq) {
+          throw BridgeProtocolException(
+            'event seq $seq does not increase past $lastSeq',
+          );
+        }
+        lastSeq = seq;
+      }
+      _pending.remove(id);
+      _lastEventSeq = lastSeq;
+      final onEvent = _onEvent;
+      if (onEvent != null) {
+        for (final event in events) {
+          onEvent(
+            BridgeEvent(
+              seq: event['seq'] as String,
+              change: (event['change'] as Map).cast<String, Object?>(),
+            ),
+          );
+        }
+      }
+      pending.completer.complete(reply);
+    } catch (error) {
+      _pending.remove(id);
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(error);
+      }
+    }
+  }
+
+  void _handleTransportError(BigInt id, Object error) {
+    final pending = _pending.remove(id);
+    if (pending != null && !pending.completer.isCompleted) {
+      pending.completer.completeError(BridgeTransportException(error));
+    }
+  }
+
+  void _retireAll(String reason) {
+    final pending = _pending.values.toList();
+    _pending.clear();
+    for (final entry in pending) {
+      if (!entry.completer.isCompleted) {
+        entry.completer.completeError(
+          BridgeRetiredException('request ${entry.id} retired: $reason'),
+        );
+      }
+    }
+  }
+
+  Map<String, Object?> _expectApplied(Map<String, Object?> reply) {
+    if (reply['kind'] == 'error') {
+      throw BridgeErrorException(
+        reply['error'] as String,
+        reply['id'] as String?,
+      );
+    }
+    switch (reply['status']) {
+      case 'applied':
+        return reply;
+      case 'refused':
+        throw BridgeRefusedException(reply['refusal'] as String);
+      case 'failed':
+        throw BridgeFailedException(reply['error'] as String);
+      default:
+        throw BridgeProtocolException(
+          'unsupported result status ${reply['status']}',
+        );
+    }
+  }
+
+  ActivePlayback _parseActive(Object? value) {
+    if (value is! Map) {
+      throw BridgeProtocolException('attach active is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    final load = map['load'];
+    if (load is! Map) {
+      throw BridgeProtocolException('attach active load is not an object');
+    }
+    final loadMap = load.cast<String, Object?>();
+    final session = loadMap['session'];
+    final serial = loadMap['serial'];
+    final positionMs = map['position_ms'];
+    if (session is! String || serial is! String || positionMs is! String) {
+      throw BridgeProtocolException('attach active fields are not strings');
+    }
+    return ActivePlayback(LoadRef(session, serial), positionMs);
+  }
+
+  ItemRef _parseItem(Object? value, String path) {
+    if (value is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    final kind = map['kind'];
+    final id = map['id'];
+    if (kind is! String || id is! String) {
+      throw BridgeProtocolException('$path fields are not strings');
+    }
+    return ItemRef(kind, id);
+  }
+}
+
+void _validateU64(String value, String name) {
+  if (value.isEmpty ||
+      (value.length > 1 && value.startsWith('0')) ||
+      value.length > 20 ||
+      value.codeUnits.any((unit) => unit < 48 || unit > 57) ||
+      BigInt.parse(value) > _maxU64) {
+    throw ArgumentError.value(
+      value,
+      name,
+      'must be a canonical unsigned 64-bit decimal string',
+    );
+  }
+}

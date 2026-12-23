@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ffi' show DynamicLibrary;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,12 +8,13 @@ import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/music_library.dart';
 import 'package:vehicoule/playback.g.dart';
 
-import 'async.dart' as native;
+import 'client.dart';
+import 'owner.dart';
 
 class FavoriteHost extends PlaybackApi {
-  FavoriteHost(this.owner);
-  final native.Probe owner;
-  int revision = 1;
+  FavoriteHost(this.client);
+  final BridgeClient client;
+  int get revision => int.parse(client.generation!);
   @override
   Future<PlaybackProblem?> favoriteDestination(
     int revision,
@@ -22,8 +24,7 @@ class FavoriteHost extends PlaybackApi {
     if (revision != this.revision || id != 'vehicoule-sillage') {
       return PlaybackProblem.unavailable;
     }
-    final result = await owner.awaitResult(owner.enqueue(42, liked));
-    owner.expectResult(result, 1, owner.ownerThread(), 'widget favorite');
+    await client.setFavorite(ItemRef('track', '42'), liked);
     return null;
   }
 }
@@ -32,21 +33,35 @@ void main() {
   testWidgets('shell favorite follows the Blood owner across reader changes', (
     tester,
   ) async {
-    final owner = native.Probe(Platform.environment['BLOOD_OWNER']!);
+    late WireOwner owner;
+    late BridgeClient client;
+    final events = <BridgeEvent>[];
+    int sent = 0;
     await tester.runAsync(() async {
-      owner.initListener();
+      owner = WireOwner(
+        DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!),
+        6,
+      );
+      client = BridgeClient((data) {
+        sent++;
+        return owner.exchange(data);
+      }, onEvent: events.add);
+      await client.connect('6');
+      final snapshot = await client.attach();
+      expect(snapshot.active, isNull);
+      expect(snapshot.favorite, false);
+      expect(snapshot.generation, '1');
     });
-    final host = FavoriteHost(owner);
+    final host = FavoriteHost(client);
     final library = MusicLibrary(host)..attach(host.revision);
     final liked = ValueNotifier(false);
-    addTearDown(() {
+    addTearDown(() async {
       library.dispose();
       liked.dispose();
-      final code = owner.stop();
-      owner.listener.close();
-      expect(code, 0);
+      client.detach();
+      await owner.close();
     });
-    expect(owner.start(6, owner.listenerPtr, false), 0);
+
     const id = 'vehicoule-sillage';
     bool? accepted;
     late Future<bool> Function(bool) submit;
@@ -88,7 +103,9 @@ void main() {
       await tester.pump();
 
       expect(
-        await tester.runAsync(() => submitted.timeout(native.kBound)),
+        await tester.runAsync(
+          () => submitted.timeout(const Duration(seconds: 10)),
+        ),
         true,
       );
       await tester.pumpAndSettle();
@@ -99,26 +116,33 @@ void main() {
         findsOneWidget,
       );
       final result = await tester.runAsync(
-        () => owner.awaitResult(owner.enqueue(42, target)),
+        () => client.setFavorite(ItemRef('track', '42'), target),
       );
-      owner.expectResult(
-        result!,
-        0,
-        owner.ownerThread(),
-        'repeat must be a no-op',
-      );
+      expect(result!.changed, false);
+      expect(events.length, target ? 1 : 2);
+      expect(events.last.seq, events.length.toString());
+      expect(events.last.change['item'], {'kind': 'track', 'id': '42'});
     }
 
     final stale = library.value!;
     await tap(true);
-    library.attach(++host.revision);
-    final count = owner.enqueued;
+    await tester.runAsync(() async {
+      await client.reconnect('6');
+      final fresh = await client.attach();
+      expect(fresh.generation, '2');
+      expect(
+        (await client.setFavorite(ItemRef('track', '42'), true)).changed,
+        false,
+      );
+    });
+    library.attach(host.revision);
+    final count = sent;
     expect(await library.favoriteDestination(stale, id, false), false);
     expect(
       await library.favoriteDestination(library.value!, 'unknown', false),
       false,
     );
-    expect(owner.enqueued, count);
+    expect(sent, count);
     await tap(false);
   });
 }

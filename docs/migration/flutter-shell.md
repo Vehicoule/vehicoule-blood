@@ -8,11 +8,17 @@ there. Blood-side paths are relative to this repository. Acceptance context:
 [API v1 fixture limits](../core/api-v1.md#fixture-limits), [bridge feasibility](flutter-bridge.md),
 [roadmap M4](../ROADMAP.md#milestones).
 
+## Verified debug applications
+
+Run `sh probes/bridge/shell.sh android` or `sh probes/bridge/shell.sh macos` with Flutter on PATH and locked packages cached. The script creates temporary platform runners, copies the sibling Flutter library and fonts, and builds [a debug entry point](../../probes/bridge/flutter/shell.dart.in) with VehicouleApp and PlaybackShell. Outputs live in `probes/bridge/.blood/shell`. The Android application ID is org.vehicoule.bloodprobe. The macOS application is ad-hoc signed. Both use Dart FFI with the pthread owner and API v1. Neither needs the sibling Rust host.
+
+The native debug session selects recording 42. The controlled host maps it to Sillage and publishes a paused Player. The only implemented action is favorite. Reattachment reads the selected recording and current favorite from Blood. The API 34 arm64 emulator and macOS both showed the row and mini-player updating together after adding and removing a favorite. Android kept the favorite across background and resume. A forced relaunch reset the in-memory library. Durable restart and explicit shell teardown remain open. No audio is produced.
+
 ## Verified widget path
 
-Run `sh probes/bridge/flutter.sh` with Flutter on PATH and its locked packages cached. Set VEHICOULE_FLUTTER to an absolute shell directory to override the sibling location. The [test](../../probes/bridge/flutter/favorite_test.dart.in) copies the reference sources and fonts to a temporary package, then mounts its FavoriteButton under flutter_test. A controlled PlaybackApi subclass maps vehicoule-sillage to recording 42 through MusicLibrary. The existing scalar pthread owner calls the Blood application asynchronously. The test checks both tooltip transitions, confirms the resulting state with idempotent native repeats and rejects a retired reader and an unknown identity before enqueue.
+Run `sh probes/bridge/flutter.sh` with Flutter on PATH and its locked packages cached. Set VEHICOULE_FLUTTER to an absolute shell directory to override the sibling location. The [test](../../probes/bridge/flutter/favorite_test.dart.in) copies the reference sources and fonts to a temporary package, then mounts its FavoriteButton under flutter_test. A controlled PlaybackApi subclass maps vehicoule-sillage to recording 42 through MusicLibrary. The Dart client sends API v1 through the pthread owner to Blood. The test reconnects and confirms the previous value through an idempotent request. The test checks both tooltip transitions, confirms the resulting state with idempotent native repeats and rejects a retired reader and an unknown identity before enqueue.
 
-This exercise bypasses Pigeon platform registration. It does not launch a Runner or Android Activity. The full path below remains a proposal.
+This exercise bypasses Pigeon platform registration. It does not launch a Runner or Android Activity. The original Pigeon alternative below remains a proposal.
 
 ## Scope
 
@@ -62,7 +68,7 @@ This exercise bypasses Pigeon platform registration. It does not launch a Runner
 | `probes/bridge/check.sh`, `async.sh` | macOS cdylib probes: 100 synchronous sessions; owner-thread async delivery, 39 commands, cancellation and restart. |
 | `probes/bridge/android.sh` | Cross-builds the cdylib for `aarch64-linux-android` (API 28, NDK r28+) and ABI-checks the exported symbols. Static verification only. |
 
-## Proposed seams
+## Alternative Pigeon integration
 
 1. **Do not reimplement `VehicouleHostInterface`.** Add a debug-only parallel host behind the
    existing pigeon channels, selected by a debug flag: a new bridge class next to

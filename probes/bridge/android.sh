@@ -60,11 +60,11 @@ grep -q 'Machine:.*AArch64' "$out/header.txt"
 grep -q 'Shared library: \[libc.so\]' "$out/dynamic.txt"
 grep -q 'Shared library: \[libdl.so\]' "$out/dynamic.txt"
 
-# ABI check 2: the dynamic symbol table exports exactly the eight probe
+# ABI check 2: the dynamic symbol table exports exactly the nine probe
 # entry points plus the five cdylib runtime helpers declared in probe.h,
 # and nothing else.
 "$nm_bin" -D --defined-only "$out/libvehicoule_blood.so" > "$out/symbols.txt"
-expected="blood_cdylib_last_trap blood_last_trap_code blood_last_trap_msg blood_thread_enter blood_thread_leave vc_close vc_favorite vc_open vc_snapshot vc_wire_close vc_wire_open vc_wire_read vc_wire_send"
+expected="blood_cdylib_last_trap blood_last_trap_code blood_last_trap_msg blood_thread_enter blood_thread_leave vc_close vc_favorite vc_open vc_snapshot vc_shell_open vc_wire_close vc_wire_open vc_wire_read vc_wire_send"
 actual=$(awk '$2 == "T" { print $3 }' "$out/symbols.txt" | sort | tr '\n' ' ' | sed 's/ $//')
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')
 if [ "$actual" != "$want" ]; then
@@ -74,8 +74,8 @@ if [ "$actual" != "$want" ]; then
     exit 1
 fi
 
-# ABI check 3: the generated header declares the eight probe entry points.
-for sym in vc_open vc_favorite vc_close vc_snapshot vc_wire_close vc_wire_open vc_wire_read vc_wire_send; do
+# ABI check 3: the generated header declares the nine probe entry points.
+for sym in vc_open vc_favorite vc_close vc_snapshot vc_shell_open vc_wire_close vc_wire_open vc_wire_read vc_wire_send; do
     grep -q "extern .*$sym(" "$out/probe.h" || {
         echo "error: probe.h does not declare $sym" >&2
         exit 1
@@ -91,7 +91,7 @@ owner="$out/libvehicoule_owner.so"
 "$readelf_bin" -d "$owner" > "$out/owner.txt"
 grep -Fq 'Shared library: [libvehicoule_blood.so]' "$out/owner.txt"
 "$nm_bin" -D --defined-only "$owner" > "$out/owner-symbols.txt"
-for sym in vca_start vca_favorite vca_stop vca_wire_start vca_wire_send vca_release; do
+for sym in vca_start vca_favorite vca_stop vca_wire_start vca_shell_start vca_wire_send vca_release; do
     grep -q " T $sym$" "$out/owner-symbols.txt"
 done
 for lib in "$out/libvehicoule_blood.so" "$owner"; do

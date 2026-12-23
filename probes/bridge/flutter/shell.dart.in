@@ -1,0 +1,127 @@
+import 'dart:async';
+import 'dart:ffi' show DynamicLibrary;
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/main.dart' show PlaybackShell, VehicouleApp;
+import 'package:vehicoule/playback.g.dart';
+
+import 'client.dart';
+import 'owner.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const VehicouleApp(home: BloodShell()));
+}
+
+class BloodShell extends StatefulWidget {
+  const BloodShell({super.key});
+  @override
+  State<BloodShell> createState() => _BloodShellState();
+}
+
+class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
+  final events = StreamController<PlaybackEvent>();
+  final item = ItemRef('track', '42');
+  late final WireOwner owner;
+  late final BridgeClient client;
+  bool liked = false;
+  bool busy = false;
+  int epoch = 0;
+  static const id = 'vehicoule-sillage';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final path = Platform.isAndroid
+        ? 'libvehicoule_owner.so'
+        : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
+    owner = WireOwner(DynamicLibrary.open(path), 6, shell: true);
+    client = BridgeClient(owner.exchange);
+    unawaited(attach());
+  }
+
+  Future<void> attach() async {
+    final current = ++epoch;
+    events.add(Connection(ready: false));
+    try {
+      await client.reconnect('6');
+      final snapshot = await client.attach();
+      if (!mounted || current != epoch) return;
+      if (snapshot.playing?.kind != item.kind ||
+          snapshot.playing?.id != item.id ||
+          snapshot.active == null) {
+        throw StateError('Unexpected fixture selection');
+      }
+      liked = snapshot.favorite;
+      debugPrint('Blood attached generation ${snapshot.generation}');
+      events.add(Connection(ready: true));
+      publish();
+    } catch (error) {
+      if (mounted && current == epoch) events.addError(error);
+    }
+  }
+
+  void publish() {
+    final track = Track(
+      id: id,
+      title: 'Sillage',
+      artist: 'A & B',
+      liked: liked,
+    );
+    events.add(
+      Player(
+        selected: true,
+        playing: false,
+        seekable: false,
+        loadId: 1,
+        track: track,
+        choices: [track],
+      ),
+    );
+  }
+
+  Future<PlaybackProblem?> send(PlaybackCommand command) async {
+    if (busy ||
+        command.action != PlaybackAction.favorite ||
+        command.mediaId != id ||
+        command.liked != liked)
+      return PlaybackProblem.unavailable;
+    busy = true;
+    final current = epoch;
+    try {
+      final target = !liked;
+      final result = await client.setFavorite(item, target);
+      if (!mounted || current != epoch) return PlaybackProblem.unavailable;
+      liked = target;
+      debugPrint('Blood favorite changed=${result.changed} liked=$liked');
+      publish();
+      return null;
+    } catch (_) {
+      return PlaybackProblem.unavailable;
+    } finally {
+      busy = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && client.generation != null)
+      unawaited(attach());
+  }
+
+  @override
+  void dispose() {
+    ++epoch;
+    WidgetsBinding.instance.removeObserver(this);
+    client.detach();
+    unawaited(owner.close());
+    unawaited(events.close());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      PlaybackShell(events: events.stream, send: send);
+}

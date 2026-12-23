@@ -6,12 +6,12 @@ typedef _Listener = Void Function(Int64, Int32, Pointer<Uint8>);
 
 /// One Dart isolate owns a native session. Stop before replacing it.
 class WireOwner {
-  WireOwner(DynamicLibrary lib, int session) {
+  WireOwner(DynamicLibrary lib, int session, {bool shell = false}) {
     final start = lib
         .lookupFunction<
           Int32 Function(Uint64, Pointer<NativeFunction<_Listener>>),
           int Function(int, Pointer<NativeFunction<_Listener>>)
-        >('vca_wire_start');
+        >(shell ? 'vca_shell_start' : 'vca_wire_start');
     _send = lib
         .lookupFunction<
           Int64 Function(Pointer<Uint8>, Size),

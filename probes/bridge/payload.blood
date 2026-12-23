@@ -24,6 +24,20 @@ priv fn encode_envelopes(replies: Vec<str>) -> str {
 @export("vc_wire_open")
 pub fn wire_open(session: u64) -> u64 {
     let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    box_wire(move model)
+}
+
+/// Debug shell fixture. Establish selection through the real application so
+/// reattachment reads the current favorite from Blood after missed updates.
+@export("vc_shell_open")
+pub fn shell_open(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let entry = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+    if model.play_music(entry).is_none() { return 0 }
+    box_wire(move model)
+}
+
+priv fn box_wire(move model: app.Application) -> u64 {
     let bridge = WireBridge { session: app.WireSession.new(move model), pending: .None }
     match std.hot.try_box_new<WireBridge>(move bridge) {
         .Ok(handle) => handle

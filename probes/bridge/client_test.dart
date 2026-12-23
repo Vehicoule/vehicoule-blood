@@ -1,0 +1,963 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'client.dart';
+
+// Controlled-transport tests for the reusable v1 client. The fake transport
+// decodes every command and lets each test script the response lines, the
+// failure, or the delay. Run with: dart probes/bridge/client_test.dart
+
+Future<void> main() async {
+  await _happyPath();
+  await _favoriteNoOp();
+  await _attachSnapshot();
+  await _reattach();
+  await _maxU64RoundTrip();
+  await _eventBeforeReply();
+  await _strictCorrelation();
+  await _attachSessionMismatch();
+  await _refusalsAndFailures();
+  await _transportFailures();
+  await _helloErrorRollsBack();
+  await _monotonicIdsAcrossReconnect();
+  await _reconnectRetiresPending();
+  await _detachRetiresPending();
+  await _boundedWaits();
+  await _connectTimeoutRollsBack();
+  await _delayedReplies();
+  await _stateErrors();
+  await _validation();
+  print('client tests passed');
+}
+
+/// A fake transport that decodes each command and hands it to [handler],
+/// which decides the response lines, the failure, or the delay.
+class FakeTransport {
+  FakeTransport(this.handler);
+
+  final Future<List<String>> Function(Map<String, Object?> command) handler;
+  final List<Map<String, Object?>> sent = <Map<String, Object?>>[];
+
+  Future<List<String>> exchange(String command) {
+    final decoded = jsonDecode(command);
+    if (decoded is! Map) throw StateError('command is not an object');
+    final map = decoded.cast<String, Object?>();
+    sent.add(map);
+    return handler(map);
+  }
+}
+
+/// A host that answers hello and attach immediately on the command's session
+/// and delegates every other operation to [onOther].
+FakeTransport _scriptedHost(
+  Future<List<String>> Function(Map<String, Object?> command) onOther,
+) {
+  return FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ];
+    }
+    return onOther(command);
+  });
+}
+
+String _result(
+  String id,
+  String session,
+  String status, {
+  Object? change,
+  Object? value,
+  String? refusal,
+  String? error,
+}) {
+  final map = <String, Object?>{
+    'v': 1,
+    'kind': 'result',
+    'id': id,
+    'session': session,
+    'status': status,
+  };
+  switch (status) {
+    case 'applied':
+      map['change'] = change;
+      if (value != null) map['value'] = value;
+    case 'refused':
+      map['refusal'] = refusal;
+    case 'failed':
+      map['error'] = error;
+    default:
+      throw StateError('unknown status $status');
+  }
+  return jsonEncode(map);
+}
+
+String _errorLine(String session, String code, {String? id}) {
+  return jsonEncode(<String, Object?>{
+    'v': 1,
+    'kind': 'error',
+    if (id != null) 'id': id,
+    'session': session,
+    'error': code,
+  });
+}
+
+String _eventLine(String session, String seq, Object? change) {
+  return jsonEncode(<String, Object?>{
+    'v': 1,
+    'kind': 'event',
+    'session': session,
+    'seq': seq,
+    'change': change,
+  });
+}
+
+Map<String, Object?> _attachValue(
+  String session,
+  String generation, {
+  Object? active,
+  Object? playing,
+  bool favorite = false,
+}) {
+  return <String, Object?>{
+    'client': <String, Object?>{'session': session, 'generation': generation},
+    'active': active,
+    'playing': playing,
+    'favorite': favorite,
+  };
+}
+
+Map<String, Object?> _favoriteChange(String kind, String id) {
+  return <String, Object?>{
+    'kind': 'favorite',
+    'item': <String, Object?>{'kind': kind, 'id': id},
+  };
+}
+
+Future<void> _happyPath() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+      _eventLine(session, '1', _favoriteChange('track', '42')),
+    ];
+  });
+  final events = <BridgeEvent>[];
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  _check(client.isConnected && client.session == '6', 'connected session');
+  final snapshot = await client.attach();
+  _check(snapshot.session == '6', 'attach session');
+  _check(snapshot.generation == '1', 'attach generation');
+  _check(client.generation == '1', 'client stores generation');
+  _check(
+    snapshot.active == null && snapshot.playing == null && !snapshot.favorite,
+    'empty snapshot',
+  );
+  final result = await client.setFavorite(ItemRef('track', '42'), true);
+  _check(result.changed && result.item!.id == '42', 'favorite changed');
+  _check(events.length == 1, 'one event delivered');
+  _check(events.single.seq == '1', 'event seq');
+  _check(events.single.change['kind'] == 'favorite', 'event change kind');
+
+  _check(transport.sent.length == 3, 'three commands sent');
+  final hello = transport.sent[0];
+  _check(hello['v'] == 1 && hello['kind'] == 'command', 'hello envelope');
+  _check(
+    hello['id'] == '1' && hello['session'] == '6' && hello['op'] == 'hello',
+    'hello fields',
+  );
+  _check(!hello.containsKey('client'), 'hello omits client');
+  _check(_sameJson(hello['args'], <String, Object?>{}), 'hello args empty');
+  final attach = transport.sent[1];
+  _check(
+    attach['id'] == '2' &&
+        attach['op'] == 'attach' &&
+        !attach.containsKey('client'),
+    'attach fields',
+  );
+  final favorite = transport.sent[2];
+  _check(
+    favorite['id'] == '3' && favorite['op'] == 'favorite.set',
+    'favorite fields',
+  );
+  _check(
+    _sameJson(favorite['client'], <String, Object?>{
+      'session': '6',
+      'generation': '1',
+    }),
+    'favorite client',
+  );
+  _check(
+    _sameJson(favorite['args'], <String, Object?>{
+      'item': <String, Object?>{'kind': 'track', 'id': '42'},
+      'value': true,
+    }),
+    'favorite args',
+  );
+  client.detach();
+  _check(!client.isConnected && client.session == null, 'detached');
+}
+
+Future<void> _favoriteNoOp() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await client.attach();
+  final result = await client.setFavorite(ItemRef('track', '42'), true);
+  _check(!result.changed && result.item == null, 'no-op favorite');
+  client.detach();
+}
+
+Future<void> _attachSnapshot() async {
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    if (command['op'] == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: _attachValue(
+          session,
+          '3',
+          active: <String, Object?>{
+            'load': <String, Object?>{'session': session, 'serial': '12'},
+            'position_ms': '95000',
+          },
+          playing: <String, Object?>{'kind': 'track', 'id': '42'},
+          favorite: true,
+        ),
+      ),
+    ];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  final snapshot = await client.attach();
+  _check(snapshot.generation == '3', 'generation 3');
+  final active = snapshot.active!;
+  _check(
+    active.load.session == '6' && active.load.serial == '12',
+    'active load',
+  );
+  _check(active.positionMs == '95000', 'active position');
+  _check(
+    snapshot.playing!.kind == 'track' && snapshot.playing!.id == '42',
+    'playing item',
+  );
+  _check(snapshot.favorite, 'favorite true');
+  client.detach();
+}
+
+Future<void> _reattach() async {
+  var generation = 0;
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    if (command['op'] == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    generation += 1;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: _attachValue(session, '$generation'),
+      ),
+    ];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  final first = await client.attach();
+  _check(first.generation == '1', 'first generation');
+  final second = await client.attach();
+  _check(
+    second.generation == '2' && client.generation == '2',
+    're-attach replaces generation',
+  );
+  client.detach();
+}
+
+Future<void> _maxU64RoundTrip() async {
+  const max = '18446744073709551615';
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ];
+    }
+    final args = (command['args'] as Map).cast<String, Object?>();
+    final item = (args['item'] as Map).cast<String, Object?>();
+    return [
+      _result(id, session, 'applied', change: _favoriteChange(
+        item['kind'] as String,
+        item['id'] as String,
+      )),
+    ];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect(max);
+  await client.attach();
+  final result = await client.setFavorite(ItemRef('track', max), true);
+  _check(result.changed && result.item!.id == max, 'max u64 round trip');
+  client.detach();
+}
+
+Future<void> _eventBeforeReply() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _eventLine(session, '1', _favoriteChange('track', '42')),
+      _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+    ];
+  });
+  final events = <BridgeEvent>[];
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+  final result = await client.setFavorite(ItemRef('track', '42'), true);
+  _check(result.changed, 'reply after event still correlates');
+  _check(events.length == 1, 'event delivered');
+  client.detach();
+}
+
+Future<void> _expectProtocolFailure(
+  String label,
+  List<String> Function(Map<String, Object?> command) badLines,
+) async {
+  final transport = _scriptedHost((command) async => badLines(command));
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await client.attach();
+  await _expectThrows<BridgeProtocolException>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    label,
+  );
+  client.detach();
+}
+
+Future<void> _strictCorrelation() async {
+  await _expectProtocolFailure('wrong reply session', (command) => [
+    _result(command['id'] as String, '7', 'applied', change: null),
+  ]);
+  await _expectProtocolFailure('wrong reply id', (command) => [
+    _result('99', command['session'] as String, 'applied', change: null),
+  ]);
+  await _expectProtocolFailure('error without reply id', (command) => [
+    _errorLine(command['session'] as String, 'malformed'),
+  ]);
+  await _expectProtocolFailure('two replies', (command) => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: null,
+    ),
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: null,
+    ),
+  ]);
+  await _expectProtocolFailure('missing reply', (command) => [
+    _eventLine(
+      command['session'] as String,
+      '1',
+      _favoriteChange('track', '42'),
+    ),
+  ]);
+  await _expectProtocolFailure('malformed line', (command) => ['{']);
+  await _expectProtocolFailure('wrong event session', (command) => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: null,
+    ),
+    _eventLine('7', '1', _favoriteChange('track', '42')),
+  ]);
+  await _expectProtocolFailure('event seq repeated in one reply', (command) => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: null,
+    ),
+    _eventLine(
+      command['session'] as String,
+      '1',
+      _favoriteChange('track', '42'),
+    ),
+    _eventLine(
+      command['session'] as String,
+      '1',
+      _favoriteChange('track', '42'),
+    ),
+  ]);
+  await _expectProtocolFailure('changed item mismatch', (command) => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: _favoriteChange('track', '43'),
+    ),
+  ]);
+  await _expectProtocolFailure('unexpected change kind', (command) => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'applied',
+      change: <String, Object?>{
+        'kind': 'position',
+        'load': <String, Object?>{'session': '6', 'serial': '12'},
+      },
+    ),
+  ]);
+
+  // Event sequence must keep increasing across requests of one connection.
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: null),
+      _eventLine(session, '1', _favoriteChange('track', '42')),
+    ];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await client.attach();
+  await client.setFavorite(ItemRef('track', '42'), true);
+  await _expectThrows<BridgeProtocolException>(
+    () => client.setFavorite(ItemRef('track', '42'), false),
+    'event seq repeated across requests',
+  );
+  client.detach();
+}
+
+Future<void> _attachSessionMismatch() async {
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    if (command['op'] == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: _attachValue('7', '1'),
+      ),
+    ];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await _expectThrows<BridgeProtocolException>(
+    () => client.attach(),
+    'attach client session mismatch',
+  );
+  client.detach();
+}
+
+Future<void> _refusalsAndFailures() async {
+  final refusedTransport = _scriptedHost((command) async => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'refused',
+      refusal: 'stale_client',
+    ),
+  ]);
+  final refusedClient = BridgeClient(refusedTransport.exchange);
+  await refusedClient.connect('6');
+  await refusedClient.attach();
+  final refusal = await _expectThrows<BridgeRefusedException>(
+    () => refusedClient.setFavorite(ItemRef('track', '42'), true),
+    'stale_client refusal',
+  );
+  _check(refusal.refusal == 'stale_client', 'refusal code');
+  refusedClient.detach();
+
+  final failedTransport = _scriptedHost((command) async => [
+    _result(
+      command['id'] as String,
+      command['session'] as String,
+      'failed',
+      error: 'not_running',
+    ),
+  ]);
+  final failedClient = BridgeClient(failedTransport.exchange);
+  await failedClient.connect('6');
+  await failedClient.attach();
+  final failed = await _expectThrows<BridgeFailedException>(
+    () => failedClient.setFavorite(ItemRef('track', '42'), true),
+    'failed status',
+  );
+  _check(failed.code == 'not_running', 'failed code');
+  failedClient.detach();
+
+  final errorTransport = _scriptedHost((command) async => [
+    _errorLine(
+      command['session'] as String,
+      'unknown_op',
+      id: command['id'] as String,
+    ),
+  ]);
+  final errorClient = BridgeClient(errorTransport.exchange);
+  await errorClient.connect('6');
+  await errorClient.attach();
+  final protocolError = await _expectThrows<BridgeErrorException>(
+    () => errorClient.setFavorite(ItemRef('track', '42'), true),
+    'error envelope',
+  );
+  _check(protocolError.code == 'unknown_op', 'error code');
+  _check(protocolError.id == '3', 'error id');
+  errorClient.detach();
+}
+
+Future<void> _transportFailures() async {
+  final asyncTransport = _scriptedHost(
+    (command) => Future<List<String>>.error(StateError('link down')),
+  );
+  final asyncClient = BridgeClient(asyncTransport.exchange);
+  await asyncClient.connect('6');
+  await asyncClient.attach();
+  final asyncError = await _expectThrows<BridgeTransportException>(
+    () => asyncClient.setFavorite(ItemRef('track', '42'), true),
+    'async transport failure',
+  );
+  _check(asyncError.cause is StateError, 'transport cause preserved');
+  asyncClient.detach();
+
+  final syncTransport = FakeTransport(
+    (command) => throw StateError('link down'),
+  );
+  final syncClient = BridgeClient(syncTransport.exchange);
+  await _expectThrows<BridgeTransportException>(
+    () => syncClient.connect('6'),
+    'sync transport failure',
+  );
+  _check(!syncClient.isConnected, 'failed connect rolls back');
+  syncClient.detach();
+}
+
+Future<void> _helloErrorRollsBack() async {
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [_errorLine(session, 'unsupported_version', id: id)];
+  });
+  final client = BridgeClient(transport.exchange);
+  final error = await _expectThrows<BridgeErrorException>(
+    () => client.connect('6'),
+    'hello error',
+  );
+  _check(error.code == 'unsupported_version', 'hello error code');
+  _check(error.id == '1', 'hello error id');
+  _check(!client.isConnected && client.session == null, 'hello rolls back');
+  client.detach();
+}
+
+Future<void> _monotonicIdsAcrossReconnect() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await client.attach();
+  await client.setFavorite(ItemRef('track', '42'), true);
+  await client.reconnect('7');
+  _check(client.session == '7', 'reconnected session');
+  _check(client.generation == null, 'generation cleared by reconnect');
+  await _expectThrows<StateError>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    'favorite before re-attach',
+  );
+  await client.attach();
+  await client.setFavorite(ItemRef('track', '42'), true);
+  final ids = transport.sent.map((command) => command['id']).toList();
+  _check(
+    _sameJson(ids, <Object?>['1', '2', '3', '4', '5', '6']),
+    'monotonic ids across reconnect: $ids',
+  );
+  _check(transport.sent[3]['session'] == '7', 'hello on new session');
+  client.detach();
+}
+
+Future<void> _reconnectRetiresPending() async {
+  final favoriteArrived = Completer<void>();
+  final lateReply = Completer<List<String>>();
+  var favoriteCount = 0;
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ];
+    }
+    favoriteCount += 1;
+    if (favoriteCount == 1) {
+      favoriteArrived.complete();
+      return lateReply.future;
+    }
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final events = <BridgeEvent>[];
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+  final pending = client.setFavorite(ItemRef('track', '42'), true);
+  final retiredFuture = _expectThrows<BridgeRetiredException>(
+    () => pending,
+    'pending favorite retired by reconnect',
+  );
+  await favoriteArrived.future;
+  await client.reconnect('7');
+  final retired = await retiredFuture;
+  _check(retired.message.contains('reconnected'), 'retired reason');
+
+  // The late reply for the retired request is dropped silently.
+  lateReply.complete([
+    _result('3', '6', 'applied', change: _favoriteChange('track', '42')),
+    _eventLine('6', '1', _favoriteChange('track', '42')),
+  ]);
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+  _check(events.isEmpty, 'late event dropped');
+
+  // The client keeps working on the new session with increasing ids.
+  await client.attach();
+  final result = await client.setFavorite(ItemRef('track', '42'), true);
+  _check(!result.changed, 'post-reconnect favorite');
+  final ids = transport.sent.map((command) => command['id']).toList();
+  _check(
+    _sameJson(ids, <Object?>['1', '2', '3', '4', '5', '6']),
+    'ids keep increasing: $ids',
+  );
+  client.detach();
+}
+
+Future<void> _detachRetiresPending() async {
+  final favoriteArrived = Completer<void>();
+  final lateReply = Completer<List<String>>();
+  var favoriteCount = 0;
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ];
+    }
+    favoriteCount += 1;
+    if (favoriteCount == 1) {
+      favoriteArrived.complete();
+      return lateReply.future;
+    }
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await client.attach();
+  final pending = client.setFavorite(ItemRef('track', '42'), true);
+  final retiredFuture = _expectThrows<BridgeRetiredException>(
+    () => pending,
+    'pending favorite retired by detach',
+  );
+  await favoriteArrived.future;
+  client.detach();
+  final retired = await retiredFuture;
+  _check(retired.message.contains('detached'), 'detach reason');
+  _check(!client.isConnected && client.generation == null, 'detached state');
+
+  lateReply.complete([
+    _result('3', '6', 'applied', change: _favoriteChange('track', '42')),
+  ]);
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+
+  await _expectThrows<StateError>(() => client.attach(), 'attach while detached');
+  await _expectThrows<StateError>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    'favorite while detached',
+  );
+
+  // A fresh connect works and ids keep increasing.
+  await client.connect('8');
+  await client.attach();
+  await client.setFavorite(ItemRef('track', '42'), true);
+  final ids = transport.sent.map((command) => command['id']).toList();
+  _check(
+    _sameJson(ids, <Object?>['1', '2', '3', '4', '5', '6']),
+    'ids after re-connect: $ids',
+  );
+  client.detach();
+  client.detach();
+}
+
+Future<void> _boundedWaits() async {
+  final firstReply = Completer<List<String>>();
+  var favoriteCount = 0;
+  final transport = FakeTransport((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ];
+    }
+    favoriteCount += 1;
+    if (favoriteCount == 1) return firstReply.future;
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final client = BridgeClient(
+    transport.exchange,
+    timeout: const Duration(milliseconds: 100),
+  );
+  await client.connect('6');
+  await client.attach();
+  final stopwatch = Stopwatch()..start();
+  final pending = client.setFavorite(ItemRef('track', '42'), true);
+  final timeoutFuture = _expectThrows<TimeoutException>(
+    () => pending,
+    'bounded wait',
+  );
+  await timeoutFuture;
+  stopwatch.stop();
+  _check(
+    stopwatch.elapsed < const Duration(seconds: 5),
+    'wait stayed bounded (${stopwatch.elapsed})',
+  );
+
+  // Late lines for the timed-out request are dropped.
+  firstReply.complete([
+    _result('3', '6', 'applied', change: _favoriteChange('track', '42')),
+  ]);
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+
+  final result = await client.setFavorite(ItemRef('track', '42'), false);
+  _check(!result.changed, 'request after timeout');
+  final ids = transport.sent.map((command) => command['id']).toList();
+  _check(
+    _sameJson(ids, <Object?>['1', '2', '3', '4']),
+    'ids after timeout: $ids',
+  );
+  client.detach();
+}
+
+Future<void> _connectTimeoutRollsBack() async {
+  final transport = FakeTransport(
+    (command) => Completer<List<String>>().future,
+  );
+  final client = BridgeClient(
+    transport.exchange,
+    timeout: const Duration(milliseconds: 100),
+  );
+  await _expectThrows<TimeoutException>(
+    () => client.connect('6'),
+    'hello timeout',
+  );
+  _check(!client.isConnected && client.session == null, 'timeout rolls back');
+  client.detach();
+}
+
+Future<void> _delayedReplies() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    return [
+      _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+      _eventLine(session, '1', _favoriteChange('track', '42')),
+    ];
+  });
+  final events = <BridgeEvent>[];
+  final client = BridgeClient(
+    transport.exchange,
+    timeout: const Duration(seconds: 5),
+    onEvent: events.add,
+  );
+  await client.connect('6');
+  await client.attach();
+  final result = await client.setFavorite(ItemRef('track', '42'), true);
+  _check(result.changed, 'delayed reply applied');
+  _check(
+    events.length == 1 && events.single.seq == '1',
+    'delayed event delivered',
+  );
+  client.detach();
+}
+
+Future<void> _stateErrors() async {
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [_result(id, session, 'applied', change: null)];
+  });
+  final client = BridgeClient(transport.exchange);
+  await _expectThrows<StateError>(() => client.attach(), 'attach while detached');
+  await _expectThrows<StateError>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    'favorite while detached',
+  );
+  await client.connect('6');
+  await _expectThrows<StateError>(() => client.connect('6'), 'double connect');
+  await _expectThrows<StateError>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    'favorite before attach',
+  );
+  await client.attach();
+  client.detach();
+  await _expectThrows<StateError>(() => client.attach(), 'attach after detach');
+  client.detach();
+  _check(
+    transport.sent.length == 2,
+    'local failures send nothing: ${transport.sent.length}',
+  );
+}
+
+Future<void> _validation() async {
+  final transport = _scriptedHost((command) async => <String>[]);
+  final client = BridgeClient(transport.exchange);
+  for (final bad in <String>[
+    '',
+    '01',
+    ' 1',
+    '1 ',
+    'abc',
+    '1.0',
+    '18446744073709551616',
+    '99999999999999999999999',
+  ]) {
+    await _expectThrows<ArgumentError>(() => client.connect(bad), 'session "$bad"');
+  }
+  _check(transport.sent.isEmpty, 'invalid sessions send nothing');
+  _expectSyncThrow<ArgumentError>(
+    () => BridgeClient(transport.exchange, timeout: Duration.zero),
+    'zero timeout',
+  );
+  _expectSyncThrow<ArgumentError>(() => ItemRef('other', '42'), 'item kind');
+  _expectSyncThrow<ArgumentError>(() => ItemRef('track', '01'), 'item id');
+  _expectSyncThrow<ArgumentError>(
+    () => LoadRef('6', '18446744073709551616'),
+    'load serial',
+  );
+  _check(
+    ItemRef('track', '18446744073709551615').id == '18446744073709551615',
+    'max u64 item id accepted',
+  );
+  await client.connect('6');
+  await client.attach();
+  client.detach();
+}
+
+Future<T> _expectThrows<T>(
+  Future<Object?> Function() action,
+  String label,
+) async {
+  try {
+    await action();
+  } catch (error) {
+    if (error is T) return error as T;
+    throw StateError('$label threw ${error.runtimeType}: $error');
+  }
+  throw StateError('$label did not throw');
+}
+
+void _expectSyncThrow<T>(void Function() action, String label) {
+  try {
+    action();
+  } catch (error) {
+    if (error is T) return;
+    throw StateError('$label threw ${error.runtimeType}: $error');
+  }
+  throw StateError('$label did not throw');
+}
+
+bool _sameJson(Object? a, Object? b) {
+  if (a is Map && b is Map) {
+    return a.length == b.length &&
+        a.keys.every((k) => b.containsKey(k) && _sameJson(a[k], b[k]));
+  }
+  if (a is List && b is List) {
+    return a.length == b.length &&
+        List.generate(a.length, (i) => i).every((i) => _sameJson(a[i], b[i]));
+  }
+  return a.runtimeType == b.runtimeType && a == b;
+}
+
+void _check(bool condition, String label) {
+  if (!condition) throw StateError('check failed: $label');
+}

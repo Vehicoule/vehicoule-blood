@@ -70,6 +70,7 @@ static struct {
   pthread_t owner;
   bool started;
   bool simulate_open_failure;
+  bool shell;
   bool stop_requested;
   bool gate_closed; // test hook: the owner parks before each dequeue
   bool ready;
@@ -185,7 +186,10 @@ static void *vca_owner_main(void *unused) {
   if (enter != 0) {
     start_error = VCA_ERR_ENTER;
   } else {
-    handle = g.simulate_open_failure ? 0 : (g.wire ? vc_wire_open(g.session) : vc_open(g.session));
+    if (!g.simulate_open_failure) {
+      if (g.shell) handle = vc_shell_open(g.session);
+      else handle = g.wire ? vc_wire_open(g.session) : vc_open(g.session);
+    }
     if (handle == 0) {
       start_error = VCA_ERR_OPEN;
     } else {
@@ -216,7 +220,7 @@ static void *vca_owner_main(void *unused) {
 }
 
 static int32_t start_owner(uint64_t session, vca_listener listener,
-                           wire_listener wire, bool simulate_open_failure) {
+                           wire_listener wire, bool simulate_open_failure, bool shell) {
   if (!listener && !wire) return VCA_ERR_ARG;
 
   pthread_mutex_lock(&g.lock);
@@ -225,6 +229,7 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
     return VCA_ERR_BUSY;
   }
   g.session = session;
+  g.shell = shell;
   g.simulate_open_failure = simulate_open_failure;
   g.listener = listener;
   g.wire = wire;
@@ -262,11 +267,15 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
 }
 
 int32_t vca_start(uint64_t session, vca_listener listener, bool simulate_open_failure) {
-  return start_owner(session, listener, NULL, simulate_open_failure);
+  return start_owner(session, listener, NULL, simulate_open_failure, false);
 }
 
 int32_t vca_wire_start(uint64_t session, wire_listener listener) {
-  return start_owner(session, NULL, listener, false);
+  return start_owner(session, NULL, listener, false, false);
+}
+
+int32_t vca_shell_start(uint64_t session, wire_listener listener) {
+  return start_owner(session, NULL, listener, false, true);
 }
 
 static int64_t enqueue(uint64_t recording, bool value, const uint8_t *input, size_t size) {
