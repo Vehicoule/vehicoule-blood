@@ -86,7 +86,8 @@ public final class Check extends Activity {
                     + "\n" + check("Stereo PCM at 800 ms", AudioCheck::run)
                     + "\n" + check("Video at 1000 ms", VideoCheck::run)
                     + "\n" + check("Audio focus and delayed seek", dir -> FocusAudioCheck.run(this, dir))
-                    + "\n" + check("Permission revoke and relink", LocalFileRelinkCheck::run);
+                    + "\n" + check("Permission revoke and relink", LocalFileRelinkCheck::run)
+                    + "\n" + check("Read while listening", ReadWhileListeningCheck::run);
             android.util.Log.i("MediaCheck", "Result:\n" + result);
             runOnUiThread(() -> status.setText(result));
         }, "media-check").start();

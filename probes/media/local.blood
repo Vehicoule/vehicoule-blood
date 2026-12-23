@@ -19,6 +19,7 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     let edition = vehicoule.Edition { id: 8 }
     let book_item: vehicoule.Item = .Book(edition)
     let layout = vehicoule.Layout { edition, id: 1 }
+    let mark = vehicoule.BookmarkId { id: 7 }
     if restore {
         let .Ok(state) = try storage.load(path, 2) else { return 10 }
         let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
@@ -31,6 +32,11 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
         if resumed.position_ms != 1300 || Media.render(backup, resumed.position_ms, 700) != 2000 { return 14 }
         let .Some(anchor) = model.passage(edition) else { return 15 }
         let .Some(page) = model.page(layout) else { return 16 }
+        let .Some(saved_mark) = model.bookmarks().get(mark) else { return 47 }
+        let expected_loc: vehicoule.BookmarkLocation = .Passage { edition, passage: anchor }
+        if saved_mark.name != "Reflow anchor" || saved_mark.location != expected_loc {
+            return 48
+        }
         if anchor.section != 0 || Media.read_book(books, 0, anchor.offset) >= 0 { return 42 }
         if Media.read_book(books, 1, page) >= 0 { return 43 }
         let files = app.LocalFiles.new(2)
@@ -71,8 +77,12 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     if Media.read_book(books, 0, offset.to_u64()) != 0 || Media.read_book(books, 1, 1) != 0 { return 53 }
     files.verified(mut catalog, book_primary) catch { app.StaleVerification {} => return 54, vehicoule.SourceConflict { .. } => return 54 }
     if catalog.resolve(book_item) != .Some(.File(3)) { return 55 }
-    let _ = model.mark_passage(edition, vehicoule.Passage { section: 0, offset: offset.to_u64() })
+    let anchor = vehicoule.Passage { section: 0, offset: offset.to_u64() }
+    let _ = model.mark_passage(edition, anchor)
     let _ = model.mark_page(layout, 1)
+    if model.add_bookmark(mark, "Reflow anchor", .Passage { edition, passage: anchor }) != .BookmarkChanged(mark) {
+        return 74
+    }
 
     // Real POSIX permission revocation (chmod 0000) while files remain at their original paths.
     if Media.set_mode("$books/book.txt", 0) != 0 { return 56 }
@@ -112,6 +122,11 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     if model.source_sample(retry, first, .None, 42) != .None { return 35 }
     let end = Media.render(backup, position_ms, 500)
     if end != 1300 || model.source_sample(retry, request, .None, end.to_u64()) != .Position(request.load) { return 36 }
+    // Reflow the relinked book while music remains active at 1300 ms and confirm both states stay intact.
+    if Media.read_book(books_copy, 0, offset.to_u64()) != 0 { return 75 }
+    if model.passage(edition) != .Some(anchor) { return 76 }
+    let .Some(still_active) = model.active() else { return 77 }
+    if still_active.load != request.load || still_active.position_ms != 1300 { return 78 }
     let saved = try storage.save(path, model.library_view(), model.sessions_view(), model.metadata_view(),
         vehicoule.History.new(0), storage.Resources.new())
     if !saved.is_ok() { return 37 }

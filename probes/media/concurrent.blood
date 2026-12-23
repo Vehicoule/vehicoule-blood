@@ -1,0 +1,144 @@
+namespace mediaprobe
+
+// Concurrent reading + music playback session backed by app.Application and SQLite v5.
+
+priv struct ConcurrentSession {
+    priv model: app.Application
+    priv load: vehicoule.Load
+    priv edition: vehicoule.Edition
+    priv bookmark_id: vehicoule.BookmarkId
+}
+
+priv fn concurrent_open_inner(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let song = vehicoule.Recording { id: 3 }
+    let edition = vehicoule.Edition { id: 8 }
+    let entry = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 0
+    }
+    let .Some(playback) = model.play_music(entry) else { return 0 }
+    let _ = model.save(.Track(song))
+    let _ = model.save(.Book(edition))
+    let state = ConcurrentSession {
+        model: move model,
+        load: playback.load,
+        edition,
+        bookmark_id: vehicoule.BookmarkId { id: 7 }
+    }
+    match std.hot.try_box_new<ConcurrentSession>(move state) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_concurrent_open")
+pub fn concurrent_open(session: u64) -> u64 {
+    concurrent_open_inner(session)
+}
+
+priv fn concurrent_music_pos_inner(handle: u64, ms: u64) -> bool {
+    let result = std.hot.try_with_box_mut<ConcurrentSession, bool>(handle) { state =>
+        state.model.position(state.load, ms) == .Position(state.load)
+    }
+    result ?? false
+}
+
+@export("vc_concurrent_music_pos")
+pub fn concurrent_music_pos(handle: u64, ms: u64) -> bool {
+    concurrent_music_pos_inner(handle, ms)
+}
+
+priv fn concurrent_mark_reading_inner(handle: u64, section: u64, offset: u64) -> bool {
+    let result = std.hot.try_with_box_mut<ConcurrentSession, bool>(handle) { state =>
+        let .Some(before) = state.model.active() else { return false }
+        if before.load != state.load { return false }
+        let passage = vehicoule.Passage { section, offset }
+        if state.model.mark_passage(state.edition, passage) != .PassageChanged(state.edition) {
+            return false
+        }
+        let place: vehicoule.BookmarkLocation = .Passage { edition: state.edition, passage }
+        if state.model.add_bookmark(state.bookmark_id, "Reflow anchor", place)
+            != .BookmarkChanged(state.bookmark_id) {
+            return false
+        }
+        let .Some(after) = state.model.active() else { return false }
+        after.load == state.load && after.position_ms == before.position_ms
+    }
+    result ?? false
+}
+
+@export("vc_concurrent_mark_reading")
+pub fn concurrent_mark_reading(handle: u64, section: u64, offset: u64) -> bool {
+    concurrent_mark_reading_inner(handle, section, offset)
+}
+
+priv fn concurrent_save_inner(handle: u64, path: str) -> bool needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<ConcurrentSession, bool>(handle) { state =>
+        let .Some(active) = state.model.active() else { return false }
+        if active.load != state.load || active.position_ms == 0 { return false }
+        if state.model.passage(state.edition).is_none() { return false }
+        if !state.model.pause(state.load) { return false }
+        let saved = try storage.save(path, state.model.library_view(), state.model.sessions_view(),
+            state.model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+        saved.is_ok()
+    }
+    result ?? false
+}
+
+@export("vc_concurrent_save")
+pub fn concurrent_save(handle: u64, input: [u8]) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } { concurrent_save_inner(handle, path) }
+}
+
+priv fn concurrent_restore_check_inner(path: str, expected_music_ms: u64, expected_offset: u64) -> bool
+    needs { std.sys.Fs }
+{
+    let .Ok(state) = try storage.load(path, 2) else { return false }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if restored.active().is_some() { return false }
+    let .Some(entry) = restored.selected() else { return false }
+    let .Some(resumed) = restored.play_music(entry) else { return false }
+    if resumed.position_ms != expected_music_ms { return false }
+    let edition = vehicoule.Edition { id: 8 }
+    let expected_passage = vehicoule.Passage { section: 0, offset: expected_offset }
+    if restored.passage(edition) != .Some(expected_passage) { return false }
+    let mark = vehicoule.BookmarkId { id: 7 }
+    let .Some(saved) = restored.bookmarks().get(mark) else { return false }
+    saved.name == "Reflow anchor"
+        && saved.location == .Passage { edition, passage: expected_passage }
+}
+
+@export("vc_concurrent_restore_check")
+pub fn concurrent_restore_check(input: [u8], expected_music_ms: u64, expected_offset: u64) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        concurrent_restore_check_inner(path, expected_music_ms, expected_offset)
+    }
+}
+
+@export("vc_concurrent_close")
+pub fn concurrent_close(handle: u64) -> bool {
+    std.hot.try_box_drop<ConcurrentSession>(handle)
+}
+
+test "concurrent reading keeps passage, bookmark and active music independent across SQLite v5 restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-concurrent-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "concurrent.db")
+
+        let handle = concurrent_open_inner(1)
+        assert handle != 0
+        assert concurrent_music_pos_inner(handle, 600)
+        assert concurrent_mark_reading_inner(handle, 0, 245)
+        assert concurrent_music_pos_inner(handle, 1150)
+        assert concurrent_save_inner(handle, db)
+        assert std.hot.try_box_drop<ConcurrentSession>(handle)
+        assert concurrent_restore_check_inner(db, 1150, 245)
+        assert !concurrent_restore_check_inner(db, 600, 245)
+        assert !concurrent_restore_check_inner(db, 1150, 244)
+    }
+}

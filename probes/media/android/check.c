@@ -250,4 +250,64 @@ JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_LocalFileRelinkCheck_re
     return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
 }
 
+// Concurrent reading + audible AudioTrack session runs strictly on the media-check worker thread.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentOpen(
+        JNIEnv *env, jclass type, jlong session) {
+    (void)env; (void)type;
+    if (session <= 0 || blood_thread_enter() != 0) return 0;
+    uint64_t handle = vc_concurrent_open((uint64_t)session);
+    if (!handle || blood_last_trap_code()) {
+        blood_thread_leave();
+        return 0;
+    }
+    return (jlong)handle;
+}
 
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentMusicPos(
+        JNIEnv *env, jclass type, jlong handle, jlong ms) {
+    (void)env; (void)type;
+    if (handle == 0 || ms < 0) return JNI_FALSE;
+    bool ok = vc_concurrent_music_pos((uint64_t)handle, (uint64_t)ms);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentMarkReading(
+        JNIEnv *env, jclass type, jlong handle, jlong section, jlong offset) {
+    (void)env; (void)type;
+    if (handle == 0 || section < 0 || offset < 0) return JNI_FALSE;
+    bool ok = vc_concurrent_mark_reading((uint64_t)handle, (uint64_t)section, (uint64_t)offset);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentSave(
+        JNIEnv *env, jclass type, jlong handle, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (handle == 0 || !copy_path(env, path, db, sizeof(db))) return JNI_FALSE;
+    bool ok = vc_concurrent_save((uint64_t)handle, (const uint8_t *)db, strlen(db));
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentClose(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    bool ok = handle != 0 && vc_concurrent_close((uint64_t)handle);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_ReadWhileListeningCheck_concurrentRestoreCheck(
+        JNIEnv *env, jclass type, jbyteArray path, jlong expectedMusicMs, jlong expectedOffset) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || expectedMusicMs < 0 || expectedOffset < 0
+            || blood_thread_enter() != 0) {
+        return JNI_FALSE;
+    }
+    bool ok = vc_concurrent_restore_check(
+            (const uint8_t *)db, strlen(db), (uint64_t)expectedMusicMs, (uint64_t)expectedOffset);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
+}
