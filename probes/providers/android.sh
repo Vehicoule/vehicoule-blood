@@ -1,0 +1,70 @@
+#!/bin/sh
+# macOS only. Cross-build the reference host adapter from the host.sh archives.
+set -eu
+fail() { echo "error: $*" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || fail "this probe requires the macOS NDK toolchain"
+for tool in cargo rustc git tar; do
+    command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
+done
+here=$(cd "$(dirname "$0")" && pwd)
+reference="$here/../../../vehicoule"
+pin=fdbb0820e47b6c6c59d0eca2e90a6a992217fe4e
+[ "$(git -C "$reference" rev-parse HEAD)" = "$pin" ] || {
+    echo "Expected vehicoule at $pin" >&2
+    exit 1
+}
+
+ndk_pinned="$HOME/Library/Android/sdk/ndk/30.0.16248370"
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+    ANDROID_NDK_HOME=$ndk_pinned
+fi
+ANDROID_NDK_ROOT=$ANDROID_NDK_HOME
+export ANDROID_NDK_HOME ANDROID_NDK_ROOT
+ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+linker="$ndk_bin/aarch64-linux-android28-clang"
+ar="$ndk_bin/llvm-ar"
+readelf="$ndk_bin/llvm-readelf"
+nm="$ndk_bin/llvm-nm"
+for tool in "$linker" "$ar" "$readelf" "$nm"; do
+    [ -x "$tool" ] || fail "required NDK executable not found: $tool"
+done
+
+target=aarch64-linux-android
+target_libdir=$(rustc --print target-libdir --target "$target" 2>/dev/null) ||
+    fail "rustc does not support $target"
+set -- "$target_libdir"/libstd-*.rlib
+[ -f "$1" ] || fail "no cached Rust standard library for $target at $target_libdir"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$linker"
+export CC_aarch64_linux_android="$linker"
+export AR_aarch64_linux_android="$ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+. "$here/pinned.sh"
+root="$out/experiment"
+host="$root/blood/probes/providers/host"
+mkdir -p "$root/vehicoule" "$root/vehicoule-plugins" "$host/src"
+tar -xf "$out/plugins.tar" -C "$root/vehicoule-plugins"
+git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
+tar -xf "$out/runtime.tar" -C "$root/vehicoule"
+cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
+cp "$here/host/src/lib.rs" "$host/src/"
+"$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" \
+    --target "$target" --locked --offline --quiet
+
+so="$CARGO_TARGET_DIR/$target/debug/libprovider_host_probe.so"
+[ -s "$so" ] || fail "cargo produced no $so"
+"$readelf" -h "$so" > "$out/header.txt"
+grep -q 'Class:.*ELF64' "$out/header.txt" || fail "expected an ELF64 binary"
+grep -q 'Type:.*DYN' "$out/header.txt" || fail "expected a shared object"
+grep -q 'Machine:.*AArch64' "$out/header.txt" || fail "expected an AArch64 binary"
+"$readelf" -d "$so" > "$out/dynamic.txt"
+grep -Fq 'Shared library: [libc.so]' "$out/dynamic.txt" || fail "libc.so is not linked"
+grep -Fq 'Shared library: [libdl.so]' "$out/dynamic.txt" || fail "libdl.so is not linked"
+"$nm" -D --defined-only "$so" > "$out/symbols.txt"
+grep -Eq '[[:space:]]T[[:space:]]fixture_invoke$' "$out/symbols.txt" ||
+    fail "fixture_invoke is not exported"
+"$readelf" -lW "$so" > "$out/loads.txt"
+awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }' \
+    "$out/loads.txt" || fail "LOAD segments are not aligned to 16 KiB"
+
+echo "PASS Android arm64 API 28 reference host adapter cross-build; static ELF checks only"

@@ -44,17 +44,23 @@ Neither guest declares video or books. The [contract methods](https://github.com
 - Run `sh probes/providers/ffi/check.sh` for the [Blood-to-C probe](../probes/providers/ffi/main.blood). Seven native tests on macOS arm64 cover slice lengths, the 256-byte echo limit, error codes and untouched buffer tails. This establishes the calling convention only. D06 still requires a measured Wasm host.
 - Run `sh probes/media/books.sh` for the [macOS reader check](../probes/media/books.swift). CoreText recovered a multilingual passage from a UTF-8 byte offset after reflow at two widths. PDFKit recovered a page by index. Both checks reopen generated files after loss of the original using a local copy. The coordinates live in the probe, independently of the Blood checkpoint.
 
+### Local media and Blood checkpoints on macOS 27
+
+- Run `sh probes/media/local.sh`. The [Blood driver](../probes/media/local.blood) verifies both WAV copies, loses the primary path at 800 ms and resumes on the secondary with a new load. A late sample from the first decoder is rejected. A fresh process reopens SQLite and renders the remaining 700 ms from the 1300 ms checkpoint. CoreText and PDFKit check the restored UTF-8 offset and page against generated multilingual content.
+- Run `sh probes/media/video.sh`. The [ProRes probe](../probes/media/video.swift) checks pixels and timestamps for 90 frames and seeks to frame 45. It loses the primary path while reading, then sends the decoded position to Blood. A fresh Blood process restores the same cut at 2667 ms, distinct from another cut at 400 ms. AVFoundation resumes the backup at frame 80. The probe uses a known constant frame rate when a decoded sample has no duration.
+- These checks exercise generated local files. They use offline rendering and controlled file selection, without hardware audio, display, remote streams or platform permission prompts.
+
 ### In-process signed guests
 
 Run `sh probes/providers/host.sh` on macOS arm64 with cached Cargo dependencies and both pinned sibling repositories. The [driver](../probes/providers/host.sh) archives both revisions before compiling the [reference host adapter](../probes/providers/host/src/lib.rs). The [Blood caller](../probes/providers/main.blood) checks a disabled provider, then calls the native adapter with an eight-byte buffer and a 1 MiB buffer. Each call creates a fresh runtime with default limits, verifies the signed catalogue at the current time, activates LRCLIB 0.3.0 and replays one recorded GET. The short buffer remains intact. Application accepts the returned timeline on the active load and ignores it on a replacement load.
 
 The same driver activates YTM 0.4.1 for search and resolution. A round-tripped explicit ID binding maps one hit to a known recording. Other hits remain unresolved. Blood requests resolution by the original opaque ID. The adapter checks the response ID and a nonempty list of HTTPS streams, then discards the recorded URLs. Disabling the provider prevents further selection. The [search tests](../app/provider_search_tests.blood) cover stale responses, mixed media, conflicting kinds, malformed output and partial failure. The core and application suite passed 520 tests without cached verdicts.
 
-The query, provider and grant are controlled fixtures. No live HTTP, persistent trust, Android execution or Flutter playback is involved. D06 still requires lifecycle, cancellation and performance evidence.
+The query, provider and grant are controlled fixtures. No live HTTP, persistent trust, Android execution or Flutter playback is involved. Run `sh probes/providers/android.sh` to cross-build the same adapter for Android arm64 API 28. Static ELF checks passed for Bionic, the exported entry point and 16 KiB segment alignment. The fixture loader still reads macOS build paths. Android execution requires packaged fixture data. D06 still requires lifecycle, cancellation and performance evidence.
 
 ## Next
 
-1. Connect playback and reading to Blood using local files. Exercise the host limits and lifecycle under D06. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
+1. Persist opaque provider IDs alongside stream associations. Package signed guest fixtures for Android. Exercise the host limits and lifecycle under D06. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

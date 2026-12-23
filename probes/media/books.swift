@@ -388,7 +388,9 @@ func run() throws {
     print("PASS multilingual book, UTF-8 anchor across two CoreText reflows, fixed-layout PDF via PDFKit, reopen, resume, loss and copy")
 }
 
-do { try run() } catch {
-    fputs("FAIL books: \(error)\n", stderr)
-    exit(1)
+#if !MEDIA_ADAPTER
+@main
+struct Standalone {
+    static func main() throws { try run() }
 }
+#endif

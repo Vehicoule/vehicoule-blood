@@ -97,7 +97,9 @@ func run() throws {
     print("PASS stereo WAV, 88200 frames, seek, reopen, unlink and resume from copy")
 }
 
-do { try run() } catch {
-    fputs("FAIL audio: \(error)\n", stderr)
-    exit(1)
+#if !MEDIA_ADAPTER
+@main
+struct Standalone {
+    static func main() throws { try run() }
 }
+#endif

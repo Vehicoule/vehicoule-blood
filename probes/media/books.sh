@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-swiftc -O -o "$out/books" books.swift
+swiftc -parse-as-library -O -o "$out/books" books.swift
 
 timer=$(command -v gtimeout || command -v timeout) || {
     echo "Install timeout or gtimeout" >&2

@@ -1,0 +1,12 @@
+Package {
+    name: "mediaprobe"
+    entry: "mediaprobe.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+    ffi: Ffi { symbols: ["audio_create", "audio_read", "book_create", "book_read"], common: Link { c_sources: ["local.c"] } }
+    deps: [
+        Dep { name: "vehicoule" }
+        Dep { name: "app" }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
