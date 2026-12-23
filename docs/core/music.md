@@ -17,3 +17,9 @@ The private tracklist stores a flat recording index beside occurrence details. R
 ## Remaining integration
 
 The current checkpoint retains library and session identities only. Verify credit order, unresolved artists, optional values and occurrence numbers after a metadata store restart. Exercise provider refresh with absent disc numbers, selective updates and conflicting credits before treating provider metadata as authoritative.
+
+## Recording matching
+
+The [matcher](../../core/matching.blood) receives a provider entry and canonical candidates from the host. A unique existing provider association or an explicit candidate choice can identify a recording. Before accepting either, compare all observations for that recording. Conflicting known takes or conflicting nonempty ISRCs require review, including when a provider key matches. Empty codes provide no evidence. The adapter supplies normalized codes and take classifications.
+
+Title and ISRC matches alone require review. The [application operation](../../app/matching.blood) only links an accepted recording. A source already owned by another item reports SourceConflict and keeps its owner. Linking does not enable a provider or add an item to the saved list. Manual correction and undo, discovery of candidate recordings and audio verification remain separate work.

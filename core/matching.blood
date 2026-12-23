@@ -1,0 +1,118 @@
+namespace vehicoule
+
+/// The kind of take a candidate represents. Distinct takes are distinct
+/// recordings; the matcher never merges across a take boundary.
+@derive(Copy, Eq)
+pub enum TakeKind {
+    Unknown
+    Studio
+    Live
+    Remaster
+}
+
+/// Explicit evidence an adapter or the host supplies about one candidate.
+/// Each field is a fact; the matcher applies conservative rules, never scores.
+@derive(Eq)
+pub struct CandidateEvidence {
+    pub recording: Recording
+    pub provider: Provider
+    pub entry: u64
+    pub isrc: Option<str> = .None
+    pub take: TakeKind = .Unknown
+    pub title_matches: bool = false
+}
+
+/// Why a match was refused or deferred. Typed so the caller can react.
+@derive(Copy, Eq)
+pub enum MatchReason {
+    NoCandidates
+    NoEvidence
+    TitleOnly
+    IsrcAlone
+    ConflictingIsrc
+    EditionConflict
+    Ambiguous
+}
+
+/// The conservative match outcome. Only provider equivalence or an explicit
+/// user decision produce Match; title or ISRC alone never do.
+@derive(Copy, Eq)
+pub enum MatchDecision {
+    Match { recording: Recording }
+    Review { reason: MatchReason }
+    NoMatch { reason: MatchReason }
+}
+
+/// Validate every observation of the proposed recording. A stale provider key
+/// or an explicit selection must never silently erase contradictory metadata.
+priv fn checked_recording(target: CandidateEvidence, candidates: [CandidateEvidence], chosen: Recording) -> MatchDecision {
+    let found = false
+    let take = target.take
+    let first_code: Option<u64> = .None
+    let conflict = false
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if c.recording != chosen { continue }
+        found = true
+        if c.take != .Unknown {
+            if take != .Unknown && take != c.take { return .Review(.EditionConflict) }
+            take = c.take
+        }
+        if c.isrc is .Some(code) {
+            if code.is_empty() { continue }
+            if target.isrc is .Some(previous) {
+                if !previous.is_empty() && previous != code { conflict = true }
+            }
+            if first_code is .Some(index) {
+                if candidates[index].isrc != c.isrc { conflict = true }
+            } else { first_code = .Some(i) }
+        }
+    }
+    if !found { return .NoMatch(.NoEvidence) }
+    if conflict { return .Review(.ConflictingIsrc) }
+    .Match(chosen)
+}
+
+/// Results are independent of candidate order. A title or ISRC alone can
+/// suggest a review but cannot authorize a link.
+pub fn decide_match(target: CandidateEvidence, candidates: [CandidateEvidence], user_confirmed: Option<Recording>) -> MatchDecision {
+    if candidates.is_empty() { return .NoMatch(.NoCandidates) }
+    if user_confirmed is .Some(chosen) { return checked_recording(target, candidates, chosen) }
+
+    let equivalent: Option<Recording> = .None
+    for c in candidates {
+        if c.provider != target.provider || c.entry != target.entry { continue }
+        if equivalent is .Some(other) {
+            if other != c.recording { return .Review(.Ambiguous) }
+        }
+        equivalent = .Some(c.recording)
+    }
+    if equivalent is .Some(chosen) { return checked_recording(target, candidates, chosen) }
+
+    let same_code: Option<Recording> = .None
+    let ambiguous = false
+    let isrc_conflict = false
+    let edition_conflict = false
+    let title_match = false
+    for c in candidates {
+        if target.take != .Unknown && c.take != .Unknown && c.take != target.take {
+            edition_conflict = true
+            continue
+        }
+        if target.isrc is .Some(want) && !want.is_empty() {
+            if c.isrc is .Some(got) && !got.is_empty() {
+                if got == want {
+                    if same_code is .Some(previous) && previous != c.recording { ambiguous = true }
+                    same_code = .Some(c.recording)
+                } else { isrc_conflict = true }
+            }
+        }
+        if c.title_matches { title_match = true }
+    }
+    if isrc_conflict { return .Review(.ConflictingIsrc) }
+    if ambiguous { return .Review(.Ambiguous) }
+    if same_code.is_some() { return .Review(.IsrcAlone) }
+    if edition_conflict { return .Review(.EditionConflict) }
+    if title_match { return .Review(.TitleOnly) }
+    .NoMatch(.NoEvidence)
+}

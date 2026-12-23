@@ -1,0 +1,25 @@
+namespace app
+
+test "matching links only a confirmed source and never silently reassigns it" {
+    let device = vehicoule.Catalog.new()
+    let provider = vehicoule.Provider { id: 8 }
+    let incoming = vehicoule.CandidateEvidence {
+        provider, entry: 3, recording: vehicoule.Recording { id: 90 }, take: .Studio
+    }
+    let recording = vehicoule.Recording { id: 1 }
+    let other = vehicoule.Recording { id: 2 }
+    let candidates: [vehicoule.CandidateEvidence] = [
+        vehicoule.CandidateEvidence { provider, entry: 4, recording, title_matches: true },
+        vehicoule.CandidateEvidence { provider, entry: 5, recording: other, title_matches: true }
+    ]
+    let source: vehicoule.Source = .Stream { provider, entry: 3 }
+    assert link_recording(mut device, incoming, candidates, .None)? == .Review(.TitleOnly)
+    assert device.owner(source).is_none()
+    assert link_recording(mut device, incoming, candidates, .Some(recording))? == .Match(recording)
+    assert device.resolve(.Track(recording)).is_none()
+    device.set_enabled(provider, true)
+    assert device.resolve(.Track(recording)) == .Some(source)
+    assert (try link_recording(mut device, incoming, candidates, .Some(other))).is_err()
+    assert device.owner(source) == .Some(.Track(recording))
+    assert device.resolve(.Track(other)).is_none()
+}

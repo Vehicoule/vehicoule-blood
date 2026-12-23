@@ -5,7 +5,7 @@ The [audit notes](inventory.md) describe the starting revisions. Recommendations
 | Journey | Current evidence | Remaining acceptance test and owner |
 | --- | --- | --- |
 | Save, favorite, unsave | [Application test](../../app/save_tests.blood) covers a library snapshot and independent active playback. | Storage must restore metadata and preserve membership after process death. |
-| Correct a source association | [Catalog tests](../../core/catalog_tests.blood) reject conflicting owners. | Core must reject ambiguous matches and stale reassignment without changing progress. |
+| Correct a source association | [Matching tests](../../core/matching_tests.blood) cover ambiguous evidence and conflicting takes. [Link tests](../../app/matching_tests.blood) protect existing owners. | Implement explicit correction and undo with stale-owner checks. |
 | Lose an offline copy | [Download updates](../core/downloads.md) publish verified copies and unlink revoked ones. Catalog exclusions allow another copy or enabled stream. | The host must verify bytes and grants, retry each candidate at most once and retain the current position. |
 | Browse music | [Music](../core/music.md) supports ordered credits, optional disc numbers and repeated tracks. | Preserve metadata across restart and provider refresh. Verify artist and album navigation. |
 | Search across providers | [Search](../core/search.md) handles partial replies, cancellation and stable final ordering. | Connect provider requests, deadlines and pagination. Contract SearchInput has a limit and no cursor. |

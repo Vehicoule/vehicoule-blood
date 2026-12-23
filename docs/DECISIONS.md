@@ -39,6 +39,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D37 | Manual skips follow effective queue order while music is active. Only repeat-all wraps. | Users can leave a repeated track. At a boundary, preserve the current load and pending seek. |
 | D38 | Scope lyric timelines and video track choices to the current load. | An old response for the same recording or cut must never replace a new selection. |
 | D39 | Keep long-lived Blood application handles on one native owner thread for the Flutter integration trial. | The macOS [probe](migration/flutter-bridge.md) demonstrates cross-thread refusal and queued delivery across Dart awaits. Android qualification remains open. |
+| D40 | Verify known take and ISRC conflicts even for an exact provider reference or a user-selected candidate. Treat title and ISRC alone as review evidence. | Reused provider keys and inconsistent metadata must not merge distinct performances. A confirmed match still respects the existing source owner. |
 
 ## Under evaluation
 
