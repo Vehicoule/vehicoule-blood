@@ -1,0 +1,94 @@
+namespace app
+
+test "provider refs bind plugin IDs one to one with reverse lookup" {
+    let refs = ProviderRefs.new()
+    let ytm = vehicoule.Provider { id: 8 }
+    let other = vehicoule.Provider { id: 9 }
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    assert refs.provider_for("org.vehicoule.ytm") == .Some(ytm)
+    assert refs.plugin_for(ytm) == .Some("org.vehicoule.ytm")
+    assert refs.provider_for("org.vehicoule.other") == .None
+    assert refs.plugin_for(other) == .None
+}
+
+test "provider refs reject conflicting plugin binds without changes" {
+    let refs = ProviderRefs.new()
+    let ytm = vehicoule.Provider { id: 8 }
+    let other = vehicoule.Provider { id: 9 }
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    let .Err(.PluginBound { existing }) = try refs.bind_provider("org.vehicoule.ytm", other) else { fail NotFound {} }
+    assert existing == ytm
+    let .Err(.ProviderBound { existing: plugin }) = try refs.bind_provider("org.vehicoule.other", ytm) else { fail NotFound {} }
+    assert plugin == "org.vehicoule.ytm"
+    assert refs.provider_for("org.vehicoule.ytm") == .Some(ytm)
+    assert refs.plugin_for(ytm) == .Some("org.vehicoule.ytm")
+    assert refs.provider_for("org.vehicoule.other") == .None
+    assert refs.plugin_for(other) == .None
+    refs.bind_provider("org.vehicoule.other", other)?
+    assert refs.provider_for("org.vehicoule.other") == .Some(other)
+    assert refs.plugin_for(other) == .Some("org.vehicoule.other")
+}
+
+test "provider refs bind nonnumeric media IDs one to one with reverse lookup" {
+    let refs = ProviderRefs.new()
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    assert refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") == .Some(42)
+    assert refs.media_for("org.vehicoule.ytm", 42) == .Some("dQw4w9WgXcQ")
+    assert refs.entry_for("org.vehicoule.ytm", "abc123") == .None
+    assert refs.media_for("org.vehicoule.ytm", 7) == .None
+    assert refs.entry_for("org.vehicoule.other", "dQw4w9WgXcQ") == .None
+    assert refs.media_for("org.vehicoule.other", 42) == .None
+}
+
+test "provider refs reject conflicting media binds without changes" {
+    let refs = ProviderRefs.new()
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    let .Err(.MediaBound { existing }) = try refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 43) else { fail NotFound {} }
+    assert existing == 42
+    let .Err(.EntryBound { existing: media }) = try refs.bind_media("org.vehicoule.ytm", "abc123", 42) else { fail NotFound {} }
+    assert media == "dQw4w9WgXcQ"
+    assert refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") == .Some(42)
+    assert refs.media_for("org.vehicoule.ytm", 42) == .Some("dQw4w9WgXcQ")
+    assert refs.entry_for("org.vehicoule.ytm", "abc123") == .None
+    assert refs.media_for("org.vehicoule.ytm", 43) == .None
+    refs.bind_media("org.vehicoule.ytm", "abc123", 43)?
+    assert refs.entry_for("org.vehicoule.ytm", "abc123") == .Some(43)
+    assert refs.media_for("org.vehicoule.ytm", 43) == .Some("abc123")
+}
+
+test "provider refs scope media IDs and entries to their plugin" {
+    let refs = ProviderRefs.new()
+    refs.bind_media("org.vehicoule.ytm", "shared-id", 7)?
+    refs.bind_media("org.vehicoule.other", "shared-id", 7)?
+    assert refs.entry_for("org.vehicoule.ytm", "shared-id") == .Some(7)
+    assert refs.entry_for("org.vehicoule.other", "shared-id") == .Some(7)
+    assert refs.media_for("org.vehicoule.ytm", 7) == .Some("shared-id")
+    assert refs.media_for("org.vehicoule.other", 7) == .Some("shared-id")
+    refs.bind_media("org.vehicoule.ytm", "second", 8)?
+    assert refs.entry_for("org.vehicoule.other", "second") == .None
+    assert refs.media_for("org.vehicoule.other", 8) == .None
+}
+
+test "provider refs never infer identity from string shape" {
+    let refs = ProviderRefs.new()
+    refs.bind_media("org.vehicoule.ytm", "007", 7)?
+    assert refs.entry_for("org.vehicoule.ytm", "007") == .Some(7)
+    assert refs.entry_for("org.vehicoule.ytm", "7") == .None
+    assert refs.entry_for("org.vehicoule.ytm", "7.0") == .None
+    refs.bind_provider("org.vehicoule.ytm", vehicoule.Provider { id: 7 })?
+    assert refs.provider_for("org.vehicoule.ytm") == .Some(vehicoule.Provider { id: 7 })
+    assert refs.provider_for("7") == .None
+    assert refs.plugin_for(vehicoule.Provider { id: 7 }) == .Some("org.vehicoule.ytm")
+}
+
+test "provider refs keep plugin and media bindings independent" {
+    let refs = ProviderRefs.new()
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    assert refs.provider_for("org.vehicoule.ytm") == .None
+    refs.bind_provider("org.vehicoule.ytm", vehicoule.Provider { id: 8 })?
+    assert refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") == .Some(42)
+    assert refs.media_for("org.vehicoule.ytm", 42) == .Some("dQw4w9WgXcQ")
+    assert refs.plugin_for(vehicoule.Provider { id: 8 }) == .Some("org.vehicoule.ytm")
+}

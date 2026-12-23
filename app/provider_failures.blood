@@ -1,0 +1,39 @@
+namespace app
+
+/// Only no_match advances to another lyrics provider. An unavailable
+/// response can indicate restricted content. Preserve the refusal.
+pub fn classify_lyrics_failure(code: str) -> LyricsFailure {
+    match code {
+        "no_match" => .Unavailable
+        "unavailable" => .ProviderUnavailable
+        "offline" => .Transient
+        "transient" => .Transient
+        "rate_limited" => .RateLimited
+        _ => .ProviderError
+    }
+}
+
+/// Only a transient failure permits immediate source fallback. The host
+/// owns retryAfterMs and reports explicit access revocations separately.
+pub fn classify_playback_failure(code: str) -> PlaybackFailure {
+    match code {
+        "transient" => .Transient
+        "offline" => .Transient
+        "no_match" => .Unavailable
+        "unavailable" => .Unavailable
+        "rate_limited" => .RateLimited
+        _ => .ProviderError
+    }
+}
+
+/// Classify one contract error for partial search. A provider settles
+/// exactly once per request, so no code can retry or redispatch. The
+/// host call deadline — "plugin_failure" with subcode "timeout" —
+/// settles as TimedOut via SearchCoordinator.expire; every other code,
+/// subcode or unknown string settles as Failed via
+/// SearchCoordinator.failure, and the other providers' results stay in
+/// the snapshot.
+pub fn classify_search_status(code: str, subcode: Option<str>) -> SearchProviderStatus {
+    if code == "plugin_failure" && subcode == .Some("timeout") { return .TimedOut }
+    .Failed
+}

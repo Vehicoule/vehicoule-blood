@@ -11,6 +11,9 @@ pub enum LyricsFailure {
     Transient
     /// Access refused by policy. Stop the chain; do not retry.
     PolicyDenied
+    RateLimited
+    ProviderError
+    ProviderUnavailable
 }
 
 /// Identity of one lyrics fetch. The host tags every provider callback
@@ -127,7 +130,7 @@ pub fn LyricsCoordinator.cancel(mut c: LyricsCoordinator, request: LyricsRequest
 }
 
 /// Check the active load before parsing, advancing fallback or reporting an error.
-priv fn Application.accept_lyrics(app: Application, mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider) -> bool {
+priv fn accept_lyrics(app: Application, mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider) -> bool {
     if !lyrics_expected(c, request, provider) { return false }
     if app.active() is .Some(current) {
         if current.load == request.load && current.playing is .Music { return true }
@@ -137,7 +140,7 @@ priv fn Application.accept_lyrics(app: Application, mut c: LyricsCoordinator, re
 }
 
 pub fn Application.lyrics_failed(app: Application, mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, failure: LyricsFailure) -> LyricsReply {
-    if !app.accept_lyrics(mut c, request, provider) { return .Ignored }
+    if !accept_lyrics(app, mut c, request, provider) { return .Ignored }
     c.failed(request, provider, failure)
 }
 
@@ -153,7 +156,7 @@ pub fn Application.begin_lyrics(app: Application, mut coordinator: LyricsCoordin
 /// is applied only when the load is still the active music load; a stale
 /// load or a superseded request leaves fresh lyrics untouched.
 pub fn Application.receive_lyrics_text(mut app: Application, mut coordinator: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, text: str) -> LyricsReply {
-    if !app.accept_lyrics(mut coordinator, request, provider) { return .Ignored }
+    if !accept_lyrics(app, mut coordinator, request, provider) { return .Ignored }
     let timeline = try {
         vehicoule.Lyrics.parse_lrc(text)?
     } catch {
@@ -181,7 +184,7 @@ pub fn Application.authorize_lyrics(app: Application, mut c: LyricsCoordinator, 
     let next = reply
     loop {
         let .Fetch { request, provider } = next else { return next }
-        if !app.accept_lyrics(mut c, request, provider) { return .Ignored }
+        if !accept_lyrics(app, mut c, request, provider) { return .Ignored }
         if catalog.can_fetch_lyrics(provider) { return next }
         next = c.unavailable(request, provider)
     }

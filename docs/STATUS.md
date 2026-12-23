@@ -36,6 +36,12 @@ The [pinned catalogue](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bd
 
 Neither guest declares video or books. The [contract methods](https://github.com/Vehicoule/vehicoule-plugins/blob/5e7bdd44eca1660825f5667f61e96e9dc7473852/contract/CONTRACT.md#5-methods) include stream resolution but lack a way to retrieve a book's edition structure and content. Exercise local video and book files for decoding, reading, source loss and resume. Keep remote discovery and resolution open until compatible signed guests exist and the book content contract is defined.
 
+### M5 checks on Apple Silicon
+
+- Run `sh probes/providers/verify.sh self-test` for the [catalogue verifier](../probes/providers/verify.sh). The pinned CLI accepted both releases and rejected five cases on disposable copies (modified index, changed bytes, excessive size, expired index and wrong channel).
+- The core and application suite passed 500 tests without cached verdicts. The 28 new tests cover [opaque provider IDs](../app/provider_refs_tests.blood), [failure handling](../app/provider_failures_tests.blood) and [lyrics](../app/provider_lyrics_tests.blood). The registry lives in memory. The application consumes a projection of LyricsOutput after host validation. Only no_match advances the provider chain on a contract error. Rate limits stop immediate playback retries. The host still owns retryAfterMs. These tests use synthetic outputs.
+- Run `sh probes/media/audio.sh` on macOS 27 with the Swift SDK for the [offline audio check](../probes/media/audio.swift). AVAudioEngine rendered 88,200 stereo WAV frames, sought to frame 50,000, continued on an open file after unlink and resumed at frame 70,000 from a local copy. A one-frame offset injected in a temporary build failed the sample comparison. This exercises the OS decoder independently of Blood, hardware output and the Flutter shell.
+
 ## Next
 
 1. Run signed Wasm providers from the pinned sibling through a bounded host. Connect verified guest results to Blood actions for controlled search, resolution and lyrics. Verify real media separately. Keep the trust code, contract and kernel in the sibling.

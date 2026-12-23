@@ -1,0 +1,173 @@
+namespace app
+
+priv fn pf_provider(id: u64) -> vehicoule.Provider {
+    vehicoule.Provider { id }
+}
+
+priv fn pf_lyrics_app(session: u64, track_id: u64) -> Application fails { vehicoule.QueueExhausted, NotFound } {
+    let sessions = vehicoule.Sessions.new(session)
+    let entry = sessions.enqueue(vehicoule.Recording { id: track_id })?
+    if sessions.play_music(entry).is_none() { fail NotFound {} }
+    Application.new(vehicoule.Library.new(), move sessions)
+}
+
+test "lyrics classification advances the chain only on no_match" {
+    assert classify_lyrics_failure("no_match") == .Unavailable
+    for code in ["transient", "offline"] {
+        assert classify_lyrics_failure(code) == .Transient
+    }
+    // Refused, unsupported, host-owned and unknown codes never advance
+    // the chain; near-miss spellings are unknown and stay final.
+    assert classify_lyrics_failure("rate_limited") == .RateLimited
+    assert classify_lyrics_failure("unavailable") == .ProviderUnavailable
+    for code in ["unsupported_format", "plugin_failure", "", "No_Match", "no_match ", "policy_denied", "future_code"] {
+        assert classify_lyrics_failure(code) == .ProviderError
+    }
+}
+
+test "playback classification retries only transient and offline codes" {
+    for code in ["transient", "offline"] {
+        assert classify_playback_failure(code) == .Transient
+    }
+    for code in ["no_match", "unavailable"] {
+        assert classify_playback_failure(code) == .Unavailable
+    }
+    // Rate limiting, refusals, host-owned failures and unknown codes stop
+    // the request; none of them may fall back to another source.
+    assert classify_playback_failure("rate_limited") == .RateLimited
+    for code in ["unsupported_format", "plugin_failure", "", "policy_denied", "timeout", "future_code"] {
+        assert classify_playback_failure(code) == .ProviderError
+    }
+}
+
+test "search classification settles only the host deadline as timed out" {
+    assert classify_search_status("plugin_failure", .Some("timeout")) == .TimedOut
+    for code in ["no_match", "unavailable", "offline", "transient", "unsupported_format", "", "future_code"] {
+        assert classify_search_status(code, .None) == .Failed
+    }
+    assert classify_search_status("plugin_failure", .None) == .Failed
+    assert classify_search_status("plugin_failure", .Some("trap")) == .Failed
+    assert classify_search_status("plugin_failure", .Some("bad_signature")) == .Failed
+    assert classify_search_status("plugin_failure", .Some("policy_denied")) == .Failed
+    assert classify_search_status("plugin_failure", .Some("malformed_output")) == .Failed
+    assert classify_search_status("plugin_failure", .Some("internal")) == .Failed
+    assert classify_search_status("plugin_failure", .Some("future_subcode")) == .Failed
+    // A subcode on a non-plugin_failure code is ignored.
+    assert classify_search_status("transient", .Some("timeout")) == .Failed
+}
+
+test "policy and unknown codes never retry in any mechanism" {
+    for code in ["unavailable", "unsupported_format", "rate_limited", "", "policy_denied", "timeout", "future_code"] {
+        assert classify_lyrics_failure(code) != .Unavailable
+        assert classify_playback_failure(code) != .Transient
+        assert classify_search_status(code, .None) == .Failed
+        assert classify_search_status(code, .Some("policy_denied")) == .Failed
+        assert classify_search_status(code, .Some("timeout")) == .Failed
+    }
+    // no_match advances only the lyrics chain; playback treats it as
+    // missing content and search as a plain failure.
+    assert classify_lyrics_failure("no_match") == .Unavailable
+    assert classify_playback_failure("no_match") == .Unavailable
+    assert classify_search_status("no_match", .None) == .Failed
+    // The plugin_failure code never retries either; only its timeout
+    // subcode settles search as timed out.
+    assert classify_lyrics_failure("plugin_failure") == .ProviderError
+    assert classify_playback_failure("plugin_failure") == .ProviderError
+    assert classify_search_status("plugin_failure", .Some("timeout")) == .TimedOut
+}
+
+test "classified lyrics failures drive the existing fallback chain" {
+    let app = pf_lyrics_app(21, 21)?
+    let a = pf_provider(1)
+    let b = pf_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    // no_match advances to the next provider.
+    let advance = classify_lyrics_failure("no_match")
+    assert app.lyrics_failed(mut coordinator, request, a, advance) == .Fetch { request, provider: b }
+    // A retryable code stops the chain with the typed failure preserved.
+    let .Some(.Fetch { request: second, provider: next }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let retryable = classify_lyrics_failure("transient")
+    assert app.lyrics_failed(mut coordinator, second, next, retryable) == .Ended { load: second.load, failure: .Transient }
+    // Policy and unknown codes stop the chain as final.
+    let .Some(.Fetch { request: third, provider: third_provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let denied = classify_lyrics_failure("plugin_failure")
+    assert app.lyrics_failed(mut coordinator, third, third_provider, denied) == .Ended { load: third.load, failure: .ProviderError }
+    let .Some(.Fetch { request: fourth, provider: fourth_provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let unknown = classify_lyrics_failure("future_code")
+    assert app.lyrics_failed(mut coordinator, fourth, fourth_provider, unknown) == .Ended { load: fourth.load, failure: .ProviderError }
+    assert coordinator.current().is_none()
+}
+
+test "classified playback failures drive the existing source retry" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 31 })
+    let provider = pf_provider(31)
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    let file: vehicoule.Source = .File(2)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.set_enabled(provider, true)
+    let sessions = vehicoule.Sessions.new(31)
+    let entry = sessions.enqueue(vehicoule.Recording { id: 31 })?
+
+    // A transient code falls back to the next source, once per source.
+    let .Some(playback) = sessions.play_music(entry) else { fail NotFound {} }
+    let retry = PlaybackRetry.new()
+    let .Some(first) = retry.begin(playback.load, item, catalog, 0) else { fail NotFound {} }
+    assert first.source == file
+    let transient = classify_playback_failure("transient")
+    assert retry.failed(playback.load, file, transient, catalog) == .Retry { request: RetryRequest { load: playback.load, source: stream }, position_ms: 0 }
+
+    // Policy, rate-limit and unknown codes stop without retrying.
+    for code in ["plugin_failure", "rate_limited", "future_code"] {
+        let .Some(play) = sessions.play_music(entry) else { fail NotFound {} }
+        let fresh = PlaybackRetry.new()
+        let .Some(request) = fresh.begin(play.load, item, catalog, 0) else { fail NotFound {} }
+        let failure = classify_playback_failure(code)
+        assert fresh.failed(play.load, request.source, failure, catalog) == .Stopped
+        assert fresh.current().is_none()
+        // The stop is final for this request; links stay intact.
+        assert fresh.failed(play.load, request.source, classify_playback_failure("transient"), catalog) == .Ignored
+        assert catalog.resolve(item) == .Some(file)
+    }
+}
+
+test "classified search statuses settle one provider and keep partial results" {
+    let a = pf_provider(1)
+    let b = pf_provider(2)
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+
+    // The host deadline settles as timed out; the other provider's items
+    // stay in the complete result.
+    let coordinator = SearchCoordinator.new(41)
+    let .Some(request) = coordinator.begin([a, b], 8) else { fail NotFound {} }
+    assert coordinator.succeed(request, a, [track])
+    let deadline = classify_search_status("plugin_failure", .Some("timeout"))
+    assert deadline == .TimedOut
+    assert coordinator.expire(request, b)
+    assert coordinator.status(request, b) == .Some(.TimedOut)
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.items.len() == 1
+    assert result.items[0] == track
+    assert result.providers[0].status == .Succeeded
+    assert result.providers[1].status == .TimedOut
+
+    // Every other code settles as failed and still preserves the partial
+    // snapshot; a settled provider is never redispatched.
+    for code in ["transient", "offline", "no_match", "unavailable", "unsupported_format", "plugin_failure", "future_code"] {
+        let fresh = SearchCoordinator.new(42)
+        let .Some(req) = fresh.begin([a, b], 8) else { fail NotFound {} }
+        assert fresh.succeed(req, a, [track])
+        let status = classify_search_status(code, .None)
+        assert status == .Failed
+        assert fresh.failure(req, b)
+        assert fresh.status(req, b) == .Some(.Failed)
+        assert !fresh.failure(req, b)
+        let .Some(snapshot) = fresh.snapshot(req) else { fail NotFound {} }
+        assert snapshot.items.len() == 1
+        assert snapshot.items[0] == track
+        assert snapshot.providers[1].status == .Failed
+    }
+}
