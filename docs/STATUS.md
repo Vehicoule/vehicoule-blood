@@ -66,6 +66,8 @@ Build with `sh probes/media/android.sh` using the Android SDK, NDK and debug key
 
 The same APK passed [audio recovery](../probes/media/android/AudioCheck.java) on two launches. MediaExtractor and MediaCodec decoded a two-second stereo WAV at 44.1 kHz. After deleting the original, a new Blood session restored 800 ms from SQLite. The copy started at frame 35,280 and every remaining sample matched the generated signal within two PCM units. The probe checks decoding without sending sound to an output device.
 
+[Video recovery](../probes/media/android/VideoCheck.java) passed twice in the same suite. The Android 14 emulator encoded 30 AVC frames at 10 fps, saved the cut position through Blood, deleted the original and decoded the copy. A second decode used the restored 1,000 ms seek target. The test verifies presentation times and pixel content from frame 10 through frame 29. It exercises local decoding without displaying a video surface in Flutter.
+
 ### Android provider check
 
 Run `sh probes/providers/device.sh` on macOS with the Android 36 SDK, build tools 36.0.0, NDK 30.0.16248370, a JDK, the standard Android debug keystore and the Rust arm64 Android target. The [builder](../probes/providers/device.sh) produces `probes/providers/.blood/device/provider.apk`. Install it on an arm64 emulator and launch Vehicoule Provider Check (`org.vehicoule.providercheck`). A worker thread calls the same Blood entry point as the macOS probe through JNI. Nonzero Blood results or runtime traps fail the check. The Android 14 emulator reported PASS for LRCLIB and YTM. The [manifest](../probes/providers/device/AndroidManifest.xml) requests no permissions. The [cross-build](../probes/providers/android.sh) also checks Bionic, the exported adapter entry point and 16 KiB segment alignment.
@@ -78,7 +80,7 @@ Run `sh probes/providers/host.sh` for nine Rust host tests followed by the Blood
 
 ## Next
 
-1. Exercise real Android media and offline resume. D06 still needs warm instance reuse, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
+1. Connect the verified local media paths to playback controls and test live provider access. D06 still needs warm instance reuse, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

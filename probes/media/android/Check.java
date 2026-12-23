@@ -55,7 +55,8 @@ public final class Check extends Activity {
         new Thread(() -> {
             System.loadLibrary("mediacheck");
             String result = check("UTF-8 passage and PDF", BookCheck::run)
-                    + "\n" + check("Stereo PCM at 800 ms", AudioCheck::run);
+                    + "\n" + check("Stereo PCM at 800 ms", AudioCheck::run)
+                    + "\n" + check("Video at 1000 ms", VideoCheck::run);
             runOnUiThread(() -> status.setText(result));
         }, "media-check").start();
     }
