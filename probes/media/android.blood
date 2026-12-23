@@ -1,0 +1,59 @@
+namespace mediaprobe
+
+// Each fixture owns a fresh database. Restore into a different session before
+// handing the saved coordinate back to the Android decoder or reader.
+@export("vc_media_resume")
+pub fn android_resume(input: [u8], kind: u64, value: u64) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { round_trip(path, kind, value) }
+}
+
+priv fn round_trip(path: str, kind: u64, value: u64) -> u64 needs { std.sys.Fs } {
+    let edition = vehicoule.Edition { id: 8 }
+    let layout = vehicoule.Layout { edition, id: 1 }
+    let cut = vehicoule.Cut { id: 9 }
+    if value != 0 {
+        let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+        match kind {
+            1 => {
+                let .Ok(entry) = try model.enqueue(vehicoule.Recording { id: 3 }) else { return 0 }
+                let .Some(current) = model.play_music(entry) else { return 0 }
+                let _ = model.position(current.load, value)
+            }
+            2 => {
+                let .Some(current) = model.play_video(cut) else { return 0 }
+                let _ = model.position(current.load, value)
+            }
+            3 => { let _ = model.mark_passage(edition, vehicoule.Passage { section: 0, offset: value }) }
+            4 => { let _ = model.mark_page(layout, value) }
+            _ => return 0
+        }
+        let saved = try storage.save(path, model.library_view(), model.sessions_view(), model.metadata_view(),
+            vehicoule.History.new(0), storage.Resources.new())
+        if !saved.is_ok() { return 0 }
+        return value
+    }
+    let .Ok(state) = try storage.load(path, 2) else { return 0 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if restored.active().is_some() { return 0 }
+    match kind {
+        1 => {
+            let .Some(entry) = restored.selected() else { return 0 }
+            let .Some(track) = restored.play_music(entry) else { return 0 }
+            track.position_ms
+        }
+        2 => {
+            let .Some(video) = restored.play_video(cut) else { return 0 }
+            video.position_ms
+        }
+        3 => {
+            let .Some(anchor) = restored.passage(edition) else { return 0 }
+            anchor.offset
+        }
+        _ => {
+            let .Some(page) = restored.page(layout) else { return 0 }
+            page
+        }
+    }
+}

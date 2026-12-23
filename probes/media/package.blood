@@ -2,7 +2,7 @@ Package {
     name: "mediaprobe"
     entry: "mediaprobe.main"
     caps: [.Fs, .Env, .Clock, .Stdio]
-    ffi: Ffi { symbols: ["audio_create", "audio_read", "book_create", "book_read"], common: Link { c_sources: ["local.c"] } }
+    ffi: Ffi { symbols: ["vc_media_resume", "audio_create", "audio_read", "book_create", "book_read"], common: Link { c_sources: ["local.c"] } }
     deps: [
         Dep { name: "vehicoule" }
         Dep { name: "app" }
