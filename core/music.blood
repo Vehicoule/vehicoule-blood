@@ -8,6 +8,7 @@ pub struct Artist { pub id: u64 }
 pub struct AlbumInfo {
     pub title: str
     pub artist: Artist
+    pub credits: Vec<ArtistCredit> = []
     pub artwork: Option<u64>
 }
 
@@ -16,12 +17,26 @@ pub struct ArtistInfo {
     pub name: str
 }
 
-/// Album IDs match Item.Album. Tracklists live apart from metadata so a
-/// metadata refresh never drops them.
+/// One position on an album. The same recording can appear on several discs
+/// or at several positions; each occurrence carries its own optional numbers.
+@derive(Copy, Eq)
+pub struct TrackOccurrence {
+    pub recording: Recording
+    pub disc_number: Option<u32>
+    pub track_number: Option<u32>
+}
+
+// Both views are immutable and replaced together. Build the flat index once
+// so rendering and playlist actions can borrow recordings without copying.
+priv struct Tracklist {
+    recordings: Vec<Recording>
+    rows: Vec<TrackOccurrence>
+}
+
 pub struct Music {
     priv artists: Map<Artist, ArtistInfo>
     priv albums: Map<u64, AlbumInfo>
-    priv tracklists: Map<u64, Vec<Recording>>
+    priv tracklists: Map<u64, Tracklist>
 }
 
 pub fn Music.new() -> Music {
@@ -45,13 +60,54 @@ pub fn Music.album(m: Music, id: u64) -> Option<view AlbumInfo> from { m } {
 }
 
 /// Unknown albums are rejected. Re-setting tracks replaces the previous list.
+/// Each recording gets an occurrence without disc or track numbers.
 pub fn Music.set_tracks(mut m: Music, id: u64, move tracks: Vec<Recording>) -> bool {
     if !m.albums.contains(id) { return false }
-    m.tracklists.insert(id, move tracks)
+    let occurrences = Vec.with_capacity<TrackOccurrence>(tracks.len())
+    for track in tracks.view_of() {
+        occurrences.push(TrackOccurrence { recording: track, disc_number: .None, track_number: .None })
+    }
+    m.tracklists.insert(id, Tracklist { recordings: move tracks, rows: move occurrences })
     true
 }
 
+/// Unknown albums are rejected. Re-setting occurrences replaces the previous list.
+pub fn Music.set_occurrences(mut m: Music, id: u64, move occurrences: Vec<TrackOccurrence>) -> bool {
+    if !m.albums.contains(id) { return false }
+    let tracks = Vec.with_capacity<Recording>(occurrences.len())
+    for row in occurrences.view_of() { tracks.push(row.recording) }
+    m.tracklists.insert(id, Tracklist { recordings: move tracks, rows: move occurrences })
+    true
+}
+
+/// A missing list means the provider has yet to supply the tracks.
 pub fn Music.tracks(m: Music, id: u64) -> Option<[Recording]> from { m } {
-    let .Some(tracks) = m.tracklists.get_view(id) else { return .None }
-    .Some(tracks.view_of())
+    let .Some(list) = m.tracklists.get_view(id) else { return .None }
+    .Some(list.recordings.view_of())
+}
+
+pub fn Music.occurrences(m: Music, id: u64) -> Option<[TrackOccurrence]> from { m } {
+    let .Some(list) = m.tracklists.get_view(id) else { return .None }
+    .Some(list.rows.view_of())
+}
+
+/// Missing disc numbers form a separate group, even when a disc is numbered zero.
+pub fn Music.discs(m: Music, id: u64) -> Option<Vec<Option<u32>>> {
+    let .Some(rows) = m.occurrences(id) else { return .None }
+    let seen: Set<Option<u32>> = Set.new()
+    let discs = Vec.new<Option<u32>>()
+    for row in rows {
+        if seen.insert(row.disc_number) { discs.push(row.disc_number) }
+    }
+    discs.sort()
+    .Some(move discs)
+}
+
+pub fn Music.disc_tracks(m: Music, id: u64, disc: Option<u32>) -> Option<Vec<Recording>> {
+    let .Some(rows) = m.occurrences(id) else { return .None }
+    let result = Vec.new<Recording>()
+    for row in rows {
+        if row.disc_number == disc { result.push(row.recording) }
+    }
+    .Some(move result)
 }

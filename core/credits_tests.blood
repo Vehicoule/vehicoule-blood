@@ -1,0 +1,237 @@
+namespace vehicoule
+
+test "occurrences carry optional disc and track numbers" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let c = Recording { id: 3 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(1), track_number: .Some(2) },
+        TrackOccurrence { recording: c, disc_number: .Some(2), track_number: .Some(1) },
+    ])
+    let .Some(stored) = music.occurrences(10) else { fail NotFound {} }
+    assert stored.len() == 3
+    assert stored[0].recording == a
+    assert stored[0].disc_number == .Some(1)
+    assert stored[0].track_number == .Some(1)
+    assert stored[1].recording == b
+    assert stored[1].disc_number == .Some(1)
+    assert stored[1].track_number == .Some(2)
+    assert stored[2].recording == c
+    assert stored[2].disc_number == .Some(2)
+    assert stored[2].track_number == .Some(1)
+}
+
+test "set_tracks stores occurrences without disc or track numbers" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert music.set_tracks(10, [a, b, a])
+    let .Some(stored) = music.occurrences(10) else { fail NotFound {} }
+    assert stored.len() == 3
+    assert stored[0].recording == a
+    assert stored[0].disc_number.is_none()
+    assert stored[0].track_number.is_none()
+    assert stored[1].recording == b
+    assert stored[2].recording == a
+    assert stored[2].disc_number.is_none()
+}
+
+test "tracks derives the flat recording list from occurrences" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let c = Recording { id: 3 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(1), track_number: .Some(2) },
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: c, disc_number: .None, track_number: .None },
+    ])
+    let .Some(tracks) = music.tracks(10) else { fail NotFound {} }
+    assert tracks.len() == 4
+    assert tracks[0] == a
+    assert tracks[1] == b
+    assert tracks[2] == a
+    assert tracks[3] == c
+}
+
+test "discs returns sorted unique disc numbers and keeps unknown separate from zero" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let c = Recording { id: 3 }
+    let d = Recording { id: 4 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: c, disc_number: .Some(2), track_number: .Some(2) },
+        TrackOccurrence { recording: d, disc_number: .None, track_number: .Some(5) },
+        TrackOccurrence { recording: b, disc_number: .Some(0), track_number: .Some(1) },
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(2) },
+    ])
+    let .Some(discs) = music.discs(10) else { fail NotFound {} }
+    assert discs.len() == 4
+    assert discs[0] == .None
+    assert discs[1] == .Some(0)
+    assert discs[2] == .Some(1)
+    assert discs[3] == .Some(2)
+}
+
+test "disc_tracks filters by disc and preserves tracklist order" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let c = Recording { id: 3 }
+    let d = Recording { id: 4 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: c, disc_number: .Some(1), track_number: .Some(2) },
+        TrackOccurrence { recording: d, disc_number: .None, track_number: .None },
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(2) },
+    ])
+    let .Some(disc_one) = music.disc_tracks(10, .Some(1)) else { fail NotFound {} }
+    assert disc_one.len() == 2
+    assert disc_one[0] == a
+    assert disc_one[1] == c
+    let .Some(disc_two) = music.disc_tracks(10, .Some(2)) else { fail NotFound {} }
+    assert disc_two.len() == 2
+    assert disc_two[0] == b
+    assert disc_two[1] == a
+    let .Some(unnumbered) = music.disc_tracks(10, .None) else { fail NotFound {} }
+    assert unnumbered.len() == 1
+    assert unnumbered[0] == d
+    let .Some(missing) = music.disc_tracks(10, .Some(99)) else { fail NotFound {} }
+    assert missing.is_empty()
+}
+
+test "unknown album and empty tracklist stay distinct across all accessors" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    assert music.tracks(99).is_none()
+    assert music.occurrences(99).is_none()
+    assert music.discs(99).is_none()
+    assert music.disc_tracks(99, .Some(1)).is_none()
+    assert !music.set_tracks(99, [])
+    assert !music.set_occurrences(99, [])
+    assert music.set_tracks(10, [])
+    let .Some(tracks) = music.tracks(10) else { fail NotFound {} }
+    assert tracks.is_empty()
+    let .Some(occurrences) = music.occurrences(10) else { fail NotFound {} }
+    assert occurrences.is_empty()
+    let .Some(discs) = music.discs(10) else { fail NotFound {} }
+    assert discs.is_empty()
+    let .Some(unnumbered) = music.disc_tracks(10, .None) else { fail NotFound {} }
+    assert unnumbered.is_empty()
+}
+
+test "the same recording can appear on several discs and positions" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(7) },
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: a, disc_number: .None, track_number: .None },
+    ])
+    let .Some(stored) = music.occurrences(10) else { fail NotFound {} }
+    assert stored.len() == 4
+    assert stored[0].track_number == .Some(1)
+    assert stored[1].track_number == .Some(7)
+    assert stored[2].disc_number == .Some(2)
+    assert stored[3].disc_number.is_none()
+    let .Some(tracks) = music.tracks(10) else { fail NotFound {} }
+    assert tracks.len() == 4
+    assert tracks[0] == a && tracks[1] == a && tracks[2] == a && tracks[3] == a
+    let .Some(disc_one) = music.disc_tracks(10, .Some(1)) else { fail NotFound {} }
+    assert disc_one.len() == 2
+    let .Some(disc_two) = music.disc_tracks(10, .Some(2)) else { fail NotFound {} }
+    assert disc_two.len() == 1
+    let .Some(unnumbered) = music.disc_tracks(10, .None) else { fail NotFound {} }
+    assert unnumbered.len() == 1
+}
+
+test "metadata refresh preserves occurrences and set methods replace each other" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Old Title", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(2), track_number: .Some(1) },
+    ])
+    music.put_album(10, AlbumInfo { title: "New Title", artist, artwork: .Some(42) })
+    let .Some(info) = music.album(10) else { fail NotFound {} }
+    assert info.title == "New Title"
+    let .Some(stored) = music.occurrences(10) else { fail NotFound {} }
+    assert stored.len() == 2
+    assert stored[0].disc_number == .Some(1)
+    assert stored[1].disc_number == .Some(2)
+    assert music.set_tracks(10, [b])
+    let .Some(after_tracks) = music.occurrences(10) else { fail NotFound {} }
+    assert after_tracks.len() == 1
+    assert after_tracks[0].recording == b
+    assert after_tracks[0].disc_number.is_none()
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: a, disc_number: .Some(3), track_number: .Some(1) },
+    ])
+    let .Some(after_occurrences) = music.occurrences(10) else { fail NotFound {} }
+    assert after_occurrences.len() == 1
+    assert after_occurrences[0].recording == a
+    assert after_occurrences[0].disc_number == .Some(3)
+    let .Some(tracks) = music.tracks(10) else { fail NotFound {} }
+    assert tracks.len() == 1 && tracks[0] == a
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn album_count(music: Music, album: u64) -> u64 {
+    let .Some(tracks) = music.tracks(album) else { return 0 }
+    let .Some(rows) = music.occurrences(album) else { return 0 }
+    assert tracks.len() == rows.len()
+    for i in 0..rows.len() { assert tracks[i] == rows[i].recording }
+    tracks.len()
+}
+
+test "album views stay aligned after replacing a numbered list with flat tracks" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_album(10, AlbumInfo { title: "Record", artist, artwork: .None, credits: [
+        ArtistCredit { name: "First", artist: .Some(artist) },
+        ArtistCredit { name: "Guest" }
+    ] })
+    let .Some(album) = music.album(10) else { fail NotFound {} }
+    assert album.credits.len() == 2 && album.credits[1].artist.is_none()
+    let a = Recording { id: 3 }
+    let b = Recording { id: 4 }
+    assert music.set_occurrences(10, [
+        TrackOccurrence { recording: b, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: a, disc_number: .None, track_number: .None }
+    ])
+    assert album_count(music, 10) == 2
+    assert music.set_tracks(10, [a, b, a])
+    assert album_count(music, 10) == 3
+}

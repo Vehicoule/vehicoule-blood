@@ -149,3 +149,24 @@ test "reordering preserves row keys, shared metadata and playback" {
     }
     assert app.items().len() == 0 && app.active() == .Some(active)
 }
+
+test "structured credits retain provider spelling and unknown artist identity" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let song = vehicoule.Recording { id: 3 }
+    let artist = vehicoule.Artist { id: 1 }
+    let info = vehicoule.TrackInfo {
+        title: "Echo", artist: "A feat. B", artwork: .None,
+        credits: [
+            vehicoule.ArtistCredit { name: "A", artist: .Some(artist) },
+            vehicoule.ArtistCredit { name: "B" }
+        ],
+        duration_ms: .Some(123000), isrc: .Some("USABC2600001"), explicit: .Some(false)
+    }
+    assert model.set_track_info(song, move info) == .TrackInfoChanged(song)
+    let .Some(row) = model.track_info(song) else { fail NotFound {} }
+    assert row.artist == "A feat. B" && row.credits.len() == 2
+    assert row.credits[0].artist == .Some(artist)
+    assert row.credits[1].artist.is_none() && row.credits[1].name == "B"
+    assert row.duration_ms == .Some(123000) && row.explicit == .Some(false)
+    assert model.items().is_empty()
+}
