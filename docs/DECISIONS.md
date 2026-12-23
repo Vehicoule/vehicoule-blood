@@ -14,7 +14,7 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D09 | Exclude Claude models under the [contribution policy](../CONTRIBUTING.md#model-policy). | The same client can route tasks to different models. |
 | D10 | Prioritize streaming while supporting local files and optional downloads. | A user can start immediately and keep a library across source changes. |
 | D11 | Plan for cross-device sync. Separate saved state from device access now. | A track may be available from different sources on each device. |
-| D12 | Keep the selected music entry and its position. Store video progress by cut and reading progress by edition and layout. | Returning to music should restore the correct duplicate. Alternate cuts and translations can have different positions. |
+| D12 | Keep the selected music entry and its position. Store video progress by cut and reading progress by edition and layout. | Pausing or watching video preserves music progress. Selecting B and then returning to A starts A at zero. Alternate cuts and translations can have different positions. |
 | D13 | Issue a new load for each playback attempt and restore paused. | Delayed events from a previous attempt must never advance the queue. |
 | D14 | Keep the [application boundary](ARCHITECTURE.md#application-boundary-m21) independent of the UI toolkit. | Views can be replaced and workflows tested without a renderer. |
 | D15 | Build [controls](UI.md#blood-components) as screens need them. Defer decorative motion. | Input, accessibility and navigation come first. |

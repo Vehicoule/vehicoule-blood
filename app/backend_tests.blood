@@ -108,3 +108,37 @@ test "rejected seeks keep confirmed progress and pause retires pending requests"
     assert !app.finish_seek(b, .Some(500))
     assert app.position(resumed.load, 55) == .Position(resumed.load)
 }
+
+test "unrelated edits and retired callbacks preserve the current seek" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(27))
+    let a = app.enqueue(vehicoule.Recording { id: 8 })
+    let b = app.enqueue(vehicoule.Recording { id: 9 })
+    let .Some(old) = app.play_music(a) else { fail NotFound {} }
+    let .Some(active) = app.play_music(b) else { fail NotFound {} }
+    let .Some(request) = app.seek(active.load, 800) else { fail NotFound {} }
+    assert app.ended(old.load) == .Ignored
+    assert !app.pause(old.load)
+    assert app.remove_queued(a)
+    assert app.play_music(a).is_none()
+    assert app.pending_seek() == .Some(request)
+    assert app.finish_seek(request, .Some(800))
+    let .Some(last) = app.seek(active.load, 1000) else { fail NotFound {} }
+    assert app.ended(active.load) == .Stopped
+    assert !app.finish_seek(last, .Some(1000))
+}
+
+test "only the selected music occurrence resumes after a pause" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(28))
+    let a = app.enqueue(vehicoule.Recording { id: 1 })
+    let b = app.enqueue(vehicoule.Recording { id: 2 })
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+    let _ = app.position(first.load, 500)
+    assert app.pause(first.load)
+    let .Some(resumed) = app.play_music(a) else { fail NotFound {} }
+    assert resumed.position_ms == 500
+    let .Some(other) = app.play_music(b) else { fail NotFound {} }
+    assert other.position_ms == 0
+    let _ = app.position(other.load, 250)
+    let .Some(restarted) = app.play_music(a) else { fail NotFound {} }
+    assert restarted.position_ms == 0 && restarted.load != resumed.load
+}

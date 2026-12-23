@@ -17,7 +17,9 @@ pub fn Application.move_queued(mut app: Application, entry: vehicoule.Entry, bef
 }
 
 pub fn Application.remove_queued(mut app: Application, entry: vehicoule.Entry) -> bool {
-    app.sessions.remove_entry(entry)
+    if !app.sessions.remove_entry(entry) { return false }
+    if app.active().is_none() { app.pending = .None }
+    true
 }
 
 pub fn Application.set_repeat(mut app: Application, mode: vehicoule.Repeat) -> bool {
@@ -35,19 +37,24 @@ pub fn Application.shuffled(app: Application) -> bool { app.sessions.shuffled() 
 pub fn Application.selected(app: Application) -> Option<vehicoule.Entry> { app.sessions.selected() }
 
 pub fn Application.play_music(mut app: Application, entry: vehicoule.Entry) -> Option<vehicoule.Playback> {
-    app.sessions.play_music(entry)
+    let .Some(playback) = app.sessions.play_music(entry) else { return .None }
+    app.pending = .None
+    .Some(playback)
 }
 
 /// Reject a stop or backend error referring to a superseded load.
 pub fn Application.pause(mut app: Application, load: vehicoule.Load) -> bool {
     let .Some(current) = app.active() else { return false }
     if current.load != load { return false }
+    app.pending = .None
     app.sessions.pause()
     true
 }
 
 pub fn Application.ended(mut app: Application, load: vehicoule.Load) -> vehicoule.EndResult {
-    app.sessions.ended(load)
+    let result = app.sessions.ended(load)
+    if result != .Ignored { app.pending = .None }
+    result
 }
 
 /// Only the backend confirmation changes the resumable position.
