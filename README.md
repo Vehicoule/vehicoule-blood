@@ -18,7 +18,7 @@ From the repository root, fetch the locked dependencies and run the checks.
 ./dev test
 ```
 
-Run `./dev test app` for headless library actions, `./dev bench` for optimized benchmarks and `./dev stats` for tracked source line counts. Use `./dev doctor` to inspect tool versions and `./dev --help` for individual targets.
+Run `./dev test app` for headless library actions, `./dev test storage` for the [restart probe](probes/storage/README.md), `./dev bench` for optimized benchmarks and `./dev stats` for tracked source line counts. Use `./dev doctor` to inspect tool versions and `./dev --help` for individual targets.
 
 [Contributing](CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/DECISIONS.md) · [Agent instructions](AGENTS.md)
 

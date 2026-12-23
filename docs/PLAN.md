@@ -35,7 +35,9 @@ Model recording, cut and edition identity from the start. Add medium-specific fi
 ### Phase 1 progress
 
 - In memory, [track metadata](../core/metadata_tests.blood) supports a title, artist credit and optional artwork reference. [Playlist edits](../core/library_tests.blood) support append, removal and moves by occurrence. [Application tests](../app/application_tests.blood) cover repeated commands and unchanged playback.
-- Next, expose playlist creation, renaming and deletion, support batch additions, and join row metadata with device availability. Model albums and artist identities separately from display credits.
+- [Artists and albums](../core/music.blood) have separate identities and ordered tracklists. [Playlist actions](../app/playlists.blood) include creation, rename, deletion, batch additions and adding a whole album. [Availability](../app/availability_tests.blood) reflects the device catalog without mutating saved state.
+- The [storage probe](../probes/storage/README.md) restores synthetic queue rows after clean exits and process termination on either side of a commit on macOS. The product still needs a versioned adapter, real library data and migration tests.
+- Next, verify a compact Library layout with missing artwork and unavailable recordings. Exercise an editable queue against a fake playback backend independently of the view.
 - The [M2 stages](#m2-stages) track the rendering trial and visual review independently.
 
 ## M1 scenarios

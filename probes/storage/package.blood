@@ -1,0 +1,9 @@
+Package {
+    name: "storageprobe"
+    toolchain: "0.0.19"
+    entry: "storageprobe.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

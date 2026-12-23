@@ -1,13 +1,13 @@
 namespace dev
 
-priv const TARGETS: [str; 6] = ["dev", "core", "app", "web", "wasm", "render"]
+priv const TARGETS: [str; 7] = ["dev", "core", "app", "web", "wasm", "render", "storage"]
 
 priv const USAGE: str = """
 Usage: ./dev <command> [target] [--json] [--verbose]
   doctor                            Check Blood, Node and Wasm tools
   setup                             Verify tools and fetch locked dependencies
-  check [dev|core|app|web|wasm|render]  Check types and lint project sources
-  test  [dev|core|app|web|wasm|render]  Run tests (select render for Metal on macOS)
+  check [dev|core|app|web|wasm|render|storage]  Check types and lint project sources
+  test  [dev|core|app|web|wasm|render|storage]  Run tests (select render for Metal on macOS)
   stats                             Count nonblank tracked source lines
   bench                             Run core and application benchmarks
   test video                        Decode the H.264 fixture and check Metal pixels
@@ -98,7 +98,7 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
         steps.push(step("clang", ".", std.sys.Env.var("WASM_CC") ?? "clang", ["--version"]))
         steps.push(step("wasm-ld", ".", std.sys.Env.var("WASM_LD") ?? "wasm-ld", ["--version"]))
         if r.action == "setup" {
-            for probe in ["web", "render"] {
+            for probe in ["web", "render", "storage"] {
                 steps.push(step("$probe.fetch", "../../probes/$probe", "blood", ["pkg", "fetch"]))
             }
         }
@@ -129,6 +129,10 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
             }
             steps.push(step("$target.lint", cwd, "blood", move files))
         } else {
+            if target == "storage" {
+                steps.push(step("storage.restart", cwd, "node", ["roundtrip.mjs"]))
+                continue
+            }
             if target != "wasm" {
                 steps.push(step("$target.native", cwd, "blood", ["test"]))
             }

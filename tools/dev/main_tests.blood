@@ -38,7 +38,7 @@ test "core runs natively in both focused and full plans" {
         assert focused.len() == 1
         assert focused[0].name == "core.native"
         let all = plan(Request { action: "test" })
-        assert all.len() == 7
+        assert all.len() == 8
         assert all[1].name == focused[0].name
         assert all[2].name == "app.native"
         let app = plan(Request { action: "check", target: "app" })
@@ -106,4 +106,16 @@ test "stats separate test files and omit dependencies and generated sources" {
     assert source_group("app/package.lock") == ""
     assert source_group("tools/vendor/a.c") == ""
     assert source_group(".agents/skills/a.blood") == ""
+}
+
+test "storage checks the package and exercises a process restart" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "storage"]) else { fail NotFound {} }
+        let steps = plan(r)
+        assert steps.len() == 1 && steps[0].name == "storage.restart"
+        let checks = plan(Request { action: "check", target: "storage" })
+        assert checks.len() == 2 && checks[1].name == "storage.lint"
+        let setup = plan(Request { action: "setup" })
+        assert setup[setup.len() - 1].name == "storage.fetch"
+    }
 }
