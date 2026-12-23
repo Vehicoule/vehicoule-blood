@@ -1,0 +1,65 @@
+namespace vehicoule
+
+test "same names on different artists and albums stay independent" {
+    let music = Music.new()
+    let artist_a = Artist { id: 1 }
+    let artist_b = Artist { id: 2 }
+    music.put_artist(artist_a, ArtistInfo { name: "Shared Name" })
+    music.put_artist(artist_b, ArtistInfo { name: "Shared Name" })
+    music.put_album(10, AlbumInfo { title: "Shared Title", artist: artist_a, artwork: .None })
+    music.put_album(20, AlbumInfo { title: "Shared Title", artist: artist_b, artwork: .Some(5) })
+    let .Some(info_a) = music.artist(artist_a) else { fail NotFound {} }
+    let .Some(info_b) = music.artist(artist_b) else { fail NotFound {} }
+    assert info_a.name == "Shared Name"
+    assert info_b.name == "Shared Name"
+    let .Some(album_a) = music.album(10) else { fail NotFound {} }
+    let .Some(album_b) = music.album(20) else { fail NotFound {} }
+    assert album_a.title == "Shared Title"
+    assert album_b.title == "Shared Title"
+    assert album_a.artist == artist_a
+    assert album_b.artist == artist_b
+    assert album_a.artwork == .None
+    assert album_b.artwork == .Some(5)
+}
+
+test "tracklists preserve order and duplicates" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(10, AlbumInfo { title: "Album", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert music.set_tracks(10, [a, b, a])
+    let .Some(stored) = music.tracks(10) else { fail NotFound {} }
+    assert stored.len() == 3
+    assert stored[0] == a
+    assert stored[1] == b
+    assert stored[2] == a
+}
+
+test "unknown album is rejected and metadata refresh preserves tracks" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    assert !music.set_tracks(99, [])
+    assert music.tracks(99).is_none()
+    assert music.album(99).is_none()
+    assert music.artist(Artist { id: 99 }).is_none()
+    music.put_album(10, AlbumInfo { title: "Old Title", artist, artwork: .None })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert music.set_tracks(10, [a, b])
+    music.put_album(10, AlbumInfo { title: "New Title", artist, artwork: .Some(42) })
+    let .Some(info) = music.album(10) else { fail NotFound {} }
+    assert info.title == "New Title"
+    assert info.artwork == .Some(42)
+    let .Some(stored) = music.tracks(10) else { fail NotFound {} }
+    assert stored.len() == 2
+    assert stored[0] == a
+    assert stored[1] == b
+    let c = Recording { id: 3 }
+    assert music.set_tracks(10, [c])
+    let .Some(replaced) = music.tracks(10) else { fail NotFound {} }
+    assert replaced.len() == 1
+    assert replaced[0] == c
+}

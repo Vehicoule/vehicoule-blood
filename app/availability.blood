@@ -1,0 +1,19 @@
+namespace app
+
+/// The host keeps device access separate from portable library state.
+@derive(Copy, Eq)
+pub enum Availability {
+    Unavailable
+    Stream { provider: vehicoule.Provider }
+    File
+    Download
+}
+
+pub fn availability(catalog: vehicoule.Catalog, item: vehicoule.Item) -> Availability {
+    match catalog.resolve(item) {
+        .None => .Unavailable
+        .Some(.Stream { provider, entry: _ }) => .Stream(provider)
+        .Some(.File(_)) => .File
+        .Some(.Download(_)) => .Download
+    }
+}

@@ -14,6 +14,10 @@ Call typed methods and use the returned `Change` to choose what to refresh. Trac
 
 [Metadata](../core/metadata.blood) stores display titles, artist credits and optional artwork references by recording. The application lends the same details to each occurrence. Updating a title or receiving a cover does not save the recording or change playback.
 
+[Music](../core/music.blood) holds artist identities and album details. The album key is the same ID as `Item.Album`. A recording's display credit can differ from its album artist. Album metadata and ordered tracklists arrive independently. A missing list means the tracks have not been supplied. A known empty list has zero entries. [Adding an album](../app/playlists.blood) copies the recording IDs in their current order, including duplicates. Later catalog changes leave that playlist untouched.
+
+The host passes the local catalog to [availability](../app/availability.blood) when rendering a row. A stream exposes the provider identity. File and download choices expose only the source kind. Resolve again before playback because access may have changed since the row was drawn.
+
 Fixtures supply [canonical IDs](../core/identity.blood). Link sources only after establishing equivalence. Titles alone are insufficient.
 
 - Give live takes and remasters separate recording IDs by default.

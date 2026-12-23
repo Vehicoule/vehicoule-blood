@@ -1,0 +1,54 @@
+namespace app
+
+test "adding an album takes a snapshot while playlist deletion leaves playback alone" {
+    let artist = vehicoule.Artist { id: 2 }
+    let music = vehicoule.Music.new()
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "Artist" })
+    music.put_album(5, vehicoule.AlbumInfo { title: "Record", artist, artwork: .None })
+    let a = vehicoule.Recording { id: 10 }
+    let b = vehicoule.Recording { id: 11 }
+    assert music.set_tracks(5, [a, b, a])
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(a)
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(vehicoule.Library.new(), move sessions)
+    let p = vehicoule.Playlist { id: 4 }
+    assert app.append_album(p, music, 5) == .None
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.playlists().len() == 1
+    assert app.append_album(p, music, 9) == .None
+    assert app.append_album(p, music, 5) == .PlaylistEdited(p)
+    assert music.set_tracks(5, [b])
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 3 && rows[0].track == a && rows[1].track == b && rows[2].track == a
+    assert rows[0].entry != rows[2].entry
+    assert app.rename_playlist(p, " Mix ") == .None
+    assert app.rename_playlist(p, "New") == .PlaylistEdited(p)
+    let .Some(name) = app.playlist_name(p) else { fail NotFound {} }
+    assert name == "New"
+    assert app.delete_playlist(p) == .PlaylistEdited(p)
+    assert app.delete_playlist(p) == .None
+    assert app.playlists().is_empty() && app.tracks(p).is_none()
+    assert app.active() == .Some(active)
+}
+
+test "missing and empty album lists leave the destination untouched" {
+    let music = vehicoule.Music.new()
+    let artist = vehicoule.Artist { id: 1 }
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "Artist" })
+    music.put_album(7, vehicoule.AlbumInfo { title: "Pending", artist, artwork: .None })
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 8 }
+    assert app.create_playlist(p, "Mix") == .PlaylistEdited(p)
+    assert app.append_many(p, [vehicoule.Recording { id: 4 }]) == .PlaylistEdited(p)
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    let old = rows[0]
+    assert music.tracks(7).is_none()
+    assert app.append_album(p, music, 7) == .None
+    assert music.set_tracks(7, [])
+    let .Some(empty) = music.tracks(7) else { fail NotFound {} }
+    assert empty.is_empty()
+    assert app.append_album(p, music, 7) == .None
+    let .Some(after) = app.tracks(p) else { fail NotFound {} }
+    assert after.len() == 1 && after[0] == old
+}

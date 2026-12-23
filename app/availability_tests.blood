@@ -1,0 +1,45 @@
+namespace app
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn playable_favorites(app: Application, device: vehicoule.Catalog, playlist: vehicoule.Playlist) -> u64 {
+    let .Some(rows) = app.tracks(playlist) else { return 0 }
+    let count = 0u64
+    for row in rows {
+        let item: vehicoule.Item = .Track(row.track)
+        let .Some(info) = app.track_info(row.track) else { continue }
+        if !info.title.is_empty() && app.is_favorite(item) && availability(device, item) != .Unavailable {
+            count += 1
+        }
+    }
+    count
+}
+
+test "visible rows follow device access without changing the saved recording" {
+    let song = vehicoule.Recording { id: 8 }
+    let item: vehicoule.Item = .Track(song)
+    let p = vehicoule.Playlist { id: 1 }
+    let library = vehicoule.Library.new()
+    library.append(p, song)
+    library.append(p, song)
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let _ = app.set_track_info(song, vehicoule.TrackInfo { title: "Signal", artist: "A", artwork: .None })
+    let _ = app.set_favorite(item, true)
+    let _ = app.save(item)
+    let phone = vehicoule.Catalog.new()
+    let laptop = vehicoule.Catalog.new()
+    let provider = vehicoule.Provider { id: 2 }
+    laptop.link(item, .Stream { provider, entry: 7 })?
+    phone.link(item, .Download(1))?
+    assert availability(phone, item) == .Download
+    assert playable_favorites(app, laptop, p) == 0
+    laptop.set_enabled(provider, true)
+    assert availability(laptop, item) == .Stream(provider)
+    assert playable_favorites(app, laptop, p) == 2
+    laptop.link(item, .File(3))?
+    laptop.set_enabled(provider, false)
+    assert availability(laptop, item) == .File
+    laptop.unlink(.File(3))
+    assert availability(laptop, item) == .Unavailable
+    assert playable_favorites(app, phone, p) == 2
+    assert app.items().len() == 1 && app.is_favorite(item)
+}

@@ -18,10 +18,44 @@ pub struct Library {
     priv saved: Set<Item>
     priv favorites: Set<Item>
     priv playlists: Map<Playlist, Vec<PlaylistRow>>
+    priv playlist_names: Map<Playlist, str>
 }
 
 pub fn Library.new() -> Library {
-    Library { serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new() }
+    Library { serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new(), playlist_names: Map.new() }
+}
+
+pub fn Library.create_playlist(mut lib: Library, playlist: Playlist, move name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || lib.playlists.contains(playlist) { return false }
+    lib.playlists.insert(playlist, Vec.new())
+    lib.playlist_names.insert(playlist, move trimmed)
+    true
+}
+
+pub fn Library.rename_playlist(mut lib: Library, playlist: Playlist, move name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || !lib.playlists.contains(playlist) { return false }
+    if lib.playlist_names.get_view(playlist) is .Some(current) {
+        if current == trimmed { return false }
+    }
+    lib.playlist_names.insert(playlist, move trimmed)
+    true
+}
+
+pub fn Library.delete_playlist(mut lib: Library, playlist: Playlist) -> bool {
+    if !lib.playlists.contains(playlist) { return false }
+    let _ = lib.playlists.shift_remove(playlist)
+    let _ = lib.playlist_names.shift_remove(playlist)
+    true
+}
+
+pub fn Library.playlist_name(lib: Library, playlist: Playlist) -> Option<view str> from { lib } {
+    lib.playlist_names.get_view(playlist)
+}
+
+pub fn Library.playlists(lib: Library) -> [Playlist] from { lib } {
+    lib.playlists.keys_view()
 }
 
 pub fn Library.save(mut lib: Library, item: Item) -> bool { lib.saved.insert(item) }
@@ -39,6 +73,12 @@ pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) {
     lib.serial += 1
     let entry = PlaylistEntry { serial: lib.serial }
     lib.playlists.push_entry(playlist, PlaylistRow { entry, track })
+}
+
+pub fn Library.append_many(mut lib: Library, playlist: Playlist, tracks: [Recording]) -> bool {
+    if tracks.is_empty() || !lib.playlists.contains(playlist) { return false }
+    for i in 0..tracks.len() { lib.append(playlist, tracks[i]) }
+    true
 }
 
 pub fn Library.tracks(lib: Library, playlist: Playlist) -> Option<[PlaylistRow]> from { lib } {

@@ -1,0 +1,57 @@
+namespace vehicoule
+
+// Artist identity is independent of display name, like Recording is of its title.
+@derive(Copy, Eq, Hash)
+pub struct Artist { pub id: u64 }
+
+@derive(Eq)
+pub struct AlbumInfo {
+    pub title: str
+    pub artist: Artist
+    pub artwork: Option<u64>
+}
+
+@derive(Eq)
+pub struct ArtistInfo {
+    pub name: str
+}
+
+/// Album IDs match Item.Album. Tracklists live apart from metadata so a
+/// metadata refresh never drops them.
+pub struct Music {
+    priv artists: Map<Artist, ArtistInfo>
+    priv albums: Map<u64, AlbumInfo>
+    priv tracklists: Map<u64, Vec<Recording>>
+}
+
+pub fn Music.new() -> Music {
+    Music { artists: Map.new(), albums: Map.new(), tracklists: Map.new() }
+}
+
+pub fn Music.put_artist(mut m: Music, artist: Artist, move info: ArtistInfo) {
+    m.artists.insert(artist, move info)
+}
+
+pub fn Music.put_album(mut m: Music, id: u64, move info: AlbumInfo) {
+    m.albums.insert(id, move info)
+}
+
+pub fn Music.artist(m: Music, artist: Artist) -> Option<view ArtistInfo> from { m } {
+    m.artists.get_view(artist)
+}
+
+pub fn Music.album(m: Music, id: u64) -> Option<view AlbumInfo> from { m } {
+    m.albums.get_view(id)
+}
+
+/// Unknown albums are rejected. Re-setting tracks replaces the previous list.
+pub fn Music.set_tracks(mut m: Music, id: u64, move tracks: Vec<Recording>) -> bool {
+    if !m.albums.contains(id) { return false }
+    m.tracklists.insert(id, move tracks)
+    true
+}
+
+pub fn Music.tracks(m: Music, id: u64) -> Option<[Recording]> from { m } {
+    let .Some(tracks) = m.tracklists.get_view(id) else { return .None }
+    .Some(tracks.view_of())
+}

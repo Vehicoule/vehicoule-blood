@@ -1,0 +1,83 @@
+namespace vehicoule
+
+test "playlist creation trims names and rejects blanks and existing lists" {
+    let lib = Library.new()
+    let p = Playlist { id: 1 }
+    assert !lib.create_playlist(p, " \t\n")
+    assert lib.playlists().is_empty()
+    assert lib.create_playlist(p, "  Mix  ")
+    let .Some(name) = lib.playlist_name(p) else { fail NotFound {} }
+    assert name == "Mix"
+    assert !lib.create_playlist(p, "Other")
+    assert lib.playlists().len() == 1
+    assert lib.playlists()[0] == p
+    let .Some(rows) = lib.tracks(p) else { fail NotFound {} }
+    assert rows.is_empty()
+}
+
+test "legacy appends are enumerable and renameable" {
+    let lib = Library.new()
+    let p = Playlist { id: 2 }
+    let missing = Playlist { id: 3 }
+    lib.append(p, Recording { id: 7 })
+    assert lib.playlists().len() == 1
+    assert lib.playlists()[0] == p
+    assert lib.playlist_name(p).is_none()
+    assert !lib.rename_playlist(missing, "Missing")
+    assert !lib.rename_playlist(p, "  ")
+    assert lib.rename_playlist(p, "  Legacy  ")
+    let .Some(name) = lib.playlist_name(p) else { fail NotFound {} }
+    assert name == "Legacy"
+    assert !lib.rename_playlist(p, " Legacy ")
+    assert !lib.create_playlist(p, "Replacement")
+}
+
+test "batch append validates its destination and preserves order and duplicates" {
+    let lib = Library.new()
+    let p = Playlist { id: 4 }
+    let missing = Playlist { id: 5 }
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert !lib.append_many(missing, [a])
+    assert lib.playlists().is_empty()
+    assert lib.create_playlist(p, "Mix")
+    assert !lib.append_many(p, [])
+    lib.append(p, a)
+    let .Some(before) = lib.tracks(p) else { fail NotFound {} }
+    let first = before[0].entry
+    assert lib.append_many(p, [b, a])
+    let .Some(rows) = lib.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 3
+    assert rows[0].entry == first && rows[0].track == a
+    assert rows[1].track == b && rows[2].track == a
+    assert rows[0].entry != rows[2].entry
+    assert !lib.append_many(p, [])
+    assert !lib.append_many(missing, [])
+    let .Some(after) = lib.tracks(p) else { fail NotFound {} }
+    assert after.len() == 3 && after[0].entry == first
+    assert lib.playlists().len() == 1
+}
+
+test "delete and recreate do not reuse entry serials" {
+    let lib = Library.new()
+    let p = Playlist { id: 6 }
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert lib.create_playlist(p, "Before")
+    assert lib.append_many(p, [a])
+    let .Some(before) = lib.tracks(p) else { fail NotFound {} }
+    let old = before[0].entry
+    assert lib.delete_playlist(p)
+    assert !lib.delete_playlist(p)
+    assert lib.tracks(p).is_none()
+    assert lib.playlist_name(p).is_none()
+    assert lib.playlists().is_empty()
+    assert lib.create_playlist(p, "After")
+    assert lib.append_many(p, [b])
+    let .Some(after) = lib.tracks(p) else { fail NotFound {} }
+    assert after.len() == 1 && after[0].track == b
+    assert after[0].entry != old
+    assert !lib.remove_entry(p, old)
+    let .Some(name) = lib.playlist_name(p) else { fail NotFound {} }
+    assert name == "After"
+}

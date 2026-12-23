@@ -22,6 +22,7 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D17 | Identify playlist occurrences separately from recordings and playback queue entries. | Removing a duplicate must preserve other rows, favorites and the active load. |
 | D18 | Deliver the first complete user journey in music while preserving cut and edition identities. | One stream, save and restart exercises the application, provider and storage boundaries early. |
 | D19 | Use Material 3 Expressive as the control reference for Blood. Reuse the Flutter navigation and layout ideas selectively. | Shared semantics and interaction states let compact and desktop layouts evolve independently. Visual approval remains open. |
+| D23 | Copy the current album track order when adding it to a playlist. | Updated album metadata or a revised tracklist must preserve user edits, duplicate rows and the queue. |
 
 ## Under evaluation
 
