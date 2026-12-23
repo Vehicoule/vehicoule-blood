@@ -33,6 +33,8 @@ Future<void> main() async {
   await _delayedReplies();
   await _stateErrors();
   await _validation();
+  await _seekAndPosition();
+  await _seekAndPositionValidation();
   print('client tests passed');
 }
 
@@ -1312,6 +1314,214 @@ Future<void> _validation() async {
   );
   await client.connect('6');
   await client.attach();
+  client.detach();
+}
+
+Future<void> _seekAndPosition() async {
+  final load = LoadRef('6', '12');
+  final events = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    step += 1;
+    if (op == 'seek' && step == 1) {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: <String, Object?>{
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+            'target_ms': '90000',
+            'serial': '5',
+          },
+        ),
+        _eventLine(session, '1', <String, Object?>{
+          'kind': 'position',
+          'load': <String, Object?>{'session': '6', 'serial': '12'},
+          'seek_serial': '5',
+        }),
+      ];
+    }
+    if (op == 'seek' && step == 2) {
+      // Unconfirmed pending seek (no position event yet).
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: <String, Object?>{
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+            'target_ms': '100000',
+            'serial': '6',
+          },
+        ),
+      ];
+    }
+    if (op == 'position' && step == 3) {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: <String, Object?>{
+            'kind': 'position',
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+          },
+        ),
+        _eventLine(session, '2', <String, Object?>{
+          'kind': 'position',
+          'load': <String, Object?>{'session': '6', 'serial': '12'},
+        }),
+      ];
+    }
+    if (op == 'position' && step == 4) {
+      // Superseded sample yields null change and no event.
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'seek' && step == 5) {
+      return [_result(id, session, 'refused', refusal: 'stale_load')];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+
+  final confirmed = await client.seek(load, '90000');
+  _check(
+    confirmed.confirmed &&
+        confirmed.load == load &&
+        confirmed.targetMs == '90000' &&
+        confirmed.serial == '5',
+    'confirmed seek',
+  );
+  _check(events.length == 1 && events.single.seq == '1', 'seek event emitted');
+
+  final pending = await client.seek(load, '100000');
+  _check(!pending.confirmed && pending.serial == '6', 'unconfirmed seek');
+
+  final moved = await client.reportPosition(load, '95000', seekSerial: '5');
+  _check(moved.changed && moved.load == load, 'applied position');
+  _check(events.length == 2 && events.last.seq == '2', 'position event');
+
+  final superseded = await client.reportPosition(load, '100', seekSerial: '4');
+  _check(!superseded.changed && superseded.load == null, 'superseded position');
+
+  final refused = await _expectThrows<BridgeRefusedException>(
+    () => client.seek(LoadRef('6', '11'), '1000'),
+    'stale load refusal',
+  );
+  _check(refused.refusal == 'stale_load', 'stale_load code');
+  client.detach();
+}
+
+Future<void> _seekAndPositionValidation() async {
+  final load = LoadRef('6', '12');
+  final events = <BridgeEvent>[];
+  var mode = 0;
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    mode += 1;
+    switch (mode) {
+      case 1:
+        // Mismatched target_ms in seek reply must suppress its event.
+        return [
+          _result(
+            id,
+            session,
+            'applied',
+            change: null,
+            value: <String, Object?>{
+              'load': <String, Object?>{'session': '6', 'serial': '12'},
+              'target_ms': '80000',
+              'serial': '5',
+            },
+          ),
+          _eventLine(session, '1', <String, Object?>{
+            'kind': 'position',
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+            'seek_serial': '5',
+          }),
+        ];
+      case 2:
+        // Mismatched seek_serial in position event must suppress it.
+        return [
+          _result(
+            id,
+            session,
+            'applied',
+            change: null,
+            value: <String, Object?>{
+              'load': <String, Object?>{'session': '6', 'serial': '12'},
+              'target_ms': '90000',
+              'serial': '5',
+            },
+          ),
+          _eventLine(session, '1', <String, Object?>{
+            'kind': 'position',
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+            'seek_serial': '4',
+          }),
+        ];
+      case 3:
+        // Mismatched load in position change must fail and suppress event.
+        return [
+          _result(
+            id,
+            session,
+            'applied',
+            change: <String, Object?>{
+              'kind': 'position',
+              'load': <String, Object?>{'session': '6', 'serial': '99'},
+            },
+          ),
+          _eventLine(session, '1', <String, Object?>{
+            'kind': 'position',
+            'load': <String, Object?>{'session': '6', 'serial': '12'},
+          }),
+        ];
+      default:
+        throw StateError('unexpected mode $mode');
+    }
+  });
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await _expectThrows<StateError>(
+    () => client.seek(load, '100'),
+    'seek while detached',
+  );
+  await _expectThrows<ArgumentError>(
+    () => client.seek(load, '01'),
+    'non-canonical target_ms',
+  );
+  await _expectThrows<ArgumentError>(
+    () => client.reportPosition(load, '100', seekSerial: '01'),
+    'non-canonical seek_serial',
+  );
+  await client.connect('6');
+  await _expectThrows<StateError>(
+    () => client.seek(load, '100'),
+    'seek before attach',
+  );
+  await client.attach();
+  await _expectThrows<BridgeProtocolException>(
+    () => client.seek(load, '90000'),
+    'mismatched seek target',
+  );
+  await _expectThrows<BridgeProtocolException>(
+    () => client.seek(load, '90000'),
+    'mismatched seek event serial',
+  );
+  await _expectThrows<BridgeProtocolException>(
+    () => client.reportPosition(load, '95000'),
+    'mismatched position load',
+  );
+  _check(events.isEmpty, 'invalid seek/position replies suppress all events');
   client.detach();
 }
 

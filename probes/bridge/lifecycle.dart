@@ -10,6 +10,7 @@ class ShellLifecycle {
   final String session;
   final ItemRef item;
   Future<void> _tail = Future.value();
+  LoadRef? _activeLoad;
   bool _closed = false;
 
   Future<T> _queue<T>(Future<T> Function() work) {
@@ -27,6 +28,7 @@ class ShellLifecycle {
         state.active == null) {
       throw BridgeProtocolException('Unexpected fixture selection');
     }
+    _activeLoad = state.active!.load;
     return state;
   }
 
@@ -43,10 +45,26 @@ class ShellLifecycle {
     }
   });
 
+  Future<SeekResult> seek(String targetMs) => _queue(() async {
+    final load = _activeLoad ?? (await _attach()).active!.load;
+    try {
+      return await client.seek(load, targetMs);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client' && error.refusal != 'stale_load') {
+        rethrow;
+      }
+      final state = await _attach();
+      return client.seek(state.active!.load, targetMs);
+    }
+  });
+
   Future<void> dispose() {
     if (!_closed) {
       _closed = true;
-      _tail = _tail.then((_) => client.detach());
+      _tail = _tail.then((_) {
+        _activeLoad = null;
+        client.detach();
+      });
     }
     return _tail;
   }

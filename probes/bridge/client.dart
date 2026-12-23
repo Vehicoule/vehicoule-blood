@@ -100,6 +100,16 @@ class LoadRef {
 
   final String session;
   final String serial;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LoadRef && session == other.session && serial == other.serial;
+
+  @override
+  int get hashCode => Object.hash(session, serial);
+
+  @override
+  String toString() => '$session:$serial';
 }
 
 /// Active playback reported by an attach snapshot.
@@ -142,6 +152,34 @@ class FavoriteResult {
 
   /// The changed item; null for a no-op.
   final ItemRef? item;
+}
+
+/// Outcome of a `seek` request.
+class SeekResult {
+  const SeekResult({
+    required this.load,
+    required this.targetMs,
+    required this.serial,
+    required this.confirmed,
+  });
+
+  final LoadRef load;
+  final String targetMs;
+  final String serial;
+
+  /// Whether a matching `position` event carrying [serial] arrived with the reply.
+  final bool confirmed;
+}
+
+/// Outcome of a `position` request.
+class PositionResult {
+  const PositionResult({required this.changed, this.load});
+
+  /// Whether the active position changed.
+  final bool changed;
+
+  /// The changed load; null for a superseded or no-op sample.
+  final LoadRef? load;
 }
 
 /// One host event decoded from a response line.
@@ -313,6 +351,72 @@ class BridgeClient {
       withClient: true,
       check: (reply, events) {
         result = _checkedFavoriteResult(reply, events, item);
+      },
+    );
+    return result!;
+  }
+
+  /// Requests a seek on [load] to [targetMs]. Requires a prior [attach].
+  ///
+  /// The reply must carry `change: null` and a matching seek token value. Any
+  /// position event arriving with the reply must match [load] and, when
+  /// carrying `seek_serial`, match the returned seek serial; otherwise the
+  /// request fails with [BridgeProtocolException] and its events are suppressed.
+  Future<SeekResult> seek(LoadRef load, String targetMs) async {
+    _validateU64(targetMs, 'targetMs');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    SeekResult? result;
+    await _send(
+      'seek',
+      <String, Object?>{
+        'load': <String, Object?>{
+          'session': load.session,
+          'serial': load.serial,
+        },
+        'target_ms': targetMs,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedSeekResult(reply, events, load, targetMs);
+      },
+    );
+    return result!;
+  }
+
+  /// Reports a backend position sample [ms] for [load], optionally tagged with
+  /// [seekSerial]. Requires a prior [attach].
+  ///
+  /// The reply change (when non-null) and every position event arriving with
+  /// the reply must carry [load]; a mismatch raises [BridgeProtocolException]
+  /// before any event is emitted.
+  Future<PositionResult> reportPosition(
+    LoadRef load,
+    String ms, {
+    String? seekSerial,
+  }) async {
+    _validateU64(ms, 'ms');
+    if (seekSerial != null) _validateU64(seekSerial, 'seekSerial');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PositionResult? result;
+    await _send(
+      'position',
+      <String, Object?>{
+        'load': <String, Object?>{
+          'session': load.session,
+          'serial': load.serial,
+        },
+        'ms': ms,
+        if (seekSerial != null) 'seek_serial': seekSerial,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPositionResult(reply, events, load);
       },
     );
     return result!;
@@ -628,6 +732,121 @@ class BridgeClient {
       }
     }
     return result;
+  }
+
+  /// Validates a seek reply and any position events arriving with it.
+  SeekResult _checkedSeekResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    LoadRef load,
+    String targetMs,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'seek returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('seek reply carries no seek value');
+    }
+    final map = value.cast<String, Object?>();
+    final replyLoad = _parseLoad(map['load'], 'seek.value.load');
+    final replyTarget = map['target_ms'];
+    final serial = map['serial'];
+    if (replyTarget is! String || serial is! String) {
+      throw BridgeProtocolException('seek value fields are not strings');
+    }
+    if (replyLoad != load) {
+      throw BridgeProtocolException(
+        'seek reply load $replyLoad does not match $load',
+      );
+    }
+    if (replyTarget != targetMs) {
+      throw BridgeProtocolException(
+        'seek reply target $replyTarget does not match $targetMs',
+      );
+    }
+    var confirmed = false;
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'position') continue;
+      final eventLoad = _parseLoad(eventMap['load'], 'event.change.load');
+      if (eventLoad != load) {
+        throw BridgeProtocolException(
+          'position event load $eventLoad does not match $load',
+        );
+      }
+      final eventSerial = eventMap['seek_serial'];
+      if (eventSerial != null) {
+        if (eventSerial != serial) {
+          throw BridgeProtocolException(
+            'position event seek_serial $eventSerial does not match $serial',
+          );
+        }
+        confirmed = true;
+      }
+    }
+    return SeekResult(
+      load: replyLoad,
+      targetMs: replyTarget,
+      serial: serial,
+      confirmed: confirmed,
+    );
+  }
+
+  /// Validates a position reply and any position events arriving with it.
+  PositionResult _checkedPositionResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    LoadRef load,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    var result = const PositionResult(changed: false);
+    if (change != null) {
+      if (change is! Map) {
+        throw BridgeProtocolException('position change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'position') {
+        throw BridgeProtocolException(
+          'position returned change kind ${changeMap['kind']}',
+        );
+      }
+      final changedLoad = _parseLoad(changeMap['load'], 'position.change.load');
+      if (changedLoad != load) {
+        throw BridgeProtocolException(
+          'position changed $changedLoad, expected $load',
+        );
+      }
+      result = PositionResult(changed: true, load: changedLoad);
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'position') continue;
+      final eventLoad = _parseLoad(eventMap['load'], 'event.change.load');
+      if (eventLoad != load) {
+        throw BridgeProtocolException(
+          'position event load $eventLoad does not match $load',
+        );
+      }
+    }
+    return result;
+  }
+
+  LoadRef _parseLoad(Object? value, String path) {
+    if (value is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    final session = map['session'];
+    final serial = map['serial'];
+    if (session is! String || serial is! String) {
+      throw BridgeProtocolException('$path fields are not strings');
+    }
+    return LoadRef(session, serial);
   }
 
   ItemRef _parseItem(Object? value, String path) {

@@ -9,12 +9,13 @@ namespace bridgeprobe
 // vc_wire_read returns the response size in bytes; a caller buffer at least that
 // large is filled with the JSON array of raw reply envelopes and consumes the
 // response once, while an undersized buffer stays untouched and the response
-// stays pending. Only persistent handles write through on favorite edits.
+// stays pending. Only persistent handles write through on favorite or position edits.
 
 priv struct WireBridge {
     priv session: app.WireSession
     priv pending: Option<str>
     priv checkpoint: Option<Checkpoint> = .None
+    priv last_seek: Option<app.Seek> = .None
 }
 
 /// Embed each raw dispatch envelope as one element of a single JSON array.
@@ -63,16 +64,49 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
                 changed_favorite(text)
             } else { .None }
             let previous = if item is .Some(key) { bridge.session.model.is_favorite(key) } else { false }
+            let prev_active = bridge.session.model.active()
             let replies = bridge.session.dispatch(text)
-            if item is .Some(key) {
-                if previous != bridge.session.model.is_favorite(key) {
-                    if bridge.checkpoint is .Some(checkpoint) {
-                        if !persist(checkpoint, bridge.session.model) {
-                            let _ = bridge.session.model.set_favorite(key, previous)
-                            return -3
+            let confirmed_seek: Option<app.Seek> = .None
+            if bridge.session.model.pending_seek() is .Some(token) {
+                if bridge.session.confirm(token, token.target_ms) is .Some(event) {
+                    replies.push(move event)
+                    confirmed_seek = .Some(token)
+                }
+            }
+            let fav_changed = if item is .Some(key) {
+                previous != bridge.session.model.is_favorite(key)
+            } else { false }
+            let pos_changed = if prev_active is .Some(prev) {
+                if bridge.session.model.active() is .Some(curr) {
+                    curr.position_ms != prev.position_ms
+                } else { false }
+            } else { false }
+            if fav_changed || pos_changed {
+                if bridge.checkpoint is .Some(checkpoint) {
+                    if !persist(checkpoint, bridge.session.model) {
+                        if fav_changed {
+                            if item is .Some(key) {
+                                let _ = bridge.session.model.set_favorite(key, previous)
+                            }
                         }
+                        if pos_changed {
+                            if prev_active is .Some(prev) {
+                                if confirmed_seek is .Some(token) {
+                                    bridge.last_seek = .Some(token)
+                                    let _ = bridge.session.model.position_after_seek(token, prev.position_ms)
+                                } else if bridge.last_seek is .Some(token) {
+                                    let _ = bridge.session.model.position_after_seek(token, prev.position_ms)
+                                } else {
+                                    let _ = bridge.session.model.position(prev.load, prev.position_ms)
+                                }
+                            }
+                        }
+                        return -3
                     }
                 }
+            }
+            if confirmed_seek is .Some(token) {
+                bridge.last_seek = .Some(token)
             }
             let payload = encode_envelopes(replies)
             // Bound control responses before marking the handle busy.

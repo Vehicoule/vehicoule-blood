@@ -23,8 +23,16 @@ Future<void> main(List<String> args) async {
         final state = await life.resume();
         if (state.favorite != (id == 7))
           throw StateError('Wrong restored favorite $id');
+        final expectedPos = id == 6 ? '0' : (id == 7 ? '90000' : '45000');
+        if (state.active?.positionMs != expectedPos) {
+          throw StateError(
+            'Wrong restored position $id: ${state.active?.positionMs} != $expectedPos',
+          );
+        }
         if (id != 8) {
           await life.setFavorite(id == 6);
+          final sought = await life.seek(id == 6 ? '90000' : '45000');
+          if (!sought.confirmed) throw StateError('Unconfirmed seek $id');
           if (!db.existsSync()) throw StateError('Uncommitted response');
         } else {
           db.writeAsStringSync('damaged');
@@ -34,6 +42,17 @@ Future<void> main(List<String> args) async {
           } on BridgeTransportException {
             if ((await life.resume()).favorite)
               throw StateError('Failed write was not rolled back');
+          }
+          try {
+            await life.seek('120000');
+            throw StateError('Accepted failed seek save');
+          } on BridgeTransportException {
+            final recovered = await life.resume();
+            if (recovered.active?.positionMs != '45000') {
+              throw StateError(
+                'Failed seek was not rolled back: ${recovered.active?.positionMs}',
+              );
+            }
           }
         }
       } finally {
@@ -54,6 +73,6 @@ Future<void> main(List<String> args) async {
     dir.deleteSync(recursive: true);
   }
   print(
-    'PASS durable owner: add, restart, remove, restart, rollback and corruption refusal',
+    'PASS durable owner: favorite/seek add, restart, edit, restart, rollback and corruption refusal',
   );
 }

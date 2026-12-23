@@ -27,7 +27,7 @@ The [async driver for payloads](../../probes/bridge/owner_test.dart) runs under 
 
 ## Lifecycle
 
-The [shell coordinator](../../probes/bridge/lifecycle.dart) orders attachment, absolute favorite edits and disposal on one queue. On a stale client refusal it reattaches once and compares the authoritative favorite before retrying. [Controlled tests](../../probes/bridge/lifecycle_test.dart) first reproduce a retired response after an applied write without serialization. They then gate the native queue to exercise both write/resume orders, a stale generation and disposal with pending work. Run them with `sh probes/bridge/async.sh`. The current single-client transport has no independent event subscription. Reattachment is the recovery path for missed updates.
+The [shell coordinator](../../probes/bridge/lifecycle.dart) orders attachment, absolute favorite edits, seeks and disposal on one queue. On a `stale_client` refusal it reattaches once and compares the authoritative favorite before retrying; for seeks, it reattaches once on `stale_client` or `stale_load` and retries against the refreshed active load. [Controlled tests](../../probes/bridge/lifecycle_test.dart) first reproduce a retired response after an applied write without serialization. They then gate the native queue to exercise write/seek ordering with resume, stale generation retries for both favorite and seek, and disposal with pending work. [Durable restart tests](../../probes/bridge/durable_test.dart) verify favorite and seek persistence across restarts, rollback of both mutations on failed saves, and corruption refusal. Run them with `sh probes/bridge/async.sh`. The current single-client transport has no independent event subscription. Reattachment is the recovery path for missed updates.
 
 ## Android cross-build
 
@@ -37,4 +37,4 @@ For a debug build supply a fresh output directory, for example `sh probes/bridge
 
 ## What remains
 
-These macOS tests use one caller and the Dart VM. The [debug runners](flutter-shell.md#verified-debug-applications) exercise Flutter on macOS and Android. [Packaged acceptance](flutter-shell.md#packaged-acceptance) verified shutdown with a pending favorite on both hosts. Keep the queue gate, failure injection and debug handle private to the probe. Do not freeze these exports as the public application ABI.
+These macOS tests use one caller and the Dart VM. The [debug runners](flutter-shell.md#verified-debug-applications) exercise Flutter on macOS and Android. [Packaged acceptance](flutter-shell.md#packaged-acceptance) verified seek, reattachment, shutdown with a pending favorite, cold restart of favorite and sought position, rollback for both mutations and corruption refusal on both hosts. Keep the queue gate, failure injection and debug handle private to the probe. Do not freeze these exports as the public application ABI.

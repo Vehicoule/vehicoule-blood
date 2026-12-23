@@ -82,9 +82,12 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   late final ShellLifecycle lifecycle;
   late final Future<void> shutdown;
   bool liked = false;
+  int loadId = 1;
+  int positionMs = 0;
   bool busy = false;
   bool attaching = false;
   static const id = 'vehicoule-sillage';
+  static const durationMs = 180000;
 
   @override
   void initState() {
@@ -107,7 +110,12 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       final snapshot = await lifecycle.resume();
       if (!mounted) return;
       liked = snapshot.favorite;
-      debugPrint('Blood attached generation ${snapshot.generation}');
+      final active = snapshot.active!;
+      loadId = int.parse(active.load.serial);
+      positionMs = int.parse(active.positionMs);
+      debugPrint(
+        'Blood attached generation ${snapshot.generation} load=$loadId pos=$positionMs',
+      );
       events.add(Connection(ready: true));
       publish();
       if (widget.ready?.isCompleted == false) widget.ready!.complete();
@@ -129,37 +137,74 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       Player(
         selected: true,
         playing: false,
-        seekable: false,
-        loadId: 1,
+        seekable: true,
+        loadId: loadId,
         track: track,
         choices: [track],
+      ),
+    );
+    events.add(
+      Position(
+        loadId: loadId,
+        positionMs: positionMs,
+        durationMs: durationMs,
+        advancing: false,
       ),
     );
   }
 
   Future<PlaybackProblem?> send(PlaybackCommand command) async {
-    if (busy ||
-        command.action != PlaybackAction.favorite ||
-        command.mediaId != id ||
-        command.liked != liked)
-      return PlaybackProblem.unavailable;
-    busy = true;
-
-    try {
-      final target = !liked;
-      final result = await lifecycle.setFavorite(target);
-      if (!mounted) return PlaybackProblem.unavailable;
-      liked = target;
-      debugPrint('Blood favorite changed=${result.changed} liked=$liked');
-      publish();
-      return null;
-    } catch (error) {
-      debugPrint("Blood favorite failed: $error");
-      if (mounted) unawaited(attach());
-      return PlaybackProblem.unavailable;
-    } finally {
-      busy = false;
+    if (busy || command.mediaId != id) return PlaybackProblem.unavailable;
+    if (command.action == PlaybackAction.favorite) {
+      if (command.liked != liked) return PlaybackProblem.unavailable;
+      busy = true;
+      try {
+        final target = !liked;
+        final result = await lifecycle.setFavorite(target);
+        if (!mounted) return PlaybackProblem.unavailable;
+        liked = target;
+        debugPrint('Blood favorite changed=${result.changed} liked=$liked');
+        publish();
+        return null;
+      } catch (error) {
+        debugPrint('Blood favorite failed: $error');
+        if (mounted) unawaited(attach());
+        return PlaybackProblem.unavailable;
+      } finally {
+        busy = false;
+      }
     }
+    if (command.action == PlaybackAction.seek) {
+      final targetMs = command.positionMs;
+      if (command.loadId != loadId ||
+          targetMs == null ||
+          targetMs < 0 ||
+          targetMs > durationMs) {
+        return PlaybackProblem.unavailable;
+      }
+      busy = true;
+      try {
+        final result = await lifecycle.seek(targetMs.toString());
+        if (!mounted || !result.confirmed) {
+          if (mounted) unawaited(attach());
+          return PlaybackProblem.unavailable;
+        }
+        loadId = int.parse(result.load.serial);
+        positionMs = int.parse(result.targetMs);
+        debugPrint(
+          'Blood seek serial=${result.serial} load=$loadId pos=$positionMs',
+        );
+        publish();
+        return null;
+      } catch (error) {
+        debugPrint('Blood seek failed: $error');
+        if (mounted) unawaited(attach());
+        return PlaybackProblem.unavailable;
+      } finally {
+        busy = false;
+      }
+    }
+    return PlaybackProblem.unavailable;
   }
 
   @override

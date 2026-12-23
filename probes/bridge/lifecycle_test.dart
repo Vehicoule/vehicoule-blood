@@ -13,10 +13,16 @@ Future<void> main(List<String> args) async {
   );
   final owner = WireOwner(lib, 6, shell: true);
   var staleOnce = false;
+  var staleSeekOnce = false;
   final client = BridgeClient((payload) {
     final command = jsonDecode(payload);
     if (staleOnce && command['op'] == 'favorite.set') {
       staleOnce = false;
+      command['client']['generation'] = '0';
+      return owner.exchange(jsonEncode(command));
+    }
+    if (staleSeekOnce && command['op'] == 'seek') {
+      staleSeekOnce = false;
       command['client']['generation'] = '0';
       return owner.exchange(jsonEncode(command));
     }
@@ -25,8 +31,10 @@ Future<void> main(List<String> args) async {
   final item = ItemRef('track', '42');
   final life = ShellLifecycle(client, '6', item);
   try {
-    if ((await life.resume()).favorite)
-      throw StateError('Expected empty favorite');
+    final initial = await life.resume();
+    if (initial.favorite || initial.active?.positionMs != '0') {
+      throw StateError('Expected empty favorite and 0 ms position');
+    }
     gate(true);
     final direct = client.setFavorite(item, true);
     final retired = direct.then(
@@ -48,22 +56,39 @@ Future<void> main(List<String> args) async {
     gate(true);
     final attach = life.resume();
     final queued = life.setFavorite(true);
+    final sought = life.seek('45000');
     gate(false);
     if ((await attach).favorite || !(await queued).changed)
       throw StateError('Write raced resume');
+    final seekRes = await sought;
+    if (!seekRes.confirmed || seekRes.targetMs != '45000')
+      throw StateError('Seek did not confirm');
+    if ((await life.resume()).active?.positionMs != '45000')
+      throw StateError('Resume lost sought position');
     staleOnce = true;
     final generation = client.generation;
     if (!(await life.setFavorite(false)).changed ||
         generation == client.generation) {
       throw StateError('Expected one reattach after stale client');
     }
+    staleSeekOnce = true;
+    final seekGen = client.generation;
+    final retriedSeek = await life.seek('90000');
+    if (!retriedSeek.confirmed ||
+        retriedSeek.targetMs != '90000' ||
+        seekGen == client.generation) {
+      throw StateError('Expected one reattach after stale client on seek');
+    }
     final last = life.setFavorite(true);
+    final lastSeek = life.seek('120000');
     await life.dispose();
-    if (!(await last).changed || client.isConnected)
-      throw StateError('Lost write on dispose');
+    if (!(await last).changed || !(await lastSeek).confirmed || client.isConnected)
+      throw StateError('Lost write or seek on dispose');
   } finally {
     gate(false);
     await owner.close();
   }
-  print('PASS lifecycle: retired reply, write before/during resume, dispose');
+  print(
+    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, dispose',
+  );
 }
