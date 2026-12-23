@@ -69,3 +69,53 @@ pub(super) fn assert_recovers(runtime: &PluginRuntime) {
     assert!(output.synced_lyrics.is_some());
     assert!(runtime.is_active(LRCLIB_ID));
 }
+
+pub(super) const YTM_ID: &str = "org.vehicoule.ytm";
+
+/// Fresh runtime with both signed guests activated from one catalog verification.
+pub(super) fn dual_runtime() -> PluginRuntime {
+    let runtime = PluginRuntime::new(Limits::default());
+    let verification = runtime
+        .verify_catalog(TRUST_ANCHOR, &[KEYS], INDEX, index_time())
+        .expect("verify signed catalog");
+    for (plugin_id, wasm) in [(LRCLIB_ID, LRCLIB_WASM), (YTM_ID, YTM_WASM)] {
+        let entry = verification
+            .index
+            .payload()
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .expect("signed catalog entry");
+        runtime
+            .activate(&verification.index, &entry.id, wasm)
+            .expect("activate signed guest");
+    }
+    runtime
+}
+
+/// The recorded YTM search query shared by the overlapping-call probes.
+pub(super) fn search_input() -> SearchInput {
+    SearchInput {
+        query: "Queen Bohemian Rhapsody".into(),
+        universe: Some("music".into()),
+        kind: Some("track".into()),
+        limit: 5,
+        locale: None,
+    }
+}
+
+/// Replays the recorded YTM search fixture on `runtime` and checks the output.
+pub(super) fn assert_search_recovers(runtime: &PluginRuntime) {
+    let transport = Arc::new(
+        FixtureTransport::from_embedded(YTM_FIXTURE, YTM_ID).expect("embedded YTM fixture"),
+    );
+    let input = search_input();
+    let output: SearchOutput = runtime
+        .invoke_with_custom_transport(YTM_ID, "search", &input, transport)
+        .expect("recorded YTM search must recover the call");
+    assert_eq!(output.query, input.query);
+    assert!(!output.items.is_empty());
+    assert!(output.items.len() <= input.limit);
+    assert!(output.items.iter().all(|item| item.kind == "track"));
+    assert!(runtime.is_active(YTM_ID));
+}

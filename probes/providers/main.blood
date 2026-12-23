@@ -27,7 +27,7 @@ pub fn main() -> u8 {
         }
         let session = Fixture.open()
         if session == 0 { return 5 }
-        let code = run_offline(session, mut out)
+        let code = run_offline(session, mut out, false)
         let closed = Fixture.close(session)
         if code != 0 { return code }
         if closed != 0 { return 40 }
@@ -44,7 +44,7 @@ priv fn run_trust_mode(dir: [u8], mode: i64, mut out: [u8]) -> u8 needs { Fixtur
     if mode == 3 {
         let session = Fixture.open_trust(dir, 0)
         if session == 0 { return 54 }
-        let code = run_offline(session, mut out)
+        let code = run_offline(session, mut out, true)
         let closed = Fixture.close(session)
         if code != 0 { return code }
         if closed != 0 { return 55 }
@@ -72,12 +72,14 @@ priv fn run_trust_mode(dir: [u8], mode: i64, mut out: [u8]) -> u8 needs { Fixtur
     60
 }
 
-priv fn run_offline(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
+priv fn run_offline(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.mem.Arena } {
     if Fixture.call(session, "lyrics", mut out) != -7 { return 41 }
     if Fixture.activate(session, "org.vehicoule.lrclib") != 0 { return 42 }
     let code = run_lyrics(session, mut out, false)
     if code != 0 { return code }
-    check_search(session, mut out, false, false)
+    let code = check_search(session, mut out, false, false)
+    if code != 0 { return code }
+    check_correction(session, mut out, persisted)
 }
 
 priv fn run_restored(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
@@ -87,7 +89,9 @@ priv fn run_restored(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem
     if Fixture.reactivate(session, "org.vehicoule.lrclib") != 0 { return 64 }
     let code = run_lyrics(session, mut out, false)
     if code != 0 { return code }
-    check_search(session, mut out, false, true)
+    let code = check_search(session, mut out, false, true)
+    if code != 0 { return code }
+    check_correction(session, mut out, true)
 }
 
 priv fn run_refused(session: u64, mut out: [u8], expected: i64) -> u8 needs { Fixture } {
@@ -229,5 +233,80 @@ priv fn search_and_resolve(session: u64, mut out: [u8], online: bool, restored: 
         if again <= 0 || again.to_u64() > out.len() { return 51 }
         if std.bytes.to_str(out[0..again.to_u64()])? != media { return 52 }
     }
+    0
+}
+
+// Correct a stream association across a restart. The initial session binds
+// YTM's opaque media ID, links the stream to the wrong recording and reassigns
+// it to the corrected one before encoding both snapshots. The decoded
+// post-restart catalog starts without grants, so neither recording resolves
+// until YTM is reauthorized offline and configured; then only the corrected
+// recording resolves by the original opaque provider ID.
+priv fn check_correction(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture } {
+    return correct_source(session, mut out, persisted) catch {
+        vehicoule.BindConflict.PluginBound { .. } => return 70
+        vehicoule.BindConflict.ProviderBound { .. } => return 70
+        vehicoule.BindConflict.MediaBound { .. } => return 71
+        vehicoule.BindConflict.EntryBound { .. } => return 71
+        vehicoule.UnsupportedStream { .. } => return 72
+        vehicoule.SourceConflict { .. } => return 73
+        vehicoule.NotStream { .. } => return 74
+        vehicoule.ReassignConflict { .. } => return 75
+        vehicoule.ReceiptExhausted { .. } => return 76
+        vehicoule.InvalidProviderRefsSnapshot { .. } => return 77
+        vehicoule.InvalidStreamSnapshot { .. } => return 78
+        std.Malformed { .. } => return 79
+    }
+}
+
+priv fn correct_source(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.NotStream, vehicoule.ReassignConflict, vehicoule.ReceiptExhausted, vehicoule.InvalidProviderRefsSnapshot, vehicoule.InvalidStreamSnapshot, std.Malformed } {
+    let plugin = "org.vehicoule.ytm"
+    let ytm = vehicoule.Provider { id: 2 }
+    let media = "BSTsnWoslP4"
+    let wrong: vehicoule.Item = .Track(vehicoule.Recording { id: 41 })
+    let right: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    let stream: vehicoule.Source = .Stream { provider: ytm, entry: 7 }
+
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider(plugin.clone(), ytm)?
+    refs.bind_media(plugin.clone(), media.clone(), 7)?
+    let catalog = vehicoule.Catalog.for_host()
+    catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, true)
+    catalog.link_stream(wrong, ytm, 7)?
+    if catalog.resolve(wrong) != .Some(stream) { return 80 }
+
+    let _ = catalog.reassign(stream, wrong, right)?
+    if catalog.owner(stream) != .Some(right) { return 81 }
+    if catalog.resolve(wrong).is_some() { return 82 }
+    if catalog.resolve(right) != .Some(stream) { return 83 }
+
+    let streams_data = catalog.encode_streams()
+    let refs_data = refs.encode()?
+    let restarted = vehicoule.Catalog.decode_streams(streams_data)?
+    let restarted_refs = vehicoule.ProviderRefs.decode(refs_data)?
+    if restarted.resolve(wrong).is_some() { return 84 }
+    if restarted.resolve(right).is_some() { return 85 }
+
+    if Fixture.deactivate(session, plugin) != 0 { return 86 }
+    if Fixture.call(session, media, mut out) != -7 { return 87 }
+    let reauthorized = if persisted {
+        Fixture.reactivate(session, plugin)
+    } else {
+        Fixture.activate(session, plugin)
+    }
+    if reauthorized != 0 { return 88 }
+    if restarted.resolve(right).is_some() { return 89 }
+
+    restarted.configure(ytm, vehicoule.ProviderAccess { music: true }, true)
+    let .Some(.Stream { provider, entry }) = restarted.resolve(right) else { return 90 }
+    if provider != ytm || entry != 7 { return 91 }
+    if restarted_refs.provider_for(plugin) != .Some(ytm) { return 92 }
+    let .Some(resolved_media) = restarted_refs.media_for(plugin, entry) else { return 93 }
+    if resolved_media != media { return 94 }
+    let count = Fixture.call(session, resolved_media, mut out)
+    if count <= 0 || count.to_u64() > out.len() { return 95 }
+    let echoed = std.bytes.to_str(out[0..count.to_u64()])?
+    if echoed != media { return 96 }
+    if restarted.resolve(wrong).is_some() { return 97 }
     0
 }

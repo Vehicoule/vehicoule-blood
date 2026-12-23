@@ -672,6 +672,8 @@ mod limits;
 #[cfg(test)]
 mod negative;
 #[cfg(test)]
+mod overlap;
+#[cfg(test)]
 mod reuse;
 #[cfg(test)]
 mod test_support;
