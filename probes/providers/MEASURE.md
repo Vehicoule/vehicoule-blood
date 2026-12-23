@@ -26,3 +26,17 @@ These observations exclude live network latency, Flutter, playback and Android. 
 - MEASURE_ITERATIONS selects 1–64 calls, default 5. One call leaves no subsequent samples.
 - MEASURE_TIMEOUT bounds each measured process in seconds, default 120. REPLAY_TIMEOUT bounds the Cargo build.
 - MEASURE_VERBOSE=1 prints raw samples and driver logs before cleanup.
+
+## Android 14 emulator, arm64
+
+Build with `sh probes/providers/device.sh` and launch `org.vehicoule.providercheck` in a fresh process. The debug-signed APK was 9,585,383 bytes including 9,157,792 bytes for the release Rust adapter with both guests and recorded responses. The worker times JNI and Blood library loading separately. The first call includes lazy loading of the Rust adapter. Each run exercises the full Blood scenario, including catalogue checks, LRCLIB, YTM search, resolution and disablement. Each guest invocation creates a new runtime even on repeated runs.
+
+Three fresh process launches on 2026-12-23 passed all 18 runs. Times use System.nanoTime. Peak RSS uses getrusage(RUSAGE_SELF) and includes Android, Java and shared mappings.
+
+| Launch | JNI load (ms) | First scenario (ms) | Median of next five (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.264 | 65.078 | 38.183 | 110140 |
+| 2 | 10.921 | 74.487 | 52.476 | 109836 |
+| 3 | 5.533 | 54.298 | 47.887 | 111260 |
+
+The measurements exclude app startup and network latency. They do not isolate guest memory or predict physical device performance. The macOS driver measures individual operations, so its timings have a different scope.

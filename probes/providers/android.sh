@@ -51,9 +51,9 @@ tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
 cp "$here/host/src/lib.rs" "$host/src/"
 "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" \
-    --target "$target" --locked --offline --quiet
+    --target "$target" --release --locked --offline --quiet
 
-so="$CARGO_TARGET_DIR/$target/debug/libprovider_host_probe.so"
+so="$CARGO_TARGET_DIR/$target/release/libprovider_host_probe.so"
 [ -s "$so" ] || fail "cargo produced no $so"
 "$readelf" -h "$so" > "$out/header.txt"
 grep -q 'Class:.*ELF64' "$out/header.txt" || fail "expected an ELF64 binary"

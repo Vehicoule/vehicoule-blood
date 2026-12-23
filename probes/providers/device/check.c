@@ -10,3 +10,12 @@ JNIEXPORT jint JNICALL Java_org_vehicoule_providercheck_Check_runCheck(JNIEnv *e
     blood_thread_leave();
     return trap == 0 ? result : -2;
 }
+
+#include <sys/resource.h>
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_providercheck_Check_peakRss(JNIEnv *env, jclass type) {
+    (void)env;
+    (void)type;
+    struct rusage usage;
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_maxrss : -1;
+}

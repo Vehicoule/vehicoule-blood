@@ -66,11 +66,13 @@ Run `sh probes/providers/device.sh` on macOS with the Android 36 SDK, build tool
 
 The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live HTTP, trust state across launches, warm instance reuse and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
 
-The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. D06 still needs Android measurements and lifecycle checks.
+The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. The [Android measurements](../probes/providers/MEASURE.md#android-14-emulator-arm64) cover 18 complete offline runs across three fresh processes.
+
+Run `sh probes/providers/host.sh` for nine Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
 
 ## Next
 
-1. Exercise the host limits and lifecycle under D06. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
+1. Exercise real Android media and offline resume. D06 still needs warm instance reuse, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

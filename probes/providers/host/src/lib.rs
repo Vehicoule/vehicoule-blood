@@ -17,20 +17,16 @@ static KEYS: &[u8] = include_bytes!("../../../../../vehicoule-plugins/catalog/ke
 static INDEX: &[u8] = include_bytes!("../../../../../vehicoule-plugins/catalog/index.json");
 
 // Only the guests listed in the signed index at the pinned revision.
-static LRCLIB_WASM: &[u8] = include_bytes!(
-    "../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.lrclib-0.3.0.wasm"
-);
-static YTM_WASM: &[u8] = include_bytes!(
-    "../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.ytm-0.4.1.wasm"
-);
+static LRCLIB_WASM: &[u8] =
+    include_bytes!("../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.lrclib-0.3.0.wasm");
+static YTM_WASM: &[u8] =
+    include_bytes!("../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.ytm-0.4.1.wasm");
 
 // Recorded HTTP fixtures for offline replay.
-static LRCLIB_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../vehicoule-plugins/conformance/fixtures/lrclib/recorded.json"
-);
-static YTM_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../vehicoule-plugins/conformance/fixtures/ytm/recorded.json"
-);
+static LRCLIB_FIXTURE: &[u8] =
+    include_bytes!("../../../../../vehicoule-plugins/conformance/fixtures/lrclib/recorded.json");
+static YTM_FIXTURE: &[u8] =
+    include_bytes!("../../../../../vehicoule-plugins/conformance/fixtures/ytm/recorded.json");
 
 /// # Safety
 /// Caller supplies a readable command of len bytes and owns a writable buffer of at least capacity bytes for this call.
@@ -220,3 +216,12 @@ impl HttpTransport for FixtureTransport {
         ))
     }
 }
+
+#[cfg(test)]
+mod lifecycle;
+
+#[cfg(test)]
+mod limits;
+
+#[cfg(test)]
+mod negative;

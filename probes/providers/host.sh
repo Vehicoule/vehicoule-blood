@@ -13,7 +13,8 @@ tar -xf "$out/plugins.tar" -C "$root/vehicoule-plugins"
 git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
 tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
-cp "$here/host/src/lib.rs" "$host/src/"
+cp "$here"/host/src/*.rs "$host/src/"
+"$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline --lib --quiet
 "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" --locked --offline --quiet
 (cd "$here" && blood build --dev -o "$out/lyrics")
 cp "$CARGO_TARGET_DIR/debug/libprovider_host_probe.dylib" "$out/"
