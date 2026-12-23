@@ -4,8 +4,8 @@ namespace vehicoule
 priv fn read_rows(lib: Library, catalog: Catalog, playlist: Playlist) -> u64 {
     let .Some(tracks) = lib.tracks(playlist) else { return 0 }
     let count = 0u64
-    for track in tracks {
-        let item: Item = .Track(track)
+    for row in tracks {
+        let item: Item = .Track(row.track)
         if catalog.resolve(item).is_some() && lib.is_favorite(item) { count += 1 }
     }
     count

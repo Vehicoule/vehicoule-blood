@@ -2,14 +2,14 @@ namespace app
 
 @derive(Copy)
 priv struct Row {
-    slot: u64
+    entry: vehicoule.PlaylistEntry
     item: vehicoule.Item
 }
 
 priv fn row(app: Application, playlist: vehicoule.Playlist, slot: u64) -> Row fails { NotFound } {
     let .Some(tracks) = app.tracks(playlist) else { fail NotFound {} }
     if slot >= tracks.len() { fail NotFound {} }
-    Row { slot, item: .Track(tracks[slot]) }
+    Row { entry: tracks[slot].entry, item: .Track(tracks[slot].track) }
 }
 
 test "a favorite survives view replacement while a duplicate keeps playing" {
@@ -39,7 +39,7 @@ test "a favorite survives view replacement while a duplicate keeps playing" {
     assert app.set_favorite(result, true) == .None
     let a = row(app, playlist, 0)?
     let b = row(app, playlist, 1)?
-    assert a.slot != b.slot && app.is_favorite(a.item) && app.is_favorite(b.item)
+    assert a.entry != b.entry && app.is_favorite(a.item) && app.is_favorite(b.item)
     assert app.is_favorite(result) && !app.is_favorite(.Album(track.id))
     let .Some(restored) = app.active() else { fail NotFound {} }
     assert restored.playing == .Music(second) && restored.load == current.load && restored.position_ms == 150
@@ -51,8 +51,8 @@ test "a favorite survives view replacement while a duplicate keeps playing" {
 priv fn favorite_count(app: Application, playlist: vehicoule.Playlist) -> u64 {
     let .Some(tracks) = app.tracks(playlist) else { return 0 }
     let count = 0u64
-    for track in tracks {
-        if app.is_favorite(.Track(track)) { count += 1 }
+    for row in tracks {
+        if app.is_favorite(.Track(row.track)) { count += 1 }
     }
     count
 }
@@ -99,4 +99,53 @@ test "paused and replaced loads cannot refresh time controls" {
     assert app.position(retired.load, 12) == .None
     assert app.active() == .Some(current)
     assert app.position(current.load, 12) == .Position(current.load)
+}
+
+test "deleting one playlist row preserves its playing duplicate and shared state" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    let track = vehicoule.Recording { id: 3 }
+    library.append(playlist, track)
+    library.append(playlist, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(track)
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(move library, move sessions)
+    let first = row(app, playlist, 0)?
+    let second = row(app, playlist, 1)?
+    let _ = app.save(first.item)
+    let _ = app.set_favorite(first.item, true)
+    assert app.remove_entry(playlist, first.entry) == .PlaylistEdited(playlist)
+    assert app.remove_entry(playlist, first.entry) == .None
+    let remaining = row(app, playlist, 0)?
+    assert remaining.entry == second.entry && remaining.item == first.item
+    assert app.is_favorite(remaining.item) && app.items().len() == 1
+    assert app.active() == .Some(active)
+}
+
+test "reordering preserves row keys, shared metadata and playback" {
+    let lib = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 1 }
+    let track = vehicoule.Recording { id: 5 }
+    lib.append(p, track)
+    lib.append(p, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(track)
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(move lib, move sessions)
+    assert app.track_info(track).is_none()
+    let info = vehicoule.TrackInfo { title: "Lumière", artist: "A", artwork: .None }
+    assert app.set_track_info(track, info.clone()) == .TrackInfoChanged(track)
+    assert app.set_track_info(track, move info) == .None
+    let a = row(app, p, 0)?
+    let b = row(app, p, 1)?
+    assert app.move_entry(p, b.entry, .Some(a.entry)) == .PlaylistEdited(p)
+    assert app.move_entry(p, b.entry, .Some(a.entry)) == .None
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows[0].entry == b.entry && rows[1].entry == a.entry
+    for r in rows {
+        let .Some(details) = app.track_info(r.track) else { fail NotFound {} }
+        assert details.title == "Lumière"
+    }
+    assert app.items().len() == 0 && app.active() == .Some(active)
 }

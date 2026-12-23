@@ -14,7 +14,56 @@ test "saving is idempotent and playlist order preserves duplicates" {
     library.append(playlist, a)
     let .Some(tracks) = library.tracks(playlist) else { fail NotFound {} }
     assert tracks.len() == 3
-    assert tracks[1] == b
-    assert tracks[2] == a
+    assert tracks[1].track == b
+    assert tracks[2].track == a
     assert library.tracks(Playlist { id: 2 }).is_none()
+}
+
+test "removed entries never target a duplicate or a later addition" {
+    let lib = Library.new()
+    let a = Playlist { id: 1 }
+    let b = Playlist { id: 2 }
+    let track = Recording { id: 7 }
+    lib.append(a, track)
+    lib.append(b, track)
+    let .Some(rows) = lib.tracks(a) else { fail NotFound {} }
+    let old = rows[0].entry
+    assert !lib.remove_entry(b, old)
+    assert !lib.remove_entry(Playlist { id: 3 }, old)
+    assert lib.remove_entry(a, old)
+    let .Some(empty) = lib.tracks(a) else { fail NotFound {} }
+    assert empty.len() == 0
+    lib.append(a, track)
+    assert !lib.remove_entry(a, old)
+    let .Some(current) = lib.tracks(a) else { fail NotFound {} }
+    assert current.len() == 1 && current[0].entry != old
+    let .Some(other) = lib.tracks(b) else { fail NotFound {} }
+    assert other.len() == 1 && other[0].track == track
+}
+
+test "moves resolve both identities before changing the order" {
+    let lib = Library.new()
+    let p = Playlist { id: 8 }
+    for i in 0..3 { lib.append(p, Recording { id: i % 2 }) }
+    let .Some(rows) = lib.tracks(p) else { fail NotFound {} }
+    let a = rows[0]
+    let b = rows[1]
+    let c = rows[2]
+    assert !lib.move_entry(p, a.entry, .Some(a.entry))
+    assert !lib.move_entry(p, a.entry, .Some(b.entry))
+    assert !lib.move_entry(p, c.entry, .None)
+    assert lib.move_entry(p, c.entry, .Some(a.entry))
+    let .Some(left) = lib.tracks(p) else { fail NotFound {} }
+    assert left[0] == c && left[1] == a && left[2] == b
+    assert lib.move_entry(p, c.entry, .Some(b.entry))
+    let .Some(right) = lib.tracks(p) else { fail NotFound {} }
+    assert right[0] == a && right[1] == c && right[2] == b
+    assert lib.remove_entry(p, c.entry)
+    assert !lib.move_entry(p, b.entry, .Some(c.entry))
+    assert !lib.move_entry(p, c.entry, .None)
+    let .Some(unchanged) = lib.tracks(p) else { fail NotFound {} }
+    assert unchanged[0] == a && unchanged[1] == b
+    assert lib.move_entry(p, a.entry, .None)
+    let .Some(last) = lib.tracks(p) else { fail NotFound {} }
+    assert last[0] == b && last[1] == a
 }

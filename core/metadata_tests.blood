@@ -1,0 +1,41 @@
+namespace vehicoule
+
+test "replacing metadata updates the stored fields" {
+    let metadata = Metadata.new()
+    let recording = Recording { id: 1 }
+    metadata.put(recording, TrackInfo { title: "Old Title", artist: "Old Artist", artwork: .None })
+    metadata.put(recording, TrackInfo { title: "New Title", artist: "New Artist", artwork: .Some(42) })
+    let .Some(info) = metadata.track(recording) else { fail NotFound {} }
+    assert info.title == "New Title"
+    assert info.artist == "New Artist"
+    assert info.artwork == .Some(42)
+}
+
+test "same title on different recordings stays independent" {
+    let metadata = Metadata.new()
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    metadata.put(a, TrackInfo { title: "Shared Title", artist: "Artist A", artwork: .None })
+    metadata.put(b, TrackInfo { title: "Shared Title", artist: "Artist B", artwork: .Some(7) })
+    let .Some(info_a) = metadata.track(a) else { fail NotFound {} }
+    let .Some(info_b) = metadata.track(b) else { fail NotFound {} }
+    assert info_a.title == "Shared Title"
+    assert info_b.title == "Shared Title"
+    assert info_a.artist == "Artist A"
+    assert info_b.artist == "Artist B"
+    assert info_a.artwork == .None
+    assert info_b.artwork == .Some(7)
+}
+
+test "unknown recording and absent fields return none" {
+    let metadata = Metadata.new()
+    let known = Recording { id: 1 }
+    let unknown = Recording { id: 99 }
+    assert metadata.track(unknown).is_none()
+    metadata.put(known, TrackInfo { title: "", artist: "", artwork: .None })
+    let .Some(info) = metadata.track(known) else { fail NotFound {} }
+    assert info.title == ""
+    assert info.artist == ""
+    assert info.artwork == .None
+    assert metadata.track(unknown).is_none()
+}

@@ -3,14 +3,25 @@ namespace vehicoule
 @derive(Copy, Eq, Hash)
 pub struct Playlist { pub id: u64 }
 
+/// Unique within one library lifetime, independent of display order.
+@derive(Copy, Eq, Hash)
+pub struct PlaylistEntry { priv serial: u64 }
+
+@derive(Copy, Eq)
+pub struct PlaylistRow {
+    pub entry: PlaylistEntry
+    pub track: Recording
+}
+
 pub struct Library {
+    priv serial: u64
     priv saved: Set<Item>
     priv favorites: Set<Item>
-    priv playlists: Map<Playlist, Vec<Recording>>
+    priv playlists: Map<Playlist, Vec<PlaylistRow>>
 }
 
 pub fn Library.new() -> Library {
-    Library { saved: Set.new(), favorites: Set.new(), playlists: Map.new() }
+    Library { serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new() }
 }
 
 pub fn Library.save(mut lib: Library, item: Item) -> bool { lib.saved.insert(item) }
@@ -25,10 +36,56 @@ pub fn Library.set_favorite(mut lib: Library, item: Item, favorite: bool) {
 pub fn Library.is_favorite(lib: Library, item: Item) -> bool { lib.favorites.contains(item) }
 
 pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) {
-    lib.playlists.push_entry(playlist, track)
+    lib.serial += 1
+    let entry = PlaylistEntry { serial: lib.serial }
+    lib.playlists.push_entry(playlist, PlaylistRow { entry, track })
 }
 
-pub fn Library.tracks(lib: Library, playlist: Playlist) -> Option<[Recording]> from { lib } {
+pub fn Library.tracks(lib: Library, playlist: Playlist) -> Option<[PlaylistRow]> from { lib } {
     let .Some(tracks) = lib.playlists.get_view(playlist) else { return .None }
     .Some(tracks.view_of())
+}
+
+/// A stale action cannot remove a new occurrence of the same recording.
+pub fn Library.remove_entry(mut lib: Library, playlist: Playlist, entry: PlaylistEntry) -> bool {
+    let .Some(i) = lib.playlists.index_of_opt(playlist) else { return false }
+    let removed = false
+    lib.playlists.with_value_mut(i) { rows => removed = remove_row(mut rows, entry) }
+    removed
+}
+
+priv fn remove_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry) -> bool {
+    let before = rows.len()
+    rows.retain { row => row.entry != entry }
+    rows.len() != before
+}
+
+/// Move one occurrence before another, or to the end when before is None.
+pub fn Library.move_entry(mut lib: Library, playlist: Playlist, entry: PlaylistEntry, before: Option<PlaylistEntry>) -> bool {
+    let .Some(i) = lib.playlists.index_of_opt(playlist) else { return false }
+    let changed = false
+    lib.playlists.with_value_mut(i) { rows => changed = move_row(mut rows, entry, before) }
+    changed
+}
+
+priv fn move_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry, before: Option<PlaylistEntry>) -> bool {
+    let n = rows.len()
+    let from = n
+    let to = n
+    for i in 0..n {
+        if rows[i].entry == entry { from = i }
+        if before == .Some(rows[i].entry) { to = i }
+    }
+    if from == n || (before.is_some() && to == n) { return false }
+    if from < to { to -= 1 }
+    if from == to { return false }
+    while from < to {
+        rows.swap(from, from + 1)
+        from += 1
+    }
+    while from > to {
+        rows.swap(from, from - 1)
+        from -= 1
+    }
+    true
 }

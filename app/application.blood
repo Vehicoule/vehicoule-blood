@@ -2,20 +2,23 @@ namespace app
 
 /// The host keeps this state alive when a view or surface is replaced.
 pub struct Application {
+    priv metadata: vehicoule.Metadata
     priv library: vehicoule.Library
     priv sessions: vehicoule.Sessions
 }
 
 pub fn Application.new(move library: vehicoule.Library, move sessions: vehicoule.Sessions) -> Application {
-    Application { library: move library, sessions: move sessions }
+    Application { metadata: vehicoule.Metadata.new(), library: move library, sessions: move sessions }
 }
 
 /// Refresh only consumers of the returned identity. Repeated inputs are silent.
 @derive(Copy, Eq)
 pub enum Change {
     None
+    TrackInfoChanged { recording: vehicoule.Recording }
     Saved { item: vehicoule.Item }
     Favorite { item: vehicoule.Item }
+    PlaylistEdited { playlist: vehicoule.Playlist }
     Position { load: vehicoule.Load }
 }
 
@@ -37,7 +40,7 @@ pub fn Application.set_favorite(mut app: Application, item: vehicoule.Item, valu
     .Favorite(item)
 }
 
-pub fn Application.tracks(app: Application, playlist: vehicoule.Playlist) -> Option<[vehicoule.Recording]> from { app } {
+pub fn Application.tracks(app: Application, playlist: vehicoule.Playlist) -> Option<[vehicoule.PlaylistRow]> from { app } {
     app.library.tracks(playlist)
 }
 
@@ -57,4 +60,24 @@ pub fn Application.playing_item(app: Application) -> Option<vehicoule.Item> {
         }
         .Video(cut) => .Some(.Video(cut))
     }
+}
+
+pub fn Application.remove_entry(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry) -> Change {
+    if app.library.remove_entry(playlist, entry) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.move_entry(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry, before: Option<vehicoule.PlaylistEntry>) -> Change {
+    if app.library.move_entry(playlist, entry, before) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.track_info(app: Application, recording: vehicoule.Recording) -> Option<view vehicoule.TrackInfo> from { app } {
+    app.metadata.track(recording)
+}
+
+pub fn Application.set_track_info(mut app: Application, recording: vehicoule.Recording, move info: vehicoule.TrackInfo) -> Change {
+    if app.track_info(recording) is .Some(old) {
+        if old == info { return .None }
+    }
+    app.metadata.put(recording, move info)
+    .TrackInfoChanged(recording)
 }

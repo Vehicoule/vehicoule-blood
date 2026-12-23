@@ -37,7 +37,7 @@ test "one recording survives provider loss and removal of the final source" {
     assert library.items()[0] == track
     assert library.is_favorite(track)
     let .Some(tracks) = library.tracks(playlist) else { fail NotFound {} }
-    assert tracks.len() == 1 && tracks[0] == studio
+    assert tracks.len() == 1 && tracks[0].track == studio
     catalog.set_enabled(a, true)
     assert catalog.resolve(track) == .Some(stream)
 }
