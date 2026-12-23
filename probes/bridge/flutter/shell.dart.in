@@ -7,6 +7,7 @@ import 'package:vehicoule/main.dart' show PlaybackShell, VehicouleApp;
 import 'package:vehicoule/playback.g.dart';
 
 import 'client.dart';
+import 'lifecycle.dart';
 import 'owner.dart';
 
 void main() {
@@ -24,10 +25,10 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   final events = StreamController<PlaybackEvent>();
   final item = ItemRef('track', '42');
   late final WireOwner owner;
-  late final BridgeClient client;
+  late final ShellLifecycle lifecycle;
   bool liked = false;
   bool busy = false;
-  int epoch = 0;
+  bool attaching = false;
   static const id = 'vehicoule-sillage';
 
   @override
@@ -38,28 +39,25 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         ? 'libvehicoule_owner.so'
         : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
     owner = WireOwner(DynamicLibrary.open(path), 6, shell: true);
-    client = BridgeClient(owner.exchange);
+    lifecycle = ShellLifecycle(BridgeClient(owner.exchange), '6', item);
     unawaited(attach());
   }
 
   Future<void> attach() async {
-    final current = ++epoch;
+    if (attaching) return;
+    attaching = true;
     events.add(Connection(ready: false));
     try {
-      await client.reconnect('6');
-      final snapshot = await client.attach();
-      if (!mounted || current != epoch) return;
-      if (snapshot.playing?.kind != item.kind ||
-          snapshot.playing?.id != item.id ||
-          snapshot.active == null) {
-        throw StateError('Unexpected fixture selection');
-      }
+      final snapshot = await lifecycle.resume();
+      if (!mounted) return;
       liked = snapshot.favorite;
       debugPrint('Blood attached generation ${snapshot.generation}');
       events.add(Connection(ready: true));
       publish();
     } catch (error) {
-      if (mounted && current == epoch) events.addError(error);
+      if (mounted) events.addError(error);
+    } finally {
+      attaching = false;
     }
   }
 
@@ -89,16 +87,18 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         command.liked != liked)
       return PlaybackProblem.unavailable;
     busy = true;
-    final current = epoch;
+
     try {
       final target = !liked;
-      final result = await client.setFavorite(item, target);
-      if (!mounted || current != epoch) return PlaybackProblem.unavailable;
+      final result = await lifecycle.setFavorite(target);
+      if (!mounted) return PlaybackProblem.unavailable;
       liked = target;
       debugPrint('Blood favorite changed=${result.changed} liked=$liked');
       publish();
       return null;
-    } catch (_) {
+    } catch (error) {
+      debugPrint("Blood favorite failed: $error");
+      if (mounted) unawaited(attach());
       return PlaybackProblem.unavailable;
     } finally {
       busy = false;
@@ -107,16 +107,17 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && client.generation != null)
-      unawaited(attach());
+    if (state == AppLifecycleState.resumed) unawaited(attach());
   }
 
   @override
   void dispose() {
-    ++epoch;
     WidgetsBinding.instance.removeObserver(this);
-    client.detach();
-    unawaited(owner.close());
+    unawaited(
+      lifecycle.dispose().then((_) => owner.close()).catchError((Object error) {
+        debugPrint("Blood close failed: $error");
+      }),
+    );
     unawaited(events.close());
     super.dispose();
   }

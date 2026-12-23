@@ -1,6 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:isolate';
+
+// Capture only the native address, never the owner's NativeCallable.
+Future<int> _join(int address) => Isolate.run(
+  () =>
+      Pointer<NativeFunction<Int32 Function()>>.fromAddress(address)
+          .asFunction<int Function()>()(),
+);
+
+class EnqueueFailure extends StateError {
+  EnqueueFailure(this.code) : super('Enqueue failed ($code)');
+  final int code;
+  bool get full => code == -2;
+}
 
 typedef _Listener = Void Function(Int64, Int32, Pointer<Uint8>);
 
@@ -17,7 +31,7 @@ class WireOwner {
           Int64 Function(Pointer<Uint8>, Size),
           int Function(Pointer<Uint8>, int)
         >('vca_wire_send');
-    _stop = lib.lookupFunction<Int32 Function(), int Function()>('vca_stop');
+    _stop = lib.lookup<NativeFunction<Int32 Function()>>('vca_stop').address;
     _release = lib
         .lookupFunction<
           Void Function(Pointer<Uint8>),
@@ -36,7 +50,10 @@ class WireOwner {
   late final NativeCallable<_Listener> _listener;
   late final int Function(Pointer<Uint8>, int) _send;
   late final void Function(Pointer<Uint8>) _release;
-  late final int Function() _stop;
+  late final int _stop;
+  Future<void>? _closing;
+  bool _joined = false;
+  int _outstanding = 0;
   bool _closed = false;
   static const _timeout = Duration(seconds: 10);
   static final _malloc = DynamicLibrary.process()
@@ -55,10 +72,17 @@ class WireOwner {
     try {
       buf.asTypedList(bytes.length).setAll(0, bytes);
       final id = _send(buf, bytes.length);
-      if (id <= 0) throw StateError('Enqueue failed ($id)');
+      if (id <= 0) throw EnqueueFailure(id);
       final response = Completer<List<String>>();
       _requests[id] = response;
-      return response.future.timeout(_timeout);
+      _outstanding++;
+      return response.future.timeout(
+        _timeout,
+        onTimeout: () {
+          _requests.remove(id);
+          throw TimeoutException('Native request $id', _timeout);
+        },
+      );
     } finally {
       _release(buf);
     }
@@ -77,7 +101,8 @@ class WireOwner {
       reply?.completeError(e, stack);
     } finally {
       if (data != nullptr) _release(data);
-      if (_closed && _requests.isEmpty) _finish();
+      _outstanding--;
+      if (_joined && _outstanding == 0) _finish();
     }
   }
 
@@ -86,14 +111,16 @@ class WireOwner {
     _drained.complete();
   }
 
-  Future<void> close() {
-    if (!_closed) {
-      _closed = true;
-      final code = _stop();
-      if (code != 0) throw StateError('Stop failed ($code)');
-      // The pthread has joined, but listener messages may still be queued.
-      if (_requests.isEmpty) _finish();
-    }
-    return _drained.future.timeout(_timeout);
+  Future<void> close() => _closing ??= _shutdown().timeout(_timeout);
+
+  Future<void> _shutdown() async {
+    _closed = true;
+    final code = await _join(_stop);
+    // NOT_RUNNING also guarantees no further native posts. A timeout may
+    // retire a Dart request, but the eventual callback still owns its buffer.
+    if (code != 0 && code != 7) throw StateError('Stop failed ($code)');
+    _joined = true;
+    if (_outstanding == 0) _finish();
+    await _drained.future;
   }
 }

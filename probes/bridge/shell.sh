@@ -7,7 +7,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 flutter create --no-pub --platforms="$platform" --org org.vehicoule --project-name bloodprobe "$out/app"
 cp -R "$shell/lib" "$shell/fonts" "$shell/pubspec.yaml" "$shell/pubspec.lock" "$out/app/"
-cp client.dart owner.dart wire.dart "$out/app/lib/"
+cp client.dart lifecycle.dart owner.dart wire.dart "$out/app/lib/"
 cp flutter/shell.dart.in "$out/app/lib/blood_probe.dart"
 dest="$PWD/.blood/shell"
 mkdir -p "$dest"

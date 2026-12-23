@@ -156,8 +156,9 @@ static void vca_owner_loop(uint64_t handle) {
       // Allocate before dispatch so allocation failure cannot lose a mutation.
       uint8_t *out = malloc(WIRE_RESPONSE_CAP);
       int32_t size = -1;
-      if (out && vc_wire_send(handle, cmd->input, cmd->size) == 1 &&
-          blood_last_trap_code() == 0) {
+      const int32_t sent = out ? vc_wire_send(handle, cmd->input, cmd->size) : -1;
+      if (sent == -2) size = -2;
+      if (sent == 1 && blood_last_trap_code() == 0) {
         uint64_t n = vc_wire_read(handle, out, WIRE_RESPONSE_CAP);
         if (n && n <= WIRE_RESPONSE_CAP && blood_last_trap_code() == 0)
           size = (int32_t)n;

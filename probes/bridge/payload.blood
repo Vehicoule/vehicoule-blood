@@ -4,6 +4,7 @@ namespace bridgeprobe
 //
 // vc_wire_send accepts one UTF-8 command of at most app.MAX_WIRE_COMMAND_BYTES
 // bytes and keeps the dispatch reply as a single outstanding response: 1 accepted,
+// -2 for an oversized response (resnapshot before retry),
 // 0 busy while a response stays unclaimed, -1 for an invalid handle or input.
 // vc_wire_read returns the response size in bytes; a caller buffer at least that
 // large is filled with the JSON array of raw reply envelopes and consumes the
@@ -54,8 +55,14 @@ pub fn wire_send(handle: u64, input: [u8]) -> i32 {
             0
         } else {
             let replies = bridge.session.dispatch(text)
-            bridge.pending = .Some(encode_envelopes(replies))
-            1
+            let payload = encode_envelopes(replies)
+            // Bound control responses before marking the handle busy.
+            if payload.len() > 8192 {
+                -2
+            } else {
+                bridge.pending = .Some(move payload)
+                1
+            }
         }
     }
     result ?? -1

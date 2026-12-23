@@ -21,9 +21,13 @@ The [async driver](../../probes/bridge/async.dart) checks a simulated failed ope
 
 The [Blood exports](../../probes/bridge/payload.blood) hold one pending JSON array per handle. A short read returns its size and preserves both the caller buffer and the response. A successful read consumes it. Run `blood test probes/bridge/payload_tests.blood` for ownership and input boundaries.
 
-The same pthread accepts either scalar or wire commands for a session. The [Dart owner](../../probes/bridge/owner.dart) releases input after enqueue copies it. The native worker allocates an 8192-byte response buffer before mutation. The callback transfers ownership to Dart, which releases the buffer in a finally block. The cap covers the current control replies. A larger response would leave the handle busy and require reopening the session. Revisit this before adding paged data. Shutdown joins the owner before closing the listener and drains already posted callbacks.
+The same pthread accepts either scalar or wire commands for a session. The [Dart owner](../../probes/bridge/owner.dart) releases input after enqueue copies it. The native worker allocates an 8192-byte response buffer before mutation. The callback transfers ownership to Dart, which releases the buffer in a finally block. The cap covers the current control replies. Blood rejects larger control replies with -2 before occupying the pending slot. A mutation may already have applied, so refresh the snapshot before retry. Shutdown joins the owner on a helper isolate. Timed-out Dart requests release their completers while the listener remains alive to free outstanding native buffers. A permanently stalled native call still requires process recovery.
 
 The [async driver for payloads](../../probes/bridge/owner_test.dart) runs under `sh probes/bridge/async.sh`. It replays the ten fixtures before simulated playback, then queues reattachment ahead of a stale command, fills the queue, cancels 16 requests and restarts. Playback setup and seek confirmation still use the separate process harness.
+
+## Lifecycle
+
+The [shell coordinator](../../probes/bridge/lifecycle.dart) orders attachment, absolute favorite edits and disposal on one queue. On a stale client refusal it reattaches once and compares the authoritative favorite before retrying. [Controlled tests](../../probes/bridge/lifecycle_test.dart) first reproduce a retired response after an applied write without serialization. They then gate the native queue to exercise both write/resume orders, a stale generation and disposal with pending work. Run them with `sh probes/bridge/async.sh`. The current single-client transport has no independent event subscription. Reattachment is the recovery path for missed updates.
 
 ## Android cross-build
 

@@ -57,8 +57,8 @@ Future<void> main(List<String> args) async {
     try {
       owner.exchange('{}');
       throw Exception('Queue overflow accepted');
-    } on StateError catch (e) {
-      if (!e.toString().contains('(-2)')) rethrow;
+    } on EnqueueFailure catch (e) {
+      if (!e.full) rethrow;
     }
     await owner.close();
     if (!(await Future.wait(pending)).every((ok) => ok))
@@ -76,6 +76,10 @@ Future<void> main(List<String> args) async {
   } finally {
     await next.close();
   }
+  final stopped = WireOwner(lib, 8);
+  final stop = lib.lookupFunction<Int32 Function(), int Function()>('vca_stop');
+  if (stop() != 0) throw StateError('Test stop failed');
+  await Future.wait([stopped.close(), stopped.close()]);
   print(
     'PASS native wire: 10 exchanges, reattach, full queue, 16 cancellations, restart',
   );
