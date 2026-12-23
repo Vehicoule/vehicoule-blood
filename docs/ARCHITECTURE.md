@@ -54,6 +54,8 @@ The host supplies [History](../core/history.blood) with a capacity and one incre
 
 ## Persistence
 
+[Book catalogue JSON v1](../core/books_snapshot.blood) stores work and edition metadata, ordered chapter bounds and fixed layout counts. A missing work can be filled in after its edition. Each chapter list or layout requires a known edition. No supplied chapters, an empty supplied list and a layout with zero pages are distinct states. Bookmarks and reading progress use their own snapshots. [Restore tests](../app/book_restore_tests.blood) check navigation after decoding all three and revalidate a bookmark if chapter lengths change. Database v3 does not yet include this catalogue.
+
 Library JSON v2 adds a required bookmark array. A strict v1 reader upgrades legacy data in memory on load. The next explicit save writes v2. Session JSON remains at version 1. Database v2 added recording metadata and v3 adds history JSON v1. A v1 database loads with empty metadata. Both older versions load with zero retained history until the host supplies a retention policy. The next successful save upgrades the schema atomically.
 
 The host calls [storage.save](../storage/checkpoint.blood) with borrowed library, session, metadata and history views at an explicit checkpoint. The adapter writes all four versioned JSON payloads in one bsqlite transaction. It decodes all outgoing payloads before opening the database and validates existing data before replacement. Reject unknown JSON fields. Bump the schema version when adding fields so older builds cannot silently drop them.

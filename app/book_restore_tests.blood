@@ -1,0 +1,27 @@
+namespace app
+
+test "restored book bounds keep a bookmark navigable independently of the current chapter" {
+    let edition = vehicoule.Edition { id: 8 }
+    let books = vehicoule.Books.new()
+    books.put_edition(edition, vehicoule.EditionInfo { work: vehicoule.BookWork { id: 1 }, title: "Wind" })
+    assert books.set_chapters(edition, [
+        vehicoule.Chapter { section: 9, title: "West", byte_len: 22 },
+        vehicoule.Chapter { section: 3, title: "East", byte_len: 13 }
+    ])
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let point = vehicoule.Passage { section: 9, offset: 19 }
+    let bookmark = vehicoule.BookmarkId { id: 1 }
+    assert model.add_bookmark(bookmark, "Wind", .Passage { edition, passage: point }) == .BookmarkChanged(bookmark)
+    let later = vehicoule.Passage { section: 3, offset: 5 }
+    assert model.mark_passage(edition, later) == .PassageChanged(edition)
+    let restored = Application.new(vehicoule.Library.decode(model.library_view().encode())?, vehicoule.Sessions.decode(model.sessions_view().encode(), 2)?)
+    let content = vehicoule.Books.decode(books.encode())?
+    assert restored.passage(edition) == .Some(later)
+    assert restored.open_bookmark(content, bookmark) == .PassageChanged(edition)
+    assert restored.passage(edition) == .Some(point)
+    assert restored.next_chapter(content, edition, point) == .PassageChanged(edition)
+    assert restored.passage(edition) == .Some(vehicoule.Passage { section: 3, offset: 0 })
+    assert content.set_chapters(edition, [vehicoule.Chapter { section: 9, title: "West", byte_len: 4 }])
+    assert restored.open_bookmark(content, bookmark) == .None
+    assert restored.passage(edition) == .Some(vehicoule.Passage { section: 3, offset: 0 })
+}
