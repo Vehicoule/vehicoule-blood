@@ -3,8 +3,8 @@
 set -eu
 unset VEHICOULE_PROVIDER_MODE
 case "$*" in
-    ""|measure-reuse|live-lyrics) ;;
-    *) echo "usage: sh host.sh [measure-reuse|live-lyrics]" >&2; exit 2 ;;
+    ""|measure-reuse|live-lyrics|live-ytm) ;;
+    *) echo "usage: sh host.sh [measure-reuse|live-lyrics|live-ytm]" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
 reference="$here/../../../vehicoule"
@@ -21,10 +21,10 @@ cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
 cp "$here"/host/src/*.rs "$host/src/"
 if [ "${1:-}" = measure-reuse ]; then
     "$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline \
-        --release --lib --quiet -- --include-ignored --nocapture --test-threads=1
+        --release --features live --lib --quiet -- --include-ignored --nocapture --test-threads=1
     exit 0
 fi
-if [ "${1:-}" = live-lyrics ]; then
+if [ "${1:-}" = live-lyrics ] || [ "${1:-}" = live-ytm ]; then
     "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" --locked --offline --features live --quiet
     (cd "$here" && blood build --dev -o "$out/live")
     cp "$CARGO_TARGET_DIR/debug/libprovider_host_probe.dylib" "$out/"
@@ -35,11 +35,11 @@ if [ "${1:-}" = live-lyrics ]; then
         echo "Unexpected live mode admission result" >&2
         exit 1
     }
-    VEHICOULE_PROVIDER_MODE=live-lyrics "$timer" -k 5 30 "$out/live"
-    echo "PASS live signed LRCLIB, timed lyrics, stale reply refusal and grant retirement"
+    VEHICOULE_PROVIDER_MODE="$1" "$timer" -k 5 35 "$out/live"
+    echo "PASS $1 with signed guest, Blood and grant retirement"
     exit 0
 fi
-"$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline --lib --quiet
+"$timer" -k 5 "$seconds" cargo test --manifest-path "$host/Cargo.toml" --locked --offline --features live --lib --quiet
 "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" --locked --offline --quiet
 (cd "$here" && blood build --dev -o "$out/lyrics")
 cp "$CARGO_TARGET_DIR/debug/libprovider_host_probe.dylib" "$out/"

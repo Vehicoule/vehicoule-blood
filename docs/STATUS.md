@@ -14,7 +14,7 @@ Blood 0.0.20 passed 521 core and application tests without the verdict cache. Th
 - Manual music navigation, bounded LRC parsing, catalogue-checked video playback, track selection and bookmark editing work through Application with synthetic data. Checked playlist edits reject stale revisions across concurrent edits, recreation and session changes. Local file verification rejects retired callbacks and preserves canonical items on relink.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The native wire driver passes ten API fixtures, queued reattachment, cancellation and restart. Both libraries cross-compile for Android arm64 API 28 with 16 KiB segment alignment. The [debug Flutter runners](migration/flutter-shell.md#verified-debug-applications) use the reference PlaybackShell on macOS and the Android 14 emulator. Row and mini-player favorite changes work through API v1. Background resume keeps the favorite on Android. The [lifecycle tests](migration/flutter-bridge.md#lifecycle) cover writes during reconnect and shutdown. The v4 checkpoint restores favorites across cold launches on both platforms.
 - [Books](../core/books.blood) validate bookmark coordinates against known chapter and layout bounds. [History](../core/history.blood) preserves retention, order, opt-out and the last sequence across process restarts.
-- [Search](core/search.md) and [downloads](core/downloads.md) accept controlled host events. A host deadline settles one provider and preserves partial results. Live search and remote downloads remain open.
+- [Search](core/search.md) and [downloads](core/downloads.md) accept controlled host events. A host deadline settles one provider and preserves partial results. Live YTM search passed on macOS. Remote downloads remain open.
 - [Journey coverage](migration/parity.md) covers stream correction and undo, audio interruptions and decoder replacement with fresh loads. Application merges progress per cut, edition or layout and protects the active cut. Music pages use indexed disc groups. Lyrics callbacks and attached clients reject stale operations. Real host retries and cross-device transport remain open.
 
 ## M2 exit evidence
@@ -64,7 +64,13 @@ The [v5 measurements](../probes/storage/MEASURE.md#dense-v5-catalogue) include 1
 
 Run `sh probes/providers/host.sh live-lyrics` to send a fixed public track, artist and duration to LRCLIB. The command builds from pinned sources with Cargo offline, then explicitly enables the network for the probe. No credentials or library data are used. The live build rejects recorded commands and the default build has no live handler. Android remains offline.
 
-On 2026-12-23 the Blood caller checked provider eligibility at planning and dispatch. The signed LRCLIB guest invoked the native HTTP client with its catalogue allowlist. The host retired the grant and checked the response identity. Blood applied the timed lyrics to the active load and rejected replay after load replacement. The test does not log the URL or lyrics. The host uses its fixed 15-second call deadline and the script bounds the process to 30 seconds. Per-host rate limiting, live cancellation, continuous playback and real media transfers remain untested.
+On 2026-12-23 the Blood caller checked provider eligibility at planning and dispatch. The signed LRCLIB guest invoked the native HTTP client with its catalogue allowlist. The host retired the grant and checked the response identity. Blood applied the timed lyrics to the active load and rejected replay after load replacement. The test does not log the URL or lyrics. The host uses its fixed 15-second call deadline and the script bounds the process to 35 seconds. Per-host rate limiting, live cancellation, continuous playback and real media transfers remain untested.
+
+#### Live YTM search and resolution on macOS
+
+Run `sh probes/providers/host.sh live-ytm` to submit the fixed public query “Queen Bohemian Rhapsody” and resolve the first returned track. On 2026-12-23 the signed guest returned a track and at least one unexpired audio stream over HTTPS from a googlevideo.com subdomain. No stream bytes were requested. The [adapter](../probes/providers/host/src/live.rs) discards artwork and stream URLs before returning data to Blood.
+
+The Blood coordinator initially treats every hit as unresolved. It binds the first opaque ID to a new recording in an empty test catalogue, round-trips the bindings and replays the search payload. The host allows that ID once on the same thread. Each call checks the signed catalogue and retires its own grant. Blood then disables the provider and verifies that selection fails. This is a synchronous diagnostic. It does not establish cross-provider equivalence, play the track or verify delivery after URL expiry.
 
 #### Recorded guest calls
 
@@ -88,15 +94,15 @@ The adapter embeds public trust data, the two signed Wasm releases and recorded 
 
 The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. The [Android measurements](../probes/providers/MEASURE.md#android-14-emulator-arm64) cover 18 complete offline runs across three fresh processes.
 
-Run `sh probes/providers/host.sh` for 14 Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
+Run `sh probes/providers/host.sh` for 16 Rust host tests followed by the Blood scenario. Reduced memory and fuel budgets reject activation. LRCLIB recovers after policy denial, 429, 503 and malformed responses. Recreating the runtime with persisted trust restores activation and refuses missing or corrupt state. This restart is simulated within one process.
 
 The [cancellation tests](../probes/providers/host/src/cancellation.rs) exercise the pinned runtime directly. A cancelled call is refused before execution and the grant remains usable. Disabling LRCLIB or retiring its grant while a recorded HTTP response is held back causes the host to reject the result. Reactivation restores service. The fixture transport has no per-call token. Cancellation during live I/O and pure Wasm computation remains unverified.
 
-The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-macos) adds a fifteenth test. Repeated signed LRCLIB calls use a single activation with independent transports. The Rust host recovers after no match and policy denial without replacing the grant.
+The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-macos) adds a timing test. Repeated signed LRCLIB calls use a single activation with independent transports. The Rust host recovers after no match and policy denial without replacing the grant.
 
 ## Next
 
-1. Connect the verified local media paths to playback controls and test live search and resolution. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
+1. Connect the verified local media paths to playback controls and test interruption and recovery during playback. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

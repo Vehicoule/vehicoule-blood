@@ -705,6 +705,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
+ "url",
  "vehicoule-contract",
  "vehicoule-egress",
  "vehicoule-plugins-host",

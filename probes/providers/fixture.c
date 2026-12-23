@@ -30,6 +30,7 @@ int64_t live_enabled(void) {
     return 0;
 #else
     const char *mode = getenv("VEHICOULE_PROVIDER_MODE");
+    if (mode && strcmp(mode, "live-ytm") == 0) return 2;
     return mode && strcmp(mode, "live-lyrics") == 0;
 #endif
 }
