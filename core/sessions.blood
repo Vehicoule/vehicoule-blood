@@ -1,0 +1,156 @@
+namespace vehicoule
+
+// The queue is append-only. A slot identifies an occurrence, even for duplicates.
+@derive(Copy, Eq)
+pub struct Entry {
+    priv session: u64
+    priv slot: u64
+}
+
+@derive(Copy, Eq)
+pub struct Load {
+    priv session: u64
+    priv serial: u64
+}
+
+@derive(Copy, Eq)
+pub enum Playing {
+    Music { entry: Entry }
+    Video { cut: Cut }
+}
+
+@derive(Copy, Eq)
+pub struct Playback {
+    pub load: Load
+    pub playing: Playing
+    pub position_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum EndResult {
+    Ignored
+    Stopped
+    Advanced { playback: Playback }
+}
+
+priv struct Transport {
+    priv session: u64
+    priv queue: Vec<Recording>
+    priv selected: Option<Entry>
+    priv music_ms: u64
+    priv videos: Map<Cut, u64>
+    priv serial: u64
+}
+
+pub struct Checkpoint {
+    priv state: Transport
+    priv reading: Reading
+}
+
+pub struct Sessions {
+    priv state: Transport
+    pub reading: Reading
+    priv active: Option<Playing>
+}
+
+/// Supply a fresh ID when replacing a session that can still receive events.
+pub fn Sessions.new(session: u64) -> Sessions {
+    let state = Transport {
+        session, queue: [], selected: .None, music_ms: 0, videos: Map.new(), serial: 0
+    }
+    Sessions { state: move state, reading: Reading.new(), active: .None }
+}
+
+pub fn Sessions.restore(move saved: Checkpoint) -> Sessions {
+    Sessions { state: move saved.state, reading: move saved.reading, active: .None }
+}
+
+/// Transfer resumable state without copying the queue or retaining a live load.
+pub fn Sessions.checkpoint(move s: Sessions) -> Checkpoint {
+    Checkpoint { state: move s.state, reading: move s.reading }
+}
+
+pub fn Sessions.enqueue(mut s: Sessions, track: Recording) -> Entry {
+    let entry = Entry { session: s.state.session, slot: s.state.queue.len() }
+    s.state.queue.push(track)
+    entry
+}
+
+pub fn Sessions.track(s: Sessions, entry: Entry) -> Option<Recording> {
+    if entry.session != s.state.session { return .None }
+    s.state.queue.get_cloned(entry.slot)
+}
+
+/// The selected music entry remains available while video is playing.
+pub fn Sessions.selected(s: Sessions) -> Option<Entry> { s.state.selected }
+
+pub fn Sessions.music_ms(s: Sessions) -> u64 { s.state.music_ms }
+
+pub fn Sessions.video_ms(s: Sessions, cut: Cut) -> Option<u64> { s.state.videos.lookup(cut) }
+
+pub fn Sessions.active(s: Sessions) -> Option<Playback> {
+    let .Some(playing) = s.active else { return .None }
+    .Some(s.playback(playing))
+}
+
+priv fn Sessions.load(s: Sessions) -> Load {
+    Load { session: s.state.session, serial: s.state.serial }
+}
+
+priv fn Sessions.playback(s: Sessions, playing: Playing) -> Playback {
+    let position_ms = match playing {
+        .Music(_) => s.state.music_ms
+        .Video(cut) => s.video_ms(cut) ?? 0
+    }
+    Playback { load: s.load(), playing, position_ms }
+}
+
+priv fn Sessions.start(mut s: Sessions, playing: Playing) -> Playback {
+    s.state.serial += 1
+    s.active = .Some(playing)
+    s.playback(playing)
+}
+
+pub fn Sessions.pause(mut s: Sessions) { s.active = .None }
+
+pub fn Sessions.play_music(mut s: Sessions, entry: Entry) -> Option<Playback> {
+    if s.track(entry).is_none() { return .None }
+    if s.state.selected != .Some(entry) { s.state.music_ms = 0 }
+    s.state.selected = .Some(entry)
+    .Some(s.start(.Music(entry)))
+}
+
+pub fn Sessions.play_video(mut s: Sessions, cut: Cut) -> Playback {
+    s.start(.Video(cut))
+}
+
+priv fn Sessions.playing_for(s: Sessions, load: Load) -> Option<Playing> {
+    if load != s.load() { return .None }
+    s.active
+}
+
+pub fn Sessions.position(mut s: Sessions, load: Load, ms: u64) {
+    match s.playing_for(load) {
+        .Some(.Music(_)) => s.state.music_ms = ms
+        .Some(.Video(cut)) => s.state.videos.insert(cut, ms)
+        .None => return
+    }
+}
+
+/// A natural end advances music once. Finishing video never auto-resumes music.
+pub fn Sessions.ended(mut s: Sessions, load: Load) -> EndResult {
+    let .Some(playing) = s.playing_for(load) else { return .Ignored }
+    s.pause()
+    match playing {
+        .Music(entry) => {
+            s.state.music_ms = 0
+            let next = Entry { session: s.state.session, slot: entry.slot + 1 }
+            let .Some(playback) = s.play_music(next) else { return .Stopped }
+            .Advanced(playback)
+        }
+        .Video(cut) => {
+            let _ = s.state.videos.remove(cut)
+            .Stopped
+        }
+    }
+}

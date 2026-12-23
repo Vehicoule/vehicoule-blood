@@ -1,0 +1,34 @@
+namespace vehicoule
+
+/// A section and UTF-8 byte offset within it, independent of font metrics and pagination.
+@derive(Copy, Eq)
+pub struct Passage {
+    pub section: u64
+    pub offset: u64
+}
+
+/// A fixed page sequence within an edition. A new pagination needs a new layout.
+@derive(Copy, Eq, Hash)
+pub struct Layout {
+    pub edition: Edition
+    pub id: u64
+}
+
+pub struct Reading {
+    priv passages: Map<Edition, Passage>
+    priv pages: Map<Layout, u64>
+}
+
+pub fn Reading.new() -> Reading { Reading { passages: Map.new(), pages: Map.new() } }
+
+pub fn Reading.mark_passage(mut r: Reading, edition: Edition, passage: Passage) {
+    r.passages.insert(edition, passage)
+}
+
+pub fn Reading.passage(r: Reading, edition: Edition) -> Option<Passage> { r.passages.lookup(edition) }
+
+pub fn Reading.mark_page(mut r: Reading, layout: Layout, page: u64) {
+    r.pages.insert(layout, page)
+}
+
+pub fn Reading.page(r: Reading, layout: Layout) -> Option<u64> { r.pages.lookup(layout) }

@@ -1,0 +1,163 @@
+namespace vehicoule
+
+test "duplicate rows share a favorite but reject stale load events" {
+    let sessions = Sessions.new(1)
+    let library = Library.new()
+    let song = Recording { id: 8 }
+    let first = sessions.enqueue(song)
+    let second = sessions.enqueue(song)
+    assert first != second
+    let .Some(a) = sessions.play_music(first) else { fail NotFound {} }
+    sessions.position(a.load, 12_500)
+    let .Some(b) = sessions.play_music(second) else { fail NotFound {} }
+    assert b.position_ms == 0
+    assert a.load != b.load
+    sessions.position(a.load, 40_000)
+    assert sessions.ended(a.load) == .Ignored
+    assert sessions.active() == .Some(b)
+    library.set_favorite(.Track(song), true)
+    for entry in [first, second] {
+        let .Some(track) = sessions.track(entry) else { fail NotFound {} }
+        assert library.is_favorite(.Track(track))
+    }
+}
+
+test "reflow and an episode preserve the selected music entry across restart" {
+    let s = Sessions.new(1)
+    let song = Recording { id: 11 }
+    let _ = s.enqueue(song)
+    let second = s.enqueue(song)
+    let .Some(music) = s.play_music(second) else { fail NotFound {} }
+    s.position(music.load, 12_500)
+
+    let book = Edition { id: 2 }
+    let translation = Edition { id: 3 }
+    let text = "One two six blue red yellow"
+    let anchor = Passage { section: 4, offset: 12 }
+    s.reading.mark_passage(book, anchor)
+    assert s.reading.passage(translation).is_none()
+    s.reading.mark_passage(translation, Passage { section: 1, offset: 4 })
+    // Model an ASCII chapter with fewer bytes per page after increasing the font.
+    let .Some(reflowed) = s.reading.passage(book) else { fail NotFound {} }
+    let before = anchor.offset / 10
+    let after = reflowed.offset / 6
+    assert before != after
+    let page = text[after * 6..after * 6 + 6]
+    assert page.starts_with("blue")
+    let .Some(current) = s.active() else { fail NotFound {} }
+    assert current.playing == .Music(second)
+
+    let episode = Cut { id: 5 }
+    let longer = Cut { id: 6 }
+    let video = s.play_video(episode)
+    s.position(video.load, 61_000)
+    assert s.ended(music.load) == .Ignored
+    assert s.video_ms(longer).is_none()
+    let alternate = s.play_video(longer)
+    assert alternate.position_ms == 0
+    s.position(alternate.load, 25_000)
+    assert s.selected() == .Some(second)
+    assert s.reading.passage(book) == .Some(anchor)
+    let .Some(resumed) = s.play_music(second) else { fail NotFound {} }
+    assert resumed.position_ms == 12_500
+    s.position(video.load, 70_000)
+    s.position(resumed.load, 15_000)
+
+    let saved = Sessions.checkpoint(move s)
+    let restored = Sessions.restore(move saved)
+    assert restored.active().is_none()
+    assert restored.selected() == .Some(second)
+    assert restored.track(second) == .Some(song)
+    assert restored.music_ms() == 15_000
+    assert restored.reading.passage(book) == .Some(anchor)
+    assert restored.reading.passage(translation) == .Some(Passage { section: 1, offset: 4 })
+    assert restored.video_ms(episode) == .Some(61_000)
+    assert restored.video_ms(longer) == .Some(25_000)
+    let restarted = restored.play_video(episode)
+    assert restarted.position_ms == 61_000
+    assert restarted.load != resumed.load
+    assert restored.ended(music.load) == .Ignored
+    assert restored.ended(resumed.load) == .Ignored
+    assert restored.active() == .Some(restarted)
+}
+
+test "fixed pages are scoped to one layout of one edition" {
+    let s = Sessions.new(1)
+    let book = Edition { id: 2 }
+    let layout = Layout { edition: book, id: 1 }
+    s.reading.mark_page(layout, 16)
+    let restored = Sessions.restore(Sessions.checkpoint(move s))
+    let reading = restored.reading
+    assert reading.page(Layout { edition: book, id: 2 }).is_none()
+    assert reading.page(Layout { edition: Edition { id: 3 }, id: 1 }).is_none()
+    assert reading.passage(book).is_none()
+    assert reading.page(layout) == .Some(16)
+}
+
+test "a music load advances once and video completion leaves music paused" {
+    let s = Sessions.new(1)
+    let first = s.enqueue(Recording { id: 1 })
+    let last = s.enqueue(Recording { id: 2 })
+    let .Some(a) = s.play_music(first) else { fail NotFound {} }
+    let .Advanced(b) = s.ended(a.load) else { fail NotFound {} }
+    assert b.playing == .Music(last)
+    s.position(a.load, 800)
+    assert s.ended(a.load) == .Ignored
+    assert s.active() == .Some(b)
+    s.position(b.load, 540)
+    let cut = Cut { id: 1 }
+    let episode = s.play_video(cut)
+    s.position(episode.load, 680)
+    assert s.ended(episode.load) == .Stopped
+    s.position(episode.load, 740)
+    assert s.ended(episode.load) == .Ignored
+    assert s.video_ms(cut).is_none()
+    assert s.active().is_none()
+    let .Some(retry) = s.play_music(last) else { fail NotFound {} }
+    assert retry.position_ms == 540
+    assert s.ended(retry.load) == .Stopped
+    s.position(retry.load, 590)
+    assert s.ended(retry.load) == .Ignored
+    assert s.music_ms() == 0
+    assert s.active().is_none()
+}
+
+test "retries of the same entry ignore every retired load" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let s = Sessions.new(1)
+    let entry = s.enqueue(Recording { id: 1 })
+    let retired: Vec<Load> = []
+    let expected = 0u64
+    for _ in 0..32 {
+        let .Some(current) = s.play_music(entry) else { fail NotFound {} }
+        assert current.position_ms == expected
+        for stale in retired {
+            s.position(stale, rng.next())
+            assert s.ended(stale) == .Ignored
+        }
+        assert s.active() == .Some(current)
+        expected = rng.below(300_000)
+        s.position(current.load, expected)
+        retired.push(current.load)
+        if rng.below(2) == 0 { s.pause() }
+        else { s = Sessions.restore(Sessions.checkpoint(move s)) }
+        s.position(current.load, rng.next())
+        assert s.ended(current.load) == .Ignored
+        assert s.active().is_none()
+        assert s.music_ms() == expected
+    }
+}
+
+test "replacing a queue rejects foreign entries and callbacks with matching counters" {
+    let old = Sessions.new(1)
+    let fresh = Sessions.new(2)
+    let first = old.enqueue(Recording { id: 1 })
+    let next = fresh.enqueue(Recording { id: 2 })
+    let .Some(a) = old.play_music(first) else { fail NotFound {} }
+    let .Some(b) = fresh.play_music(next) else { fail NotFound {} }
+    assert fresh.track(first).is_none()
+    assert fresh.play_music(first).is_none()
+    fresh.position(a.load, 800)
+    assert fresh.ended(a.load) == .Ignored
+    assert fresh.active() == .Some(b)
+}
