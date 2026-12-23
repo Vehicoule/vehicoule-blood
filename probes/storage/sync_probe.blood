@@ -1,0 +1,466 @@
+namespace storageprobe
+
+// Two-client offline sync persistence probe. Drives two independent SQLite v5
+// databases (device_a.db, device_b.db) through a shared persisted base,
+// divergent offline edits, cold restarts and a full merge using the exact
+// public sync APIs of the app package:
+//   app/library_sync.blood   (Membership three-way merge, D52)
+//   app/playlist_sync.blood  (Occurrence three-way merge, D56)
+//   app/progress_sync.blood  (PortableProgress conflict detection, D46)
+//   app/history.blood        (sequence-gated history edits, D42/D47/D53)
+//
+// Return codes: 0 = full pass, 1 = invalid input or unusable directory,
+// 2 = phase 1 shared base, 3 = phase 2 offline edits,
+// 4 = phase 3 library merge, 5 = phase 3 playlist reconciliation,
+// 6 = phase 3 progress merge, 7 = phase 3 history sync,
+// 8 = phase 4 persist merged state + final cold restart.
+
+@export("vc_storage_sync_check")
+pub fn sync_check(input: [u8]) -> i64 {
+    let dir = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 1 }
+    if !dir.starts_with("/") || dir.contains("\0") { return 1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { run_sync_suite(dir) }
+}
+
+/// Portable base snapshot captured in phase 1 from the agreed common state.
+/// Both devices persist this exact base; the merge phases reconcile against it.
+priv struct BaseSnapshot {
+    priv track10: vehicoule.Item
+    priv track11: vehicoule.Item
+    priv track12: vehicoule.Item
+    priv video20: vehicoule.Item
+    priv book30: vehicoule.Item
+    priv playlist: vehicoule.Playlist
+    priv cut20: vehicoule.Cut
+    priv edition30: vehicoule.Edition
+    priv base_occurrences: Vec<vehicoule.Occurrence>
+    priv membership_track10: app.Membership
+    priv membership_track11: app.Membership
+    priv progress_cut20: vehicoule.PortableProgress
+    priv progress_edition30: vehicoule.PortableProgress
+    priv history_next: u64
+}
+
+/// Portable occurrence identities and local-entry bindings for one device.
+priv struct OccurrenceBinding {
+    priv occurrences: Vec<vehicoule.Occurrence>
+    priv bindings: Map<vehicoule.PlaylistEntry, vehicoule.OccurrenceId>
+}
+
+/// Owned copy of a playlist's rows: entry keys and track IDs extracted from
+/// a borrowed view so the application stays mutable afterwards.
+priv struct PlaylistRows {
+    priv entries: Vec<vehicoule.PlaylistEntry>
+    priv tracks: Vec<vehicoule.Recording>
+}
+
+priv fn read_playlist_rows(app: app.Application, playlist: vehicoule.Playlist) -> PlaylistRows fails { bsqlite.Error } {
+    let entries: Vec<vehicoule.PlaylistEntry> = []
+    let tracks: Vec<vehicoule.Recording> = []
+    {
+        let .Some(rows) = app.tracks(playlist) else { fail bsqlite.Error.Corrupt }
+        for row in rows {
+            entries.push(row.entry)
+            tracks.push(row.track)
+        }
+    }
+    PlaylistRows { entries: move entries, tracks: move tracks }
+}
+
+priv fn run_sync_suite(dir: str) -> i64 needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { return 1 }
+    let base_result = try phase1_base(dir)
+    let .Ok(base) = base_result else { return 2 }
+    let edits_result = try phase2_edits(dir, base)
+    if edits_result is .Err(_) { return 3 }
+    let lib_result = try phase3_library(dir, base)
+    if lib_result is .Err(_) { return 4 }
+    let pl_result = try phase3_playlist(dir, base)
+    if pl_result is .Err(_) { return 5 }
+    let prog_result = try phase3_progress(dir, base)
+    if prog_result is .Err(_) { return 6 }
+    let hist_result = try phase3_history(dir, base)
+    if hist_result is .Err(_) { return 7 }
+    let final_result = try phase4_verify(dir, base)
+    if final_result is .Err(_) { return 8 }
+    0
+}
+
+/// Phase 1: build the agreed common base and persist it into both device
+/// databases as SQLite v5 checkpoints. Captures the portable base
+/// representations required by the app sync APIs.
+priv fn phase1_base(dir: str) -> BaseSnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let track10 = vehicoule.Recording { id: 10 }
+    let track11 = vehicoule.Recording { id: 11 }
+    let track12 = vehicoule.Recording { id: 12 }
+    let cut20 = vehicoule.Cut { id: 20 }
+    let edition30 = vehicoule.Edition { id: 30 }
+    let item10: vehicoule.Item = .Track(track10)
+    let item11: vehicoule.Item = .Track(track11)
+    let item12: vehicoule.Item = .Track(track12)
+    let item20: vehicoule.Item = .Video(cut20)
+    let item30: vehicoule.Item = .Book(edition30)
+    let playlist = vehicoule.Playlist { id: 1 }
+
+    let library = vehicoule.Library.new()
+    let _ = library.save(item10)
+    let _ = library.save(item11)
+    let _ = library.save(item20)
+    let _ = library.save(item30)
+    if !library.create_playlist(playlist, "Mix") { fail bsqlite.Error.Corrupt }
+    if !library.append_many(playlist, [track10, track10]) { fail bsqlite.Error.Corrupt }
+
+    let sessions = vehicoule.Sessions.new(1)
+    sessions.apply_progress(.Video { cut: cut20, ms: 500 })
+    sessions.reading.mark_passage(edition30, vehicoule.Passage { section: 1, offset: 42 })
+
+    let history = vehicoule.History.new(100)
+    if !history.record(item10, 1) { fail bsqlite.Error.Corrupt }
+    if !history.record(item20, 2) { fail bsqlite.Error.Corrupt }
+
+    let metadata = vehicoule.Metadata.new()
+    let resources = storage.Resources.new()
+
+    storage.save(path_a, library, sessions, metadata, history, resources)?
+    storage.save(path_b, library, sessions, metadata, history, resources)?
+
+    // Capture the portable base from a fresh restore of device A so the
+    // snapshot reflects exactly what both databases persist.
+    let restored = storage.load(path_a, 1)?
+    let history_next = restored.history.next_sequence() ?? fail bsqlite.Error.Corrupt
+    let app = app.Application.restore(move restored.library, move restored.sessions, move restored.metadata)
+    let membership10 = app.membership(item10)
+    let membership11 = app.membership(item11)
+    let base_rows = read_playlist_rows(app, playlist)?
+    if base_rows.tracks.len() != 2 { fail bsqlite.Error.Corrupt }
+    let base_occurrences: Vec<vehicoule.Occurrence> = []
+    for i in 0..base_rows.tracks.len() {
+        base_occurrences.push(vehicoule.Occurrence {
+            id: vehicoule.OccurrenceId { replica: 0, serial: i + 1 },
+            recording: base_rows.tracks[i]
+        })
+    }
+    let progress_cut20: vehicoule.PortableProgress = .Video { cut: cut20, ms: 500 }
+    let progress_edition30: vehicoule.PortableProgress = .Passage {
+        edition: edition30, passage: vehicoule.Passage { section: 1, offset: 42 }
+    }
+    BaseSnapshot {
+        track10: item10, track11: item11, track12: item12,
+        video20: item20, book30: item30,
+        playlist, cut20, edition30,
+        base_occurrences: move base_occurrences,
+        membership_track10: membership10, membership_track11: membership11,
+        progress_cut20, progress_edition30,
+        history_next
+    }
+}
+
+/// Phase 2: independent offline edits on each device, each followed by a
+/// cold SQLite v5 restart (fresh session ID on load).
+/// Device A (session 2): favorite Track 10, append Track 11, record a new
+/// history access, advance Cut 20 to 1200 ms.
+/// Device B (session 3): unsave Track 10, append Track 12, rewind Cut 20 to
+/// 200 ms, clear history and opt out of recording.
+priv fn phase2_edits(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let track11 = vehicoule.Recording { id: 11 }
+    let track12 = vehicoule.Recording { id: 12 }
+
+    // Device A offline edits in fresh session 2.
+    {
+        let restored = storage.load(path_a, 2)?
+        restored.sessions.apply_progress(.Video { cut: base.cut20, ms: 1200 })
+        let app = app.Application.restore(move restored.library, move restored.sessions, move restored.metadata)
+        let _ = app.set_favorite(base.track10, true)
+        let _ = app.append_many(base.playlist, [track11])
+        let rows = read_playlist_rows(app, base.playlist)?
+        if rows.tracks.len() != 3 || rows.tracks[2] != track11 { fail bsqlite.Error.Corrupt }
+        if !restored.history.record(base.track10, 3) { fail bsqlite.Error.Corrupt }
+        storage.save(path_a, app.library_view(), app.sessions_view(), app.metadata_view(), restored.history, restored.resources)?
+    }
+
+    // Device B offline edits in fresh session 3.
+    {
+        let restored = storage.load(path_b, 3)?
+        restored.sessions.apply_progress(.Video { cut: base.cut20, ms: 200 })
+        let app = app.Application.restore(move restored.library, move restored.sessions, move restored.metadata)
+        let _ = app.unsave(base.track10)
+        let _ = app.append_many(base.playlist, [track12])
+        let rows = read_playlist_rows(app, base.playlist)?
+        if rows.tracks.len() != 3 || rows.tracks[2] != track12 { fail bsqlite.Error.Corrupt }
+        if !restored.history.clear(3) { fail bsqlite.Error.Corrupt }
+        if !restored.history.set_recording(false, 4) { fail bsqlite.Error.Corrupt }
+        storage.save(path_b, app.library_view(), app.sessions_view(), app.metadata_view(), restored.history, restored.resources)?
+    }
+}
+
+/// Build the portable occurrence list and local-entry bindings for one
+/// device's current playlist rows. The first `base_count` rows are the
+/// agreed base (replica 0); later rows are device appends under the
+/// device's replica ID.
+priv fn build_occurrences(rows: PlaylistRows, replica: u64, base_count: u64) -> OccurrenceBinding {
+    let occurrences: Vec<vehicoule.Occurrence> = []
+    let bindings: Map<vehicoule.PlaylistEntry, vehicoule.OccurrenceId> = Map.new()
+    let append_serial = 0u64
+    for i in 0..rows.tracks.len() {
+        let id: vehicoule.OccurrenceId = if i < base_count {
+            vehicoule.OccurrenceId { replica: 0, serial: i + 1 }
+        } else {
+            append_serial += 1
+            vehicoule.OccurrenceId { replica: replica, serial: append_serial }
+        }
+        occurrences.push(vehicoule.Occurrence { id, recording: rows.tracks[i] })
+        bindings.insert(rows.entries[i], id)
+    }
+    OccurrenceBinding { occurrences: move occurrences, bindings: move bindings }
+}
+
+/// Phase 3 library merge: cold-reopen both devices (sessions 4 and 5) and
+/// reconcile membership against the agreed base. Track 10 must converge to
+/// unsaved (B's change) AND favorited (A's change) independently; Track 11
+/// stays saved on both.
+priv fn phase3_library(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let restored_a = storage.load(path_a, 4)?
+    let restored_b = storage.load(path_b, 5)?
+    let app_a = app.Application.restore(move restored_a.library, move restored_a.sessions, move restored_a.metadata)
+    let app_b = app.Application.restore(move restored_b.library, move restored_b.sessions, move restored_b.metadata)
+
+    // Capture pre-merge memberships on both devices.
+    let a10 = app_a.membership(base.track10)
+    let b10 = app_b.membership(base.track10)
+    let a11 = app_a.membership(base.track11)
+    let b11 = app_b.membership(base.track11)
+
+    // Device A applies B's unsave while keeping A's favorite.
+    let sync_a10 = app_a.sync_membership(base.membership_track10, b10)
+    let expect_a10: app.MembershipSync = .Applied { saved: .Unsaved(base.track10), favorite: .None }
+    if sync_a10 != expect_a10 { fail bsqlite.Error.Corrupt }
+    // Device B applies A's favorite while keeping B's unsave.
+    let sync_b10 = app_b.sync_membership(base.membership_track10, a10)
+    let expect_b10: app.MembershipSync = .Applied { saved: .None, favorite: .Favorite(base.track10) }
+    if sync_b10 != expect_b10 { fail bsqlite.Error.Corrupt }
+
+    // Track 11 is unchanged on both sides: silent convergence.
+    if app_a.sync_membership(base.membership_track11, b11) != .Unchanged { fail bsqlite.Error.Corrupt }
+    if app_b.sync_membership(base.membership_track11, a11) != .Unchanged { fail bsqlite.Error.Corrupt }
+
+    // Both devices converge: Track 10 unsaved+favorited, Track 11 saved.
+    let final_a10 = app_a.membership(base.track10)
+    let final_b10 = app_b.membership(base.track10)
+    if final_a10 != final_b10 { fail bsqlite.Error.Corrupt }
+    if final_a10.saved || !final_a10.favorite { fail bsqlite.Error.Corrupt }
+    if !app_a.membership(base.track11).saved || !app_b.membership(base.track11).saved { fail bsqlite.Error.Corrupt }
+
+    // Persist the merged library back to both devices.
+    storage.save(path_a, app_a.library_view(), app_a.sessions_view(), app_a.metadata_view(), restored_a.history, restored_a.resources)?
+    storage.save(path_b, app_b.library_view(), app_b.sessions_view(), app_b.metadata_view(), restored_b.history, restored_b.resources)?
+}
+
+/// Phase 3 playlist reconciliation: cold-reopen both devices and merge
+/// occurrences against the agreed base with distinct replica IDs (A=1, B=2).
+/// Surviving local keys are preserved, concurrent appends merge in
+/// (replica, serial) order, and replaying a stale revision is rejected.
+priv fn phase3_playlist(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let track11 = vehicoule.Recording { id: 11 }
+    let track12 = vehicoule.Recording { id: 12 }
+    let restored_a = storage.load(path_a, 4)?
+    let restored_b = storage.load(path_b, 5)?
+    let app_a = app.Application.restore(move restored_a.library, move restored_a.sessions, move restored_a.metadata)
+    let app_b = app.Application.restore(move restored_b.library, move restored_b.sessions, move restored_b.metadata)
+
+    let rows_a = read_playlist_rows(app_a, base.playlist)?
+    let rows_b = read_playlist_rows(app_b, base.playlist)?
+    if rows_a.tracks.len() != 3 || rows_b.tracks.len() != 3 { fail bsqlite.Error.Corrupt }
+
+    // Device A: replica 1. Device B: replica 2. Base rows use replica 0.
+    let bind_a = build_occurrences(rows_a, 1, 2)
+    let bind_b = build_occurrences(rows_b, 2, 2)
+
+    let .Some(revision_a) = app_a.playlist_revision(base.playlist) else { fail bsqlite.Error.Corrupt }
+    let .Some(revision_b) = app_b.playlist_revision(base.playlist) else { fail bsqlite.Error.Corrupt }
+
+    // Merge B's occurrences into A and A's into B against the shared base.
+    let merge_a = app_a.sync_playlist(base.playlist, revision_a, base.base_occurrences.view_of(), bind_a.bindings, bind_b.occurrences.view_of())
+    let .Resolved { occurrences: merged_a } = merge_a else { fail bsqlite.Error.Corrupt }
+    let merge_b = app_b.sync_playlist(base.playlist, revision_b, base.base_occurrences.view_of(), bind_b.bindings, bind_a.occurrences.view_of())
+    let .Resolved { occurrences: merged_b } = merge_b else { fail bsqlite.Error.Corrupt }
+
+    // Both sides converge to the same four occurrences in (replica, serial)
+    // order: base rows first, then A's append (replica 1), then B's (replica 2).
+    if merged_a.len() != 4 || merged_b.len() != 4 { fail bsqlite.Error.Corrupt }
+    for i in 0..4 {
+        if merged_a[i] != merged_b[i] { fail bsqlite.Error.Corrupt }
+    }
+    let id_base1 = vehicoule.OccurrenceId { replica: 0, serial: 1 }
+    let id_base2 = vehicoule.OccurrenceId { replica: 0, serial: 2 }
+    let id_app_a = vehicoule.OccurrenceId { replica: 1, serial: 1 }
+    let id_app_b = vehicoule.OccurrenceId { replica: 2, serial: 1 }
+    if merged_a[0].id != id_base1 { fail bsqlite.Error.Corrupt }
+    if merged_a[1].id != id_base2 { fail bsqlite.Error.Corrupt }
+    if merged_a[2].id != id_app_a || merged_a[2].recording != track11 { fail bsqlite.Error.Corrupt }
+    if merged_a[3].id != id_app_b || merged_a[3].recording != track12 { fail bsqlite.Error.Corrupt }
+
+    // Surviving local keys are preserved. On A the base entries and A's own
+    // append keep their PlaylistEntry serials at positions 0, 1, 2; B's
+    // append is minted a fresh key at position 3. On B the base entries stay
+    // at positions 0, 1; A's append is minted a fresh key at position 2 and
+    // B's own append keeps its key, shifted to position 3 by replica order.
+    let after_a = read_playlist_rows(app_a, base.playlist)?
+    let after_b = read_playlist_rows(app_b, base.playlist)?
+    if after_a.entries.len() != 4 || after_b.entries.len() != 4 { fail bsqlite.Error.Corrupt }
+    if after_a.entries[0] != rows_a.entries[0] || after_a.entries[1] != rows_a.entries[1] { fail bsqlite.Error.Corrupt }
+    if after_b.entries[0] != rows_b.entries[0] || after_b.entries[1] != rows_b.entries[1] { fail bsqlite.Error.Corrupt }
+    if after_a.entries[2] != rows_a.entries[2] { fail bsqlite.Error.Corrupt }
+    if after_b.entries[3] != rows_b.entries[2] { fail bsqlite.Error.Corrupt }
+
+    // Replaying the already-applied merge with the stale revision is rejected.
+    let replay = app_a.sync_playlist(base.playlist, revision_a, base.base_occurrences.view_of(), bind_a.bindings, bind_b.occurrences.view_of())
+    if replay != .Conflict { fail bsqlite.Error.Corrupt }
+    let still_a = read_playlist_rows(app_a, base.playlist)?
+    if still_a.entries.len() != 4 { fail bsqlite.Error.Corrupt }
+
+    // Persist the merged playlists back to both devices.
+    storage.save(path_a, app_a.library_view(), app_a.sessions_view(), app_a.metadata_view(), restored_a.history, restored_a.resources)?
+    storage.save(path_b, app_b.library_view(), app_b.sessions_view(), app_b.metadata_view(), restored_b.history, restored_b.resources)?
+}
+
+/// Phase 3 progress merge: cold-reopen both devices and merge Cut 20
+/// (base=500, A=1200, B=200). Divergent edits surface an explicit conflict
+/// rather than silently dropping B's rewind. An active cut on A is protected
+/// with .PlayingCut. The reading passage on Edition 30 is untouched by both
+/// devices and merges cleanly as unchanged.
+priv fn phase3_progress(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let restored_a = storage.load(path_a, 4)?
+    let restored_b = storage.load(path_b, 5)?
+
+    // Read local progress values before constructing the applications.
+    let local_a_ms = restored_a.sessions.video_ms(base.cut20) ?? fail bsqlite.Error.Corrupt
+    let local_b_ms = restored_b.sessions.video_ms(base.cut20) ?? fail bsqlite.Error.Corrupt
+    if local_a_ms != 1200 || local_b_ms != 200 { fail bsqlite.Error.Corrupt }
+
+    let app_a = app.Application.restore(move restored_a.library, move restored_a.sessions, move restored_a.metadata)
+    let app_b = app.Application.restore(move restored_b.library, move restored_b.sessions, move restored_b.metadata)
+
+    let remote_b_cut20: Option<vehicoule.PortableProgress> = .Some(.Video { cut: base.cut20, ms: 200 })
+    let remote_a_cut20: Option<vehicoule.PortableProgress> = .Some(.Video { cut: base.cut20, ms: 1200 })
+    let base_cut20: Option<vehicoule.PortableProgress> = .Some(base.progress_cut20)
+
+    // Divergent edits (A=1200 vs B=200 from base=500) conflict explicitly.
+    if app_a.sync_progress(base_cut20, remote_b_cut20) != .Conflict { fail bsqlite.Error.Corrupt }
+    if app_b.sync_progress(base_cut20, remote_a_cut20) != .Conflict { fail bsqlite.Error.Corrupt }
+
+    // An active cut on A is protected: starting playback of Cut 20 makes the
+    // sync return .PlayingCut instead of applying or conflicting.
+    let _ = app_a.play_video(base.cut20)
+    if app_a.sync_progress(base_cut20, remote_b_cut20) != .PlayingCut { fail bsqlite.Error.Corrupt }
+
+    // The reading passage on Edition 30 is unchanged on both sides.
+    let base_passage: Option<vehicoule.PortableProgress> = .Some(base.progress_edition30)
+    if app_a.sync_progress(base_passage, base_passage) != .Unchanged { fail bsqlite.Error.Corrupt }
+    if app_b.sync_progress(base_passage, base_passage) != .Unchanged { fail bsqlite.Error.Corrupt }
+}
+
+/// Phase 3 history sync: after both devices restarted, deliver Device A's
+/// pre-clear stale history import to Device B. B's cleared history stays
+/// empty and recording stays opted out: a stale sequence is rejected as
+/// .Stale and a fresh sequence is .Suppressed because recording is off.
+priv fn phase3_history(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_b = std.path.join(dir, "device_b.db")
+    let restored_b = storage.load(path_b, 5)?
+    let history_b = restored_b.history
+
+    // B cleared history at sequence 3 and opted out at sequence 4.
+    if history_b.len() != 0 { fail bsqlite.Error.Corrupt }
+    if history_b.recording() { fail bsqlite.Error.Corrupt }
+    let .Some(next_b) = history_b.next_sequence() else { fail bsqlite.Error.Corrupt }
+    if next_b != 5 { fail bsqlite.Error.Corrupt }
+
+    // A's pre-clear access used sequence 3, which is now stale on B.
+    if app.sync_history(mut history_b, base.history_next, 3, .Access(base.track10)) != .Stale { fail bsqlite.Error.Corrupt }
+    // A fresh sequence is suppressed because B opted out of recording.
+    if app.sync_history(mut history_b, base.history_next, 5, .Access(base.track10)) != .Suppressed { fail bsqlite.Error.Corrupt }
+
+    // B's cleared history stays empty and recording stays opted out.
+    if history_b.len() != 0 { fail bsqlite.Error.Corrupt }
+    if history_b.recording() { fail bsqlite.Error.Corrupt }
+    if history_b.contains(base.track10) { fail bsqlite.Error.Corrupt }
+}
+
+/// Phase 4: cold-reopen both databases in fresh sessions 6 and 7 and verify
+/// the converged library, playlist order/keys and cleared history survive
+/// the final cold restart intact. The progress conflict remains explicit:
+/// A keeps 1200 ms, B keeps 200 ms.
+priv fn phase4_verify(dir: str, base: BaseSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path_a = std.path.join(dir, "device_a.db")
+    let path_b = std.path.join(dir, "device_b.db")
+    let track11 = vehicoule.Recording { id: 11 }
+    let track12 = vehicoule.Recording { id: 12 }
+
+    let restored_a = storage.load(path_a, 6)?
+    let restored_b = storage.load(path_b, 7)?
+
+    // Verify progress and reading passage from the raw restored sessions.
+    if restored_a.sessions.video_ms(base.cut20) != .Some(1200) { fail bsqlite.Error.Corrupt }
+    if restored_b.sessions.video_ms(base.cut20) != .Some(200) { fail bsqlite.Error.Corrupt }
+    let passage = vehicoule.Passage { section: 1, offset: 42 }
+    if restored_a.sessions.reading.passage(base.edition30) != .Some(passage) { fail bsqlite.Error.Corrupt }
+    if restored_b.sessions.reading.passage(base.edition30) != .Some(passage) { fail bsqlite.Error.Corrupt }
+
+    // Device B's cleared history stays empty and opted out after restart.
+    if restored_b.history.len() != 0 { fail bsqlite.Error.Corrupt }
+    if restored_b.history.recording() { fail bsqlite.Error.Corrupt }
+    let .Some(next_b) = restored_b.history.next_sequence() else { fail bsqlite.Error.Corrupt }
+    if next_b != 5 { fail bsqlite.Error.Corrupt }
+
+    // Device A's history kept its two entries (re-recording Track 10 moved it
+    // to most-recent without growing the set) and advanced its watermark.
+    if restored_a.history.len() != 2 { fail bsqlite.Error.Corrupt }
+    if !restored_a.history.recording() { fail bsqlite.Error.Corrupt }
+    if !restored_a.history.contains(base.track10) { fail bsqlite.Error.Corrupt }
+    let .Some(next_a) = restored_a.history.next_sequence() else { fail bsqlite.Error.Corrupt }
+    if next_a != 4 { fail bsqlite.Error.Corrupt }
+
+    let app_a = app.Application.restore(move restored_a.library, move restored_a.sessions, move restored_a.metadata)
+    let app_b = app.Application.restore(move restored_b.library, move restored_b.sessions, move restored_b.metadata)
+
+    // Converged library: Track 10 unsaved+favorited, Track 11 saved, on both.
+    let m10a = app_a.membership(base.track10)
+    let m10b = app_b.membership(base.track10)
+    if m10a.saved || !m10a.favorite { fail bsqlite.Error.Corrupt }
+    if m10b.saved || !m10b.favorite { fail bsqlite.Error.Corrupt }
+    if !app_a.membership(base.track11).saved { fail bsqlite.Error.Corrupt }
+    if !app_b.membership(base.track11).saved { fail bsqlite.Error.Corrupt }
+    if !app_a.membership(base.video20).saved { fail bsqlite.Error.Corrupt }
+    if !app_b.membership(base.video20).saved { fail bsqlite.Error.Corrupt }
+    if !app_a.membership(base.book30).saved { fail bsqlite.Error.Corrupt }
+    if !app_b.membership(base.book30).saved { fail bsqlite.Error.Corrupt }
+
+    // Converged playlist: same four rows in the same order on both devices.
+    let rows_a = read_playlist_rows(app_a, base.playlist)?
+    let rows_b = read_playlist_rows(app_b, base.playlist)?
+    if rows_a.tracks.len() != 4 || rows_b.tracks.len() != 4 { fail bsqlite.Error.Corrupt }
+    if rows_a.tracks[0] != rows_a.tracks[1] { fail bsqlite.Error.Corrupt }
+    if rows_a.tracks[2] != track11 || rows_a.tracks[3] != track12 { fail bsqlite.Error.Corrupt }
+    for i in 0..4 {
+        if rows_a.tracks[i] != rows_b.tracks[i] { fail bsqlite.Error.Corrupt }
+    }
+}
+
+test "two-client offline sync persists, restarts and merges across independent SQLite v5 databases" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sync-")?
+        defer { let _ = try dir.close() }
+        let bytes = std.bytes.of_str(dir.path())
+        assert sync_check(bytes.view_of()) == 0
+    }
+}

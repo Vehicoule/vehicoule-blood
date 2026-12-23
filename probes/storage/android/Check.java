@@ -19,6 +19,8 @@ public final class Check extends Activity {
 
     private static native int runMigrationCheck(byte[] dir);
 
+    private static native int runSyncCheck(byte[] dir);
+
     private static native long peakRss();
 
     private static byte[] utf8Path(File file) {
@@ -59,6 +61,26 @@ public final class Check extends Activity {
         }
     }
 
+    /** Runs the two-client offline sync persistence, restart and conflict
+     *  suite in a fresh temp dir under getFilesDir() and removes both device
+     *  databases afterwards. */
+    private String runSyncSuite() {
+        File dir = new File(getFilesDir(), "sync-check");
+        deleteRecursively(dir);
+        try {
+            if (!dir.mkdirs() && !dir.isDirectory()) {
+                throw new IllegalStateException("sync dir");
+            }
+            int rc = runSyncCheck(utf8Path(dir));
+            if (rc != 0) throw new IllegalStateException("sync check rc=" + rc);
+            String line = "PASS · Android two-client offline sync & history-clear restart";
+            Log.i(TAG, line);
+            return line;
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static String fmtMs(long nanos) {
         return String.format(Locale.US, "%.3f", nanos / 1_000_000.0);
     }
@@ -85,6 +107,7 @@ public final class Check extends Activity {
                 long loaded = System.nanoTime();
 
                 String migrationLine = runMigrationSuite();
+                String syncLine = runSyncSuite();
 
                 File persisted = new File(getFilesDir(), "persisted-dense-v5.db");
                 byte[] persistedPath = utf8Path(persisted);
@@ -154,7 +177,8 @@ public final class Check extends Activity {
                 }
 
                 long rss = peakRss();
-                result = migrationLine + "\n\n"
+                result = migrationLine + "\n"
+                        + syncLine + "\n\n"
                         + "PASS · Dense v5 SQLite (" + RUNS + " runs)\n\n"
                         + "10,000 items · 2,500 tracks · 10,000 bindings\n"
                         + restartLine + "\n\n"
