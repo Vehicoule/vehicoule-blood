@@ -58,6 +58,21 @@ class ShellLifecycle {
     }
   });
 
+  /// Reports a backend position sample for the active load, recovering via
+  /// reattach on stale_client or stale_load exactly like [seek].
+  Future<PositionResult> reportPosition(String ms) => _queue(() async {
+    final load = _activeLoad ?? (await _attach()).active!.load;
+    try {
+      return await client.reportPosition(load, ms);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client' && error.refusal != 'stale_load') {
+        rethrow;
+      }
+      final state = await _attach();
+      return client.reportPosition(state.active!.load, ms);
+    }
+  });
+
   Future<void> dispose() {
     if (!_closed) {
       _closed = true;

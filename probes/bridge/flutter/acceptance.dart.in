@@ -45,6 +45,10 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     if (sought != null || state.positionMs != 90000) {
       throw StateError('Seek command failed: $sought pos=${state.positionMs}');
     }
+
+    // ─── Audible playback & MediaSession phase ───
+    await runAudioPhase(state);
+
     // Simulate a live backend load replacement while BloodShell holds load 1:
     // seeking on the old load triggers stale_load -> automatic reattach onto load 2.
     final replacedSerial = await owner.replaceLoad();
@@ -201,7 +205,7 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     dir.deleteSync(recursive: true);
   }
   const summary =
-      'PASS · seek, load change, unsave, resume, disposal, restart, rollback, corruption';
+      'PASS · audio, mediasession, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
   runApp(
     const MaterialApp(
@@ -211,5 +215,198 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
         ),
       ),
     ),
+  );
+}
+
+/// Audible playback & MediaSession acceptance phase. On Android this drives
+/// the real AudioTrack + AudioManager + MediaSession bridge and verifies OS
+/// media session controller → callback → Dart → Blood round-trips. On macOS
+/// it exercises the periodic-timer fallback without any Android channel.
+Future<void> runAudioPhase(_BloodShellState state) async {
+  if (Platform.isAndroid) {
+    await runAndroidAudioPhase(state);
+  } else {
+    await runMacosAudioPhase(state);
+  }
+}
+
+Future<void> runAndroidAudioPhase(_BloodShellState state) async {
+  const audio = MethodChannel('bloodprobe/audio');
+
+  // Start audible playback through the shell's toggle command.
+  state.osSeekConfirmed = false;
+  state.osPauseReceived = false;
+  state.lastOsSeekTarget = null;
+  final toggled = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.toggle,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: false,
+      liked: state.liked,
+    ),
+  );
+  if (toggled != null || !state.playing) {
+    throw StateError('Toggle play failed: $toggled playing=${state.playing}');
+  }
+
+  // Verify real AudioTrack + MediaSession state after frames have flowed.
+  await Future<void>.delayed(const Duration(milliseconds: 600));
+  final status = await audio.invokeMethod<Map>('status');
+  if (status == null) throw StateError('Audio status returned null');
+  final playState = status['playState'] as int?;
+  final framesWritten = status['framesWritten'] as int?;
+  final sessionActive = status['sessionActive'] as bool?;
+  final playbackState = status['playbackState'] as int?;
+  final pos1 = status['positionMs'] as int?;
+  if (playState != 3) {
+    throw StateError('AudioTrack not PLAYSTATE_PLAYING(3): $playState');
+  }
+  if (framesWritten == null || framesWritten <= 0) {
+    throw StateError('AudioTrack framesWritten not positive: $framesWritten');
+  }
+  if (sessionActive != true) {
+    throw StateError('MediaSession not active: $sessionActive');
+  }
+  if (playbackState != 3) {
+    throw StateError('MediaSession not STATE_PLAYING(3): $playbackState');
+  }
+
+  // Verify the position advances while playing.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final status2 = await audio.invokeMethod<Map>('status');
+  final pos2 = status2?['positionMs'] as int?;
+  if (pos1 == null || pos2 == null || pos2 <= pos1) {
+    throw StateError('Position did not advance: $pos1 -> $pos2');
+  }
+
+  // Trigger a real MediaSession transportControls.seekTo(95000) round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'seek',
+    'positionMs': 95000,
+  });
+  var seekOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSeekConfirmed && state.lastOsSeekTarget == 95000) {
+      seekOk = true;
+      break;
+    }
+  }
+  if (!seekOk) {
+    throw StateError(
+      'OS seekTo(95000) not confirmed by Blood: '
+      'confirmed=${state.osSeekConfirmed} target=${state.lastOsSeekTarget} '
+      'pos=${state.positionMs}',
+    );
+  }
+
+  // Trigger a real MediaSession transportControls.pause() round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'pause'});
+  var pauseOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osPauseReceived && !state.playing) {
+      pauseOk = true;
+      break;
+    }
+  }
+  if (!pauseOk) {
+    throw StateError(
+      'OS pause not reflected: received=${state.osPauseReceived} '
+      'playing=${state.playing}',
+    );
+  }
+  final statusPaused = await audio.invokeMethod<Map>('status');
+  if (statusPaused?['playbackState'] != 2) {
+    throw StateError(
+      'MediaSession not STATE_PAUSED(2): ${statusPaused?['playbackState']}',
+    );
+  }
+  if (statusPaused?['playing'] == true) {
+    throw StateError('AudioTrack still playing after OS pause');
+  }
+
+  // Verify focus duck (gain 0.2) and restore (gain 1.0).
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_duck',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusDuck = await audio.invokeMethod<Map>('status');
+  final duckGain = statusDuck?['gain'] as double?;
+  if (duckGain == null || (duckGain - 0.2).abs() > 0.001) {
+    throw StateError('Focus duck gain expected 0.2, got $duckGain');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_gain',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusGain = await audio.invokeMethod<Map>('status');
+  final restoredGain = statusGain?['gain'] as double?;
+  if (restoredGain == null || (restoredGain - 1.0).abs() > 0.001) {
+    throw StateError('Focus restore gain expected 1.0, got $restoredGain');
+  }
+
+  final finalStatus = await audio.invokeMethod<Map>('status');
+  debugPrint(
+    'Android audio verified: framesWritten=${finalStatus?['framesWritten']} '
+    'playState=${finalStatus?['playState']} '
+    'sessionActive=${finalStatus?['sessionActive']} '
+    'playbackState=${finalStatus?['playbackState']} '
+    'pos=${state.positionMs} gain=${finalStatus?['gain']}',
+  );
+}
+
+Future<void> runMacosAudioPhase(_BloodShellState state) async {
+  // Start playback via the periodic-timer fallback (no Android channel).
+  final toggled = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.toggle,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: false,
+      liked: state.liked,
+    ),
+  );
+  if (toggled != null || !state.playing) {
+    throw StateError('macOS toggle play failed: $toggled');
+  }
+  final posBefore = state.positionMs;
+  await Future<void>.delayed(const Duration(milliseconds: 700));
+  if (state.positionMs <= posBefore) {
+    throw StateError(
+      'macOS position did not advance: $posBefore -> ${state.positionMs}',
+    );
+  }
+  final posAdvanced = state.positionMs;
+  final paused = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.toggle,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: true,
+      liked: state.liked,
+    ),
+  );
+  if (paused != null || state.playing) {
+    throw StateError('macOS toggle pause failed: $paused');
+  }
+  // A seek while paused still works cleanly without any Android channel.
+  final sought = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.seek,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: false,
+      liked: state.liked,
+      positionMs: 90000,
+    ),
+  );
+  if (sought != null || state.positionMs != 90000) {
+    throw StateError('macOS seek after pause failed: $sought');
+  }
+  debugPrint(
+    'macOS audio timer verified: pos $posBefore -> $posAdvanced -> paused, '
+    'seek restored to ${state.positionMs}',
   );
 }

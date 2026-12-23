@@ -249,6 +249,12 @@ class BridgeClient {
   String? _generation;
   BigInt? _lastEventSeq;
 
+  /// Broadcasts every validated event belonging to the current attachment
+  /// generation. Events tagged with a retired generation are silently dropped
+  /// and never emitted. Closed by [close].
+  final StreamController<BridgeEvent> _eventController =
+      StreamController<BridgeEvent>.broadcast();
+
   /// The current session, null while detached.
   String? get session => _session;
 
@@ -256,6 +262,29 @@ class BridgeClient {
   String? get generation => _generation;
 
   bool get isConnected => _session != null;
+
+  /// A broadcast stream of every validated [BridgeEvent] for the current
+  /// attachment generation, in strictly increasing `seq` order. Both events
+  /// returned from commands and host-pushed events injected via
+  /// [deliverPushEvent] appear here. Events from retired generations are
+  /// silently dropped. Multiple subscribers each observe the same stream.
+  Stream<BridgeEvent> get events => _eventController.stream;
+
+  /// Injects a host-pushed event tagged with [generation]. When [generation]
+  /// does not match the current attached generation — because it is retired,
+  /// because the client is detached, or because a newer [attach] bumped the
+  /// generation — the event is silently dropped and never emitted on
+  /// [events]. No-op after [close].
+  void deliverPushEvent(String generation, BridgeEvent event) {
+    if (generation != _generation) return;
+    if (_eventController.isClosed) return;
+    _eventController.add(event);
+  }
+
+  /// Closes the [events] stream. No further events are emitted on it;
+  /// existing subscribers receive a done event. The client remains usable for
+  /// commands; [deliverPushEvent] becomes a no-op.
+  Future<void> close() => _eventController.close();
 
   /// Establishes [session] with a `hello`. The host supplies a fresh session
   /// id out of band. Fails while already connected; a failed hello leaves
@@ -567,14 +596,16 @@ class BridgeClient {
       _pending.remove(id);
       _lastEventSeq = lastSeq;
       final onEvent = _onEvent;
-      if (onEvent != null) {
-        for (final event in events) {
-          onEvent(
-            BridgeEvent(
-              seq: event['seq'] as String,
-              change: (event['change'] as Map).cast<String, Object?>(),
-            ),
-          );
+      for (final event in events) {
+        final bridgeEvent = BridgeEvent(
+          seq: event['seq'] as String,
+          change: (event['change'] as Map).cast<String, Object?>(),
+        );
+        if (onEvent != null) {
+          onEvent(bridgeEvent);
+        }
+        if (!_eventController.isClosed) {
+          _eventController.add(bridgeEvent);
         }
       }
       pending.completer.complete(reply);

@@ -19,6 +19,7 @@ execFileSync(dart, ["owner_test.dart", out + "/async.dylib"], { timeout: 30000, 
 execFileSync(dart, ["durable_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
 execFileSync(dart, ["settings_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
 execFileSync(dart, ["lifecycle_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
+execFileSync(dart, ["push_stream_test.dart", out + "/async.dylib"], { timeout: 30000, killSignal: "SIGKILL", stdio: "inherit" })
 for (const options of [[], ['--cross-thread']]) {
   execFileSync(dart, ['async.dart', out + '/async.dylib', out + '/probe.dylib', ...options],
     { timeout: 30000, killSignal: 'SIGKILL', stdio: 'inherit' })

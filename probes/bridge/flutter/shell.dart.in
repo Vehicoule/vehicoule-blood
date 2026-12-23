@@ -4,7 +4,8 @@ import 'dart:ffi'
 import 'dart:io';
 import 'dart:math' show Random;
 
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart'
+    show EventChannel, MethodChannel, PlatformException;
 
 import 'shell_path.dart';
 
@@ -82,12 +83,20 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   late final ShellLifecycle lifecycle;
   late final Future<void> shutdown;
   bool liked = false;
+  bool playing = false;
   int loadId = 1;
   int positionMs = 0;
   bool busy = false;
   bool attaching = false;
+  int? lastOsSeekTarget;
+  bool osSeekConfirmed = false;
+  bool osPauseReceived = false;
+  Timer? positionTimer;
+  StreamSubscription<dynamic>? audioEventsSub;
   static const id = 'vehicoule-sillage';
   static const durationMs = 180000;
+  static const audioChannel = MethodChannel('bloodprobe/audio');
+  static const audioEvents = EventChannel('bloodprobe/audio_events');
 
   @override
   void initState() {
@@ -99,7 +108,75 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       widget.session,
       item,
     );
+    if (Platform.isAndroid) {
+      audioEventsSub = audioEvents.receiveBroadcastStream().listen(
+        onAudioEvent,
+        onError: (Object error) {
+          debugPrint('Blood audio events error: $error');
+        },
+      );
+    }
     unawaited(attach());
+  }
+
+  /// Handles OS MediaSession and AudioManager focus events pushed from the
+  /// Android audio bridge. Play/pause update local state; seeks are confirmed
+  /// through Blood so the wire stays the source of truth.
+  void onAudioEvent(dynamic event) {
+    if (!mounted || event is! Map) return;
+    final map = event.cast<String, dynamic>();
+    final action = map['action'] as String?;
+    debugPrint('Blood audio event: $action $map');
+    switch (action) {
+      case 'play':
+        if (!playing) {
+          playing = true;
+          startPositionTimer();
+          publish();
+        }
+      case 'pause':
+        if (playing) {
+          playing = false;
+          stopPositionTimer();
+          osPauseReceived = true;
+          publish();
+        }
+      case 'seek':
+        final target = map['positionMs'] as int?;
+        if (target != null) unawaited(confirmOsSeek(target));
+      case 'focus_duck':
+      case 'focus_gain':
+      case 'focus_transient':
+      case 'focus_loss':
+        // Focus transitions are surfaced in logs; the acceptance probe
+        // verifies gain values through the status() method channel.
+        break;
+      default:
+        break;
+    }
+  }
+
+  /// Confirms an OS-initiated seek through Blood and republishes state.
+  Future<void> confirmOsSeek(int targetMs) async {
+    if (busy) return;
+    busy = true;
+    try {
+      final result = await lifecycle.seek(targetMs.toString());
+      if (!mounted || !result.confirmed) return;
+      loadId = int.parse(result.load.serial);
+      positionMs = int.parse(result.targetMs);
+      lastOsSeekTarget = targetMs;
+      osSeekConfirmed = true;
+      debugPrint(
+        'Blood OS seek confirmed serial=${result.serial} load=$loadId pos=$positionMs',
+      );
+      publish();
+    } catch (error) {
+      debugPrint('Blood OS seek failed: $error');
+      if (mounted) unawaited(attach());
+    } finally {
+      busy = false;
+    }
   }
 
   Future<void> attach() async {
@@ -136,7 +213,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
     events.add(
       Player(
         selected: true,
-        playing: false,
+        playing: playing,
         seekable: true,
         loadId: loadId,
         track: track,
@@ -148,9 +225,94 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         loadId: loadId,
         positionMs: positionMs,
         durationMs: durationMs,
-        advancing: false,
+        advancing: playing,
       ),
     );
+  }
+
+  /// Starts or pauses audible playback. On Android this drives the real
+    /// AudioTrack + MediaSession bridge; on macOS a periodic timer advances
+    /// the position so the same Blood position reports flow.
+  Future<PlaybackProblem?> togglePlayback() async {
+    if (busy) return PlaybackProblem.unavailable;
+    busy = true;
+    try {
+      if (playing) {
+        if (Platform.isAndroid) {
+          await audioChannel.invokeMethod<void>('pause', {
+            'positionMs': positionMs,
+          });
+        }
+        playing = false;
+        stopPositionTimer();
+        debugPrint('Blood pause at pos=$positionMs');
+      } else {
+        if (Platform.isAndroid) {
+          final result = await audioChannel.invokeMethod<Map>('start', {
+            'title': 'Sillage',
+            'artist': 'A & B',
+            'durationMs': durationMs,
+            'positionMs': positionMs,
+          });
+          debugPrint('Blood audio start: $result');
+        }
+        playing = true;
+        startPositionTimer();
+        debugPrint('Blood play from pos=$positionMs');
+      }
+      publish();
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('Blood audio toggle failed: $error');
+      return PlaybackProblem.unavailable;
+    } finally {
+      busy = false;
+    }
+  }
+
+  void startPositionTimer() {
+    stopPositionTimer();
+    positionTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      unawaited(pushPositionSample());
+    });
+  }
+
+  void stopPositionTimer() {
+    positionTimer?.cancel();
+    positionTimer = null;
+  }
+
+  /// Advances the local position and reports it to Blood. On Android the
+  /// AudioTrack thread owns the clock; we poll status() for the authoritative
+  /// position. On macOS the timer advances positionMs directly.
+  Future<void> pushPositionSample() async {
+    if (!playing || !mounted || busy) return;
+    if (Platform.isAndroid) {
+      try {
+        final status = await audioChannel.invokeMethod<Map>('status');
+        final serverPos = status?['positionMs'] as int?;
+        if (serverPos != null && serverPos != positionMs) {
+          positionMs = serverPos;
+          publish();
+        }
+      } on PlatformException {
+        // The audio bridge may not be up yet; the next tick retries.
+      }
+    } else {
+      positionMs = (positionMs + 250).clamp(0, durationMs);
+      publish();
+    }
+    if (positionMs >= durationMs) {
+      playing = false;
+      stopPositionTimer();
+      publish();
+      return;
+    }
+    try {
+      await lifecycle.reportPosition(positionMs.toString());
+    } catch (error) {
+      debugPrint('Blood position report failed: $error');
+    }
   }
 
   Future<PlaybackProblem?> send(PlaybackCommand command) async {
@@ -191,6 +353,16 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         }
         loadId = int.parse(result.load.serial);
         positionMs = int.parse(result.targetMs);
+        // Keep the Android AudioTrack position in sync with the Blood seek.
+        if (Platform.isAndroid && playing) {
+          try {
+            await audioChannel.invokeMethod<void>('seek', {
+              'positionMs': positionMs,
+            });
+          } on PlatformException catch (error) {
+            debugPrint('Blood audio seek sync failed: $error');
+          }
+        }
         debugPrint(
           'Blood seek serial=${result.serial} load=$loadId pos=$positionMs',
         );
@@ -204,6 +376,13 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         busy = false;
       }
     }
+    if (command.action == PlaybackAction.toggle ||
+        command.action == PlaybackAction.start) {
+      if (command.action == PlaybackAction.start && playing) {
+        return null;
+      }
+      return togglePlayback();
+    }
     return PlaybackProblem.unavailable;
   }
 
@@ -215,6 +394,9 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    stopPositionTimer();
+    unawaited(audioEventsSub?.cancel());
+    audioEventsSub = null;
     shutdown = lifecycle.dispose().then((_) => owner.close());
     widget.closed?.complete();
     unawaited(
