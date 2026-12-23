@@ -6,9 +6,9 @@ The [audit notes](inventory.md) describe the starting revisions. Recommendations
 | --- | --- | --- |
 | Save, favorite, unsave | [Application test](../../app/save_tests.blood) covers a library snapshot and independent active playback. | Storage must restore metadata and preserve membership after process death. |
 | Correct a source association | [Catalog tests](../../core/catalog_tests.blood) reject conflicting owners. | Core must reject ambiguous matches and stale reassignment without changing progress. |
-| Lose an offline copy | Catalog exclusions allow another copy or enabled stream. | The host must verify bytes and grants, retry each candidate at most once and retain the current position. |
+| Lose an offline copy | [Download updates](../core/downloads.md) publish verified copies and unlink revoked ones. Catalog exclusions allow another copy or enabled stream. | The host must verify bytes and grants, retry each candidate at most once and retain the current position. |
 | Browse music | [Music](../core/music.md) supports ordered credits, optional disc numbers and repeated tracks. | Preserve metadata across restart and provider refresh. Verify artist and album navigation. |
-| Search across providers | Contract SearchInput has a limit and no cursor. | Application must ignore late pages, distinguish empty from failed, and preserve partial results. |
+| Search across providers | [Search](../core/search.md) handles partial replies, cancellation and stable final ordering. | Connect provider requests, deadlines and pagination. Contract SearchInput has a limit and no cursor. |
 | Edit offline on two devices | Current snapshots represent one writer. | Core must detect stale edits and distinguish independent occurrences before any transport is selected. |
 | Clear history | Progress and saved membership are separate. | Specify retention and verify clear does not remove a library item or resurrect deleted history after sync. |
 | Use Flutter | [Dart smoke test](flutter-bridge.md) passes synchronously. | Bridge must deliver asynchronous changes on the correct thread and discard callbacks after close. |

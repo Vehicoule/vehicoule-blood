@@ -33,6 +33,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D31 | Exclude failed sources per attempt and recheck provider state on retry. Only link verified complete downloads. | Temporary failures should leave durable source associations intact. |
 | D32 | Reject exhausted queue allocations without mutation. Guard new playback and seek IDs against wraparound. | Reusing an identity can let stale events affect another occurrence. |
 | D33 | Require the last successful seek token for subsequent samples on the same load. | A load ID alone cannot distinguish samples captured on either side of a seek. |
+| D34 | A resumed download keeps its byte count and receives a fresh attempt ID. Verification publishes a unique source in the device catalog. | A paused worker can still produce callbacks after resume. Concurrent jobs must never revoke one another’s copies. |
+| D35 | Expose provisional search results and merge by provider priority with canonical item deduplication. | A slow provider should not hide usable results. The final ordering must be independent of callback timing. |
 
 ## Under evaluation
 

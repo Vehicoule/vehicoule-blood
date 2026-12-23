@@ -34,6 +34,8 @@ pub fn Catalog.link(mut c: Catalog, item: Item, source: Source) fails { SourceCo
     c.sources.push_entry(item, source)
 }
 
+pub fn Catalog.owner(c: Catalog, source: Source) -> Option<Item> { c.owners.lookup(source) }
+
 pub fn Catalog.unlink(mut c: Catalog, source: Source) {
     let .Some(item) = c.owners.remove(source) else { return }
     let .Some(sources) = c.sources.remove(item) else { return }

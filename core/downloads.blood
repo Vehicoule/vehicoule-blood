@@ -1,0 +1,195 @@
+namespace vehicoule
+
+/// Identity of one transfer attempt. Events from older attempts are stale.
+@derive(Copy, Eq, Hash)
+pub struct DownloadAttempt {
+    priv job: u64
+    priv serial: u64
+}
+
+@derive(Copy, Eq)
+pub enum DownloadPhase {
+    Idle
+    Active
+    Paused
+    Verifying
+    Published
+    Cancelled
+    Failed
+    Revoked
+}
+
+@derive(Copy, Eq)
+pub enum DownloadError {
+    Cancelled
+    Revoked
+    IdentityMismatch
+    Corrupted
+    Transfer
+}
+
+@derive(Copy, Eq)
+pub enum DownloadEvent {
+    Progress { attempt: DownloadAttempt, bytes: u64 }
+    Pause { attempt: DownloadAttempt }
+    Resume { attempt: DownloadAttempt }
+    Complete { attempt: DownloadAttempt }
+    Verified { attempt: DownloadAttempt }
+    VerificationFailed { attempt: DownloadAttempt }
+    Cancel { attempt: DownloadAttempt }
+    Revoked { attempt: DownloadAttempt }
+    Failed { attempt: DownloadAttempt, error: DownloadError }
+}
+
+@derive(Copy, Eq)
+pub enum DownloadOutcome {
+    Ignored
+    Applied
+    Published
+}
+
+/// Pure state machine for one download job. The host feeds events; no I/O here.
+/// A usable Source.Download exists only after verified publication (D31).
+pub struct Download {
+    priv job: u64
+    priv serial: u64
+    priv phase: DownloadPhase
+    priv bytes: u64
+    priv error: Option<DownloadError>
+    priv item: Item
+    priv source_id: u64
+}
+
+pub fn Download.new(job: u64, source_id: u64, item: Item) -> Download {
+    Download {
+        job, item, serial: 0, phase: .Idle, bytes: 0, error: .None, source_id
+    }
+}
+
+/// Begin a fresh attempt from a terminal or idle phase. Returns the identity
+/// the host must tag on every callback for this attempt.
+pub fn Download.start(mut d: Download) -> Option<DownloadAttempt> {
+    match d.phase {
+        .Active | .Paused | .Verifying | .Published => return .None
+        _ => {}
+    }
+    if d.serial == std.u64.MAX { return .None }
+    d.serial += 1
+    d.phase = .Active
+    d.bytes = 0
+    d.error = .None
+    .Some(DownloadAttempt { job: d.job, serial: d.serial })
+}
+
+pub fn Download.phase(d: Download) -> DownloadPhase { d.phase }
+
+pub fn Download.bytes(d: Download) -> u64 { d.bytes }
+
+pub fn Download.error(d: Download) -> Option<DownloadError> { d.error }
+
+/// The current attempt identity once at least one attempt has started.
+pub fn Download.attempt(d: Download) -> Option<DownloadAttempt> {
+    if d.serial == 0 { return .None }
+    .Some(DownloadAttempt { job: d.job, serial: d.serial })
+}
+
+/// Usable source only after verified publication. Never before.
+pub fn Download.source(d: Download) -> Option<Source> {
+    if d.phase != .Published { return .None }
+    .Some(.Download(d.source_id))
+}
+
+priv fn Download.is_current(d: Download, attempt: DownloadAttempt) -> bool {
+    attempt == DownloadAttempt { job: d.job, serial: d.serial }
+}
+
+/// Apply a typed event. Stale attempts and invalid transitions are ignored.
+priv fn Download.apply(mut d: Download, event: DownloadEvent) -> DownloadOutcome {
+    match event {
+        .Progress { attempt, bytes } => {
+            if !d.is_current(attempt) { return .Ignored }
+            if d.phase != .Active || bytes <= d.bytes { return .Ignored }
+            d.bytes = bytes
+            .Applied
+        }
+        .Pause { attempt } => {
+            if !d.is_current(attempt) || d.phase != .Active { return .Ignored }
+            d.phase = .Paused
+            .Applied
+        }
+        .Resume { attempt } => {
+            if !d.is_current(attempt) || d.phase != .Paused { return .Ignored }
+            if d.serial == std.u64.MAX { return .Ignored }
+            d.serial += 1
+            d.phase = .Active
+            .Applied
+        }
+        .Complete { attempt } => {
+            if !d.is_current(attempt) || d.phase != .Active { return .Ignored }
+            d.phase = .Verifying
+            .Applied
+        }
+        .Verified { attempt } => {
+            if !d.is_current(attempt) || d.phase != .Verifying { return .Ignored }
+            d.phase = .Published
+            .Published
+        }
+        .VerificationFailed { attempt } => {
+            if !d.is_current(attempt) || d.phase != .Verifying { return .Ignored }
+            d.phase = .Failed
+            d.error = .Some(.Corrupted)
+            .Applied
+        }
+        .Cancel { attempt } => {
+            if !d.is_current(attempt) { return .Ignored }
+            match d.phase {
+                .Active | .Paused | .Verifying => {
+                    d.phase = .Cancelled
+                    d.error = .Some(.Cancelled)
+                    .Applied
+                }
+                _ => .Ignored
+            }
+        }
+        .Revoked { attempt } => {
+            if !d.is_current(attempt) { return .Ignored }
+            match d.phase {
+                .Active | .Paused | .Verifying | .Published => {
+                    d.phase = .Revoked
+                    d.error = .Some(.Revoked)
+                    .Applied
+                }
+                _ => .Ignored
+            }
+        }
+        .Failed { attempt, error } => {
+            if !d.is_current(attempt) { return .Ignored }
+            match d.phase {
+                .Active | .Verifying => {
+                    d.phase = .Failed
+                    d.error = .Some(error)
+                    .Applied
+                }
+                _ => .Ignored
+            }
+        }
+    }
+}
+
+/// Keep the job and its device catalog in sync. A source conflict leaves the
+/// job in verification so the host can resolve it or cancel the attempt.
+pub fn Download.update(mut d: Download, mut catalog: Catalog, event: DownloadEvent) -> DownloadOutcome fails { SourceConflict } {
+    let source: Source = .Download(d.source_id)
+    if event is .Verified(attempt) {
+        if d.phase == .Verifying && d.is_current(attempt) {
+            if catalog.owner(source) is .Some(existing) { fail SourceConflict { existing } }
+            catalog.link(d.item, source)?
+        }
+    }
+    let published = d.phase == .Published
+    let outcome = d.apply(event)
+    if published && d.phase == .Revoked && catalog.owner(source) == .Some(d.item) {
+        catalog.unlink(source)
+    }
+    outcome
+}

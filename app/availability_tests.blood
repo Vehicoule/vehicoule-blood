@@ -43,3 +43,33 @@ test "visible rows follow device access without changing the saved recording" {
     assert playable_favorites(app, phone, p) == 2
     assert app.items().len() == 1 && app.is_favorite(item)
 }
+
+test "verified download replaces a stream until access is revoked" {
+    let item: vehicoule.Item = .Book(vehicoule.Edition { id: 4 })
+    let provider = vehicoule.Provider { id: 10 }
+    let device = vehicoule.Catalog.new()
+    device.set_enabled(provider, true)
+    device.link(item, .Stream { provider, entry: 8 })?
+    let job = vehicoule.Download.new(1, 44, item)
+    let .Some(attempt) = job.start() else { fail NotFound {} }
+    assert job.update(mut device, .Complete { attempt })? == .Applied
+    assert availability(device, item) == .Stream(provider)
+    assert job.update(mut device, .Verified { attempt })? == .Published
+    assert availability(device, item) == .Download
+    assert job.update(mut device, .Revoked { attempt })? == .Applied
+    assert job.update(mut device, .Verified { attempt })? == .Ignored
+    assert availability(device, item) == .Stream(provider)
+}
+
+test "a conflicting download cannot replace another items copy" {
+    let device = vehicoule.Catalog.new()
+    device.link(.Album(1), .Download(5))?
+    let job = vehicoule.Download.new(1, 5, .Album(2))
+    let .Some(attempt) = job.start() else { fail NotFound {} }
+    assert job.update(mut device, .Complete { attempt })? == .Applied
+    assert (try job.update(mut device, .Verified { attempt })).is_err()
+    assert job.phase() == .Verifying && job.source().is_none()
+    assert job.update(mut device, .Revoked { attempt })? == .Applied
+    assert availability(device, .Album(1)) == .Download
+    assert availability(device, .Album(2)) == .Unavailable
+}
