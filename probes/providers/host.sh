@@ -18,4 +18,4 @@ cp "$here/host/src/lib.rs" "$host/src/"
 (cd "$here" && blood build --dev -o "$out/lyrics")
 cp "$CARGO_TARGET_DIR/debug/libprovider_host_probe.dylib" "$out/"
 "$timer" -k 5 30 "$out/lyrics"
-echo "PASS signed LRCLIB via Blood, short buffer, synced timeline and retired load"
+echo "PASS signed LRCLIB lyrics and YTM search, resolution and disablement via Blood"

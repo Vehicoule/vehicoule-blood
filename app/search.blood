@@ -103,12 +103,7 @@ priv fn search_bounded_items(items: [vehicoule.Item], limit: u64, filter: Search
     for item in items {
         if bounded.len() >= limit { break }
         if allowed is .Some(caps) {
-            let kind: SearchMediaFilter = match item {
-                .Track(_) => .Track
-                .Album(_) => .Album
-                .Video(_) => .Video
-                .Book(_) => .Book
-            }
+            let kind = search_item_kind(item)
             if filter != .Any && kind != filter { continue }
             if !search_supports(caps, kind) { continue }
         }
@@ -191,4 +186,13 @@ pub fn SearchCoordinator.snapshot(coordinator: SearchCoordinator, request: Searc
         }
     }
     .Some(SearchResult { request, items, providers: providers_out })
+}
+
+priv fn search_item_kind(item: vehicoule.Item) -> SearchMediaFilter {
+    match item {
+        .Track(_) => .Track
+        .Album(_) => .Album
+        .Video(_) => .Video
+        .Book(_) => .Book
+    }
 }
