@@ -1,0 +1,183 @@
+namespace dev
+
+priv const USAGE: str = """
+Usage: ./dev <command> [target] [--json] [--verbose]
+  doctor                 Check Blood, Node and Wasm tools
+  setup                  Verify tools and fetch locked dependencies
+  check [dev|web|wasm]   Check types and lint project sources
+  test  [dev|web|wasm]   Test the CLI, web frames and plugin imports
+  --json                 Emit one JSON result per step
+  --verbose              Include successful command output
+"""
+
+priv struct Request {
+    action: str
+    target: str = ""
+    json: bool = false
+    verbose: bool = false
+}
+
+priv fn parse(args: Vec<str>) -> Option<Request> {
+    let actions: Vec<str> = ["doctor", "setup", "test", "check"]
+    let targets: Vec<str> = ["dev", "web", "wasm"]
+    let r = Request { action: "" }
+    for arg in args {
+        if arg == "--json" { r.json = true }
+        else if arg == "--verbose" { r.verbose = true }
+        else if r.action == "" && actions.contains(arg) {
+            r.action = arg.clone()
+        } else if (r.action == "check" || r.action == "test") && r.target == "" && targets.contains(arg) {
+            r.target = arg.clone()
+        } else { return .None }
+    }
+    if r.action == "" { return .None }
+    .Some(move r)
+}
+
+priv struct Step {
+    name: str
+    cmd: std.sys.Command
+}
+
+priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 180_000_000_000)
+    Step { name: name.clone(), cmd: move cmd }
+}
+
+priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
+    let steps: Vec<Step> = []
+    if r.action == "doctor" || r.action == "setup" {
+        steps.push(step("blood", ".", "blood", ["--version"]))
+        steps.push(step("node", ".", "node", ["--version"]))
+        steps.push(step("clang", ".", std.sys.Env.var("WASM_CC") ?? "clang", ["--version"]))
+        steps.push(step("wasm-ld", ".", std.sys.Env.var("WASM_LD") ?? "wasm-ld", ["--version"]))
+        if r.action == "setup" {
+            steps.push(step("web.fetch", "../../probes/web", "blood", ["pkg", "fetch"]))
+        }
+        return steps
+    }
+    for target in ["dev", "web", "wasm"] {
+        if r.target != "" && target != r.target { continue }
+        let cwd = if target == "dev" { "." } else { "../../probes/$target" }
+        if r.action == "check" {
+            steps.push(step("$target.check", cwd, "blood", ["check"]))
+            let files: Vec<str> = if target == "web" { ["lint", "frame.blood"] } else { ["lint"] }
+            steps.push(step("$target.lint", cwd, "blood", move files))
+        } else {
+            if target != "wasm" {
+                steps.push(step("$target.native", cwd, "blood", ["test"]))
+            }
+            if target != "dev" {
+                steps.push(step("$target.wasm", cwd, "node", ["check.mjs"]))
+            }
+        }
+    }
+    steps
+}
+
+@derive(std.Json)
+priv struct Report {
+    step: str
+    ok: bool
+    detail: str
+    retry: str
+}
+
+priv fn version_problem(name: str, version: str) -> str {
+    if name == "blood" && !version.starts_with("blood 0.0.19 ") { return "Expected Blood 0.0.19" }
+    if name == "node" {
+        if version.len() < 2 || !version.starts_with("v") { return "Expected Node 22+" }
+        let parts = version[1..version.len()].clone().split(".")
+        let major = std.num.parse_u64(parts[0]) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        if major < 22 { return "Expected Node 22+" }
+    }
+    ""
+}
+
+priv fn execute(s: Step, r: Request) -> Report needs { std.sys.Process } {
+    let retry = "./dev ${r.action}"
+    if r.target != "" { retry.push(" ${r.target}") }
+    retry.push(" --verbose")
+    let result = std.sys.Process.run_status(s.cmd) catch {
+        err => return Report { step: s.name.clone(), ok: false, detail: "${s.cmd.program} $err", retry: move retry }
+    }
+    let log = "${result.stdout}\n${result.stderr}".trim()
+    let problem = if result.status is .Code(0) { version_problem(s.name, log) } else { "" }
+    let ok = result.status is .Code(0) && !result.timed_out && problem == ""
+    let detail = if !ok {
+        if problem != "" { "$problem\n$log" } else { "${result.status}\n$log" }
+    } else if r.verbose { log.clone() }
+    else if !s.name.contains(".") { log.lines().get_cloned(0) ?? "" }
+    else { "" }
+    Report { step: s.name.clone(), ok: ok, detail: move detail, retry: if ok { "" } else { move retry } }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 0
+    }
+    let .Some(r) = parse(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    for s in plan(r) {
+        let report = execute(s, r)
+        if r.json {
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+        } else {
+            let status = if report.ok { "ok" } else { "FAIL" }
+            let extra = if report.detail.is_empty() { "" } else { "  ${report.detail}" }
+            std.sys.Stdio.write_out("$status  ${report.step}$extra\n")?
+            if !report.ok { std.sys.Stdio.eprintln("Retry with ${report.retry}") }
+        }
+        if !report.ok { return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch { err => {
+            std.sys.Stdio.eprintln("$err")
+            1
+        } }
+    }
+}
+
+test "reject invalid targets and multiple verbs" {
+    assert parse(["test", "../web"]).is_none()
+    assert parse(["setup", "web"]).is_none()
+    assert parse(["test", "check"]).is_none()
+    assert parse(["--json"]).is_none()
+}
+
+test "reject incompatible tool versions" {
+    assert version_problem("node", "v") != ""
+    assert version_problem("node", "v20.4.1") != ""
+    assert version_problem("node", "v22.0.0") == ""
+    assert version_problem("blood", "blood 0.0.190 (other)") != ""
+}
+
+test "web runs native and Wasm while the provider only runs in Wasm" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "--json", "web"]) else {
+            assert false
+            return
+        }
+        assert r.json
+        let web = plan(r)
+        assert web.len() == 2
+        assert web[0].name == "web.native"
+        assert web[1].name == "web.wasm"
+        let guest = plan(Request { action: "test", target: "wasm" })
+        assert guest.len() == 1
+        assert guest[0].name == "wasm.wasm"
+    }
+}

@@ -1,18 +1,29 @@
 # Vehicoule in Blood
 
-A local-first music player experiment. Product code, from session rules to screen layout, belongs in Blood. Start on Android and keep the domain runnable on a laptop. This checkout contains a [design proposal](docs/PLAN.md) and a small toolchain test. There is no app yet.
+A local-first music player, video player and reader for Android and desktop. Web remains experimental. This repository currently contains development tooling and headless tests. There is no installable app yet.
 
-## Run the Wasm import test
+[Milestones](docs/PLAN.md#milestones) · [Decisions](docs/DECISIONS.md) · [UI components](docs/UI.md) · [Agent guide](AGENTS.md)
 
-On Apple Silicon with Nix, from the repository root, run
+## Development
+
+Tested on Apple Silicon with Xcode, Blood 0.0.19 and its matching standard store, Node 22+ and matching Clang and wasm-ld releases with a Wasm backend. Use a regular shell with these tools on PATH or enter `nix develop` with Xcode installed. Nix supplies the pinned Blood archive, Node and LLVM 21. The launcher uses the system Xcode SDK for native UI tests because Blood rejects a symlink to CUPS headers in the Nix SDK.
 
 ```sh
-nix develop -c node probes/wasm/check.mjs
-nix develop -c bash -ec 'cd probes/wasm && blood check && blood lint'
+./dev setup
+./dev check
+./dev test
 ```
 
-The shell pins the macOS ARM64 Blood 0.0.19 archive by digest and provides matching Clang and LLD 21 for Wasm. Mixing the system Clang 23 and LLD 21 failed during ThinLTO. Keep the two Wasm overrides scoped to this build.
+| Command | Effect |
+| --- | --- |
+| `./dev doctor` | Check the pinned Blood version and Node minimum, then report Clang and wasm-ld versions. |
+| `./dev setup` | Run doctor and fetch the locked UI packages. Requires network on first use. Leaves global tools alone. |
+| `./dev check [dev\|web\|wasm]` | Type-check and lint the selected project sources. |
+| `./dev test [dev\|web\|wasm]` | Test the CLI, headless web UI or plugin import. Omit the target to run all three. |
 
-The test builds a release guest with SIMD disabled, checks its complete import list, then invokes it three times in Node with different input lengths. A three-line C shim supplies the Extism module name. A nonzero status on empty input makes the callback observable. This test exercises linking and instance reuse only. It does not implement a provider, transport JSON or verify a catalog. See [the decision criteria](docs/PLAN.md#providers).
+Use `--json` for one JSON object per step and `--verbose` to include successful subprocess output. The first failing step includes diagnostics and a retry command. Invalid usage exits 2. Use `WASM_CC` and `WASM_LD` to override the Wasm tools. The launcher only sets up paths and the compiler environment. The [Blood CLI](tools/dev/main.blood) owns the commands, timeouts and reports.
 
-The Android build and device workflow will be added with the first rendering experiment. The development shell here only targets the Wasm probe and host-side Blood development.
+## What the probes cover
+
+- [Web UI](probes/web/frame.blood) steps a Blood surface, checks the accessible label, clicks the control and checks the new label in English and French. Tests run natively and in an import-free Wasm module under Node. Browser rendering, audio and Android accessibility remain untested.
+- [Plugin ABI](probes/wasm/lib.blood) disables SIMD, checks the complete import list and exercises three calls on one instance. A small C shim supplies the Extism module name. Full provider conformance remains [a separate experiment](docs/PLAN.md#providers).
