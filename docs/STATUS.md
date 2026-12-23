@@ -1,6 +1,6 @@
 # Project status
 
-**M4 active.** M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
+**M5 active.** M4 passed the controlled favorite journey on macOS and the Android 14 emulator. M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
 
 ## Working baseline
 
@@ -25,9 +25,14 @@
 - [Dense catalogue measurements](../probes/storage/MEASURE.md#dense-v4-catalogue) include 10,000 mixed items and stream associations. A favorite edit with load and rewrite took 41.453 ms median on M5. Keep checkpoints off the UI thread.
 - Migration interruption tests simulate the SQL sequence. They do not inject a failure during the engine commit. Recovery UI and per-device storage measurements remain open.
 
+## M4 exit evidence
+
+- The reference Flutter shell drives a controlled recording through the API v1 client, native owner and v4 storage. The [packaged tests](migration/flutter-shell.md#packaged-acceptance) passed disposal with an outstanding edit, reopening, rollback and corruption refusal on both platforms.
+- [Client tests](../probes/bridge/client_test.dart) cover concurrent attachment, events, malformed snapshots and retired replies. Real media and provider access remain untested. The debug host only implements favorites.
+
 ## Next
 
-1. Finish M4 by checking shell disposal with outstanding work and storage error handling in the packaged runners. Keep the synthetic fixture separate from real user data.
+1. Run signed Wasm providers from the pinned sibling through a bounded host. Start with offline catalogue verification, controlled search, resolution and lyrics. Verify real media separately. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

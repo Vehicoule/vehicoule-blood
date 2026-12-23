@@ -65,8 +65,9 @@ class BridgeTransportException extends BridgeException {
   final Object cause;
 }
 
-/// A pending request was retired by [BridgeClient.reconnect] or
-/// [BridgeClient.detach]. Its late response is dropped, never delivered.
+/// A pending request or attach was retired by [BridgeClient.reconnect],
+/// [BridgeClient.detach] or a newer [BridgeClient.attach]. The operation
+/// fails and its response is never applied.
 class BridgeRetiredException extends BridgeException {
   BridgeRetiredException(super.message);
 }
@@ -154,6 +155,14 @@ class BridgeEvent {
   final Map<String, Object?> change;
 }
 
+/// Validates a correlated reply and the events that arrived with it, before
+/// any event is emitted or client state mutates. Throws to fail the request
+/// and suppress those events.
+typedef _ReplyCheck = void Function(
+  Map<String, Object?> reply,
+  List<Map<String, Object?>> events,
+);
+
 class _Pending {
   _Pending(this.id);
 
@@ -170,7 +179,11 @@ class _Pending {
 /// monotonically for the whole client lifetime, including across reconnects.
 /// Every wait is bounded by [timeout]. [reconnect] and [detach] retire all
 /// pending requests with [BridgeRetiredException]; late responses for retired
-/// or timed-out requests are dropped.
+/// or timed-out requests are dropped. Events are emitted only after the reply
+/// they arrived with has been validated, so a malformed or mismatched result
+/// suppresses its events. Only the most recently initiated [attach] applies:
+/// a newer [attach], [reconnect] or [detach] retires an in-flight attach with
+/// [BridgeRetiredException] before it can mutate the stored generation.
 class BridgeClient {
   BridgeClient(
     this._exchange, {
@@ -193,6 +206,7 @@ class BridgeClient {
   final Map<BigInt, _Pending> _pending = <BigInt, _Pending>{};
   BigInt _nextId = BigInt.one;
   int _epoch = 0;
+  int _attachToken = 0;
   String? _session;
   String? _generation;
   BigInt? _lastEventSeq;
@@ -232,76 +246,76 @@ class BridgeClient {
   /// Attaches to the current session and returns the snapshot. The attached
   /// generation is stored and sent with later client-scoped commands.
   /// Re-attaching replaces the previous client and its generation.
+  ///
+  /// Every attachment field is validated before the generation mutates,
+  /// including that `active.load.session` equals the connection session, so a
+  /// malformed reply leaves the client unattached. Only the most recently
+  /// initiated attach applies: a concurrent attach started later, or a
+  /// [detach] or [reconnect] while the reply is in flight or being applied,
+  /// retires this attach with [BridgeRetiredException] and leaves the stored
+  /// generation untouched.
   Future<AttachSnapshot> attach() async {
     final session = _requireSession();
-    final reply = await _send('attach', <String, Object?>{}, withClient: false);
-    final applied = _expectApplied(reply);
-    final value = applied['value'];
-    if (value is! Map) {
-      throw BridgeProtocolException('attach reply carries no attach value');
-    }
-    final map = value.cast<String, Object?>();
-    final client = map['client'];
-    if (client is! Map) {
-      throw BridgeProtocolException('attach value carries no client');
-    }
-    final clientMap = client.cast<String, Object?>();
-    if (clientMap['session'] != session) {
-      throw BridgeProtocolException(
-        'attach client session ${clientMap['session']} does not match $session',
+    final epoch = _epoch;
+    final token = ++_attachToken;
+    AttachSnapshot? snapshot;
+    await _send(
+      'attach',
+      <String, Object?>{},
+      withClient: false,
+      check: (reply, _) {
+        if (epoch != _epoch || session != _session || token != _attachToken) {
+          throw BridgeRetiredException(
+            'attach retired while the reply was in flight',
+          );
+        }
+        snapshot = _parseAttachSnapshot(reply, session);
+      },
+    );
+    // The reply arrived and validated; re-check the lifecycle before mutating
+    // the generation so a detach, reconnect or newer attach during completion
+    // still wins.
+    if (epoch != _epoch || session != _session) {
+      throw BridgeRetiredException(
+        'attach retired: the session changed while completing',
       );
     }
-    final generation = clientMap['generation'];
-    if (generation is! String) {
-      throw BridgeProtocolException('attach client generation is not a string');
+    if (token != _attachToken) {
+      throw BridgeRetiredException(
+        'attach retired: superseded by a newer attach',
+      );
     }
-    final active = map['active'];
-    final playing = map['playing'];
-    final favorite = map['favorite'];
-    if (favorite is! bool) {
-      throw BridgeProtocolException('attach favorite is not a boolean');
-    }
-    _generation = generation;
-    return AttachSnapshot(
-      session: session,
-      generation: generation,
-      active: active == null ? null : _parseActive(active),
-      playing: playing == null ? null : _parseItem(playing, 'attach.playing'),
-      favorite: favorite,
-    );
+    final completed = snapshot!;
+    _generation = completed.generation;
+    return completed;
   }
 
   /// Sets the favorite flag of [item]. Requires a prior [attach]; a
   /// `stale_client` refusal raises [BridgeRefusedException] and callers
   /// should re-attach. Returns whether the flag changed.
+  ///
+  /// The reply change and every favorite event arriving with the reply must
+  /// carry [item]; a mismatch raises [BridgeProtocolException] and no event is
+  /// emitted, because events are emitted only after the command result they
+  /// arrive with has been validated.
   Future<FavoriteResult> setFavorite(ItemRef item, bool value) async {
     _requireSession();
     if (_generation == null) {
       throw StateError('attach before sending client-scoped commands');
     }
-    final reply = await _send('favorite.set', <String, Object?>{
-      'item': <String, Object?>{'kind': item.kind, 'id': item.id},
-      'value': value,
-    }, withClient: true);
-    final applied = _expectApplied(reply);
-    final change = applied['change'];
-    if (change == null) return const FavoriteResult(changed: false);
-    if (change is! Map) {
-      throw BridgeProtocolException('favorite.set change is not an object');
-    }
-    final changeMap = change.cast<String, Object?>();
-    if (changeMap['kind'] != 'favorite') {
-      throw BridgeProtocolException(
-        'favorite.set returned change kind ${changeMap['kind']}',
-      );
-    }
-    final changed = _parseItem(changeMap['item'], 'favorite.set.change.item');
-    if (changed.kind != item.kind || changed.id != item.id) {
-      throw BridgeProtocolException(
-        'favorite.set changed $changed, expected $item',
-      );
-    }
-    return FavoriteResult(changed: true, item: changed);
+    FavoriteResult? result;
+    await _send(
+      'favorite.set',
+      <String, Object?>{
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+        'value': value,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedFavoriteResult(reply, events, item);
+      },
+    );
+    return result!;
   }
 
   Future<void> _establish(String session) async {
@@ -313,12 +327,12 @@ class BridgeClient {
     _generation = null;
     _lastEventSeq = null;
     try {
-      final reply = await _send(
+      await _send(
         'hello',
         <String, Object?>{},
         withClient: false,
+        check: (reply, _) => _expectApplied(reply),
       );
-      _expectApplied(reply);
     } catch (error) {
       // A concurrent reconnect or detach already moved the client on.
       if (epoch == _epoch) {
@@ -340,6 +354,7 @@ class BridgeClient {
     String op,
     Map<String, Object?> args, {
     required bool withClient,
+    _ReplyCheck? check,
   }) async {
     final session = _session;
     if (session == null) throw StateError('client is detached');
@@ -372,7 +387,7 @@ class BridgeClient {
       throw BridgeTransportException(error);
     }
     exchange.then<void>(
-      (lines) => _handleLines(session, id, lines),
+      (lines) => _handleLines(session, id, lines, check),
       onError: (Object error) => _handleTransportError(id, error),
     );
     try {
@@ -384,7 +399,12 @@ class BridgeClient {
     }
   }
 
-  void _handleLines(String session, BigInt id, List<String> lines) {
+  void _handleLines(
+    String session,
+    BigInt id,
+    List<String> lines,
+    _ReplyCheck? check,
+  ) {
     final pending = _pending[id];
     if (pending == null) return; // Retired or timed out: drop late lines.
     try {
@@ -432,6 +452,13 @@ class BridgeClient {
           );
         }
         lastSeq = seq;
+      }
+      // Validate the command result before any event is emitted or any client
+      // state mutates; a throwing check fails the request and suppresses every
+      // event that arrived with it.
+      final validate = check;
+      if (validate != null) {
+        validate(reply, events);
       }
       _pending.remove(id);
       _lastEventSeq = lastSeq;
@@ -495,7 +522,49 @@ class BridgeClient {
     }
   }
 
-  ActivePlayback _parseActive(Object? value) {
+  /// Parses and validates a whole attach reply. Every field is checked before
+  /// the caller mutates the stored generation, so a malformed reply leaves the
+  /// client unattached.
+  AttachSnapshot _parseAttachSnapshot(
+    Map<String, Object?> reply,
+    String session,
+  ) {
+    final applied = _expectApplied(reply);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('attach reply carries no attach value');
+    }
+    final map = value.cast<String, Object?>();
+    final client = map['client'];
+    if (client is! Map) {
+      throw BridgeProtocolException('attach value carries no client');
+    }
+    final clientMap = client.cast<String, Object?>();
+    if (clientMap['session'] != session) {
+      throw BridgeProtocolException(
+        'attach client session ${clientMap['session']} does not match $session',
+      );
+    }
+    final generation = clientMap['generation'];
+    if (generation is! String) {
+      throw BridgeProtocolException('attach client generation is not a string');
+    }
+    final favorite = map['favorite'];
+    if (favorite is! bool) {
+      throw BridgeProtocolException('attach favorite is not a boolean');
+    }
+    final active = map['active'];
+    final playing = map['playing'];
+    return AttachSnapshot(
+      session: session,
+      generation: generation,
+      active: active == null ? null : _parseActive(active, session),
+      playing: playing == null ? null : _parseItem(playing, 'attach.playing'),
+      favorite: favorite,
+    );
+  }
+
+  ActivePlayback _parseActive(Object? value, String session) {
     if (value is! Map) {
       throw BridgeProtocolException('attach active is not an object');
     }
@@ -505,13 +574,60 @@ class BridgeClient {
       throw BridgeProtocolException('attach active load is not an object');
     }
     final loadMap = load.cast<String, Object?>();
-    final session = loadMap['session'];
+    final loadSession = loadMap['session'];
     final serial = loadMap['serial'];
     final positionMs = map['position_ms'];
-    if (session is! String || serial is! String || positionMs is! String) {
+    if (loadSession is! String || serial is! String || positionMs is! String) {
       throw BridgeProtocolException('attach active fields are not strings');
     }
-    return ActivePlayback(LoadRef(session, serial), positionMs);
+    if (loadSession != session) {
+      throw BridgeProtocolException(
+        'attach active load session $loadSession does not match $session',
+      );
+    }
+    return ActivePlayback(LoadRef(loadSession, serial), positionMs);
+  }
+
+  /// Validates a favorite.set reply and the events arriving with it. The reply
+  /// change and every favorite event must carry [item]; anything else fails
+  /// the request before any event is emitted.
+  FavoriteResult _checkedFavoriteResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    ItemRef item,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    var result = const FavoriteResult(changed: false);
+    if (change != null) {
+      if (change is! Map) {
+        throw BridgeProtocolException('favorite.set change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'favorite') {
+        throw BridgeProtocolException(
+          'favorite.set returned change kind ${changeMap['kind']}',
+        );
+      }
+      final changed = _parseItem(changeMap['item'], 'favorite.set.change.item');
+      if (changed.kind != item.kind || changed.id != item.id) {
+        throw BridgeProtocolException(
+          'favorite.set changed $changed, expected $item',
+        );
+      }
+      result = FavoriteResult(changed: true, item: changed);
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'favorite') continue;
+      final changed = _parseItem(eventMap['item'], 'event.change.item');
+      if (changed.kind != item.kind || changed.id != item.id) {
+        throw BridgeProtocolException(
+          'favorite event changed $changed, expected $item',
+        );
+      }
+    }
+    return result;
   }
 
   ItemRef _parseItem(Object? value, String path) {

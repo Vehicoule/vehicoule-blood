@@ -1,0 +1,89 @@
+part of 'blood_probe.dart';
+
+// Debug builds only. Operate exclusively in a fresh private directory.
+Future<void> runAcceptance(DynamicLibrary lib, String root) async {
+  final dir = Directory(root).createTempSync('lifecycle-');
+  final file = File(selectShellPath(dir.path, 'controlled'));
+  final gate = lib.lookupFunction<Void Function(Bool), void Function(bool)>(
+    'vca_set_gate',
+  );
+  final pending = lib.lookupFunction<Int32 Function(), int Function()>(
+    'vca_pending',
+  );
+  final key = GlobalKey<_BloodShellState>();
+  final closed = Completer<void>();
+  final ready = Completer<void>();
+  final owner = WireOwner(lib, 61, checkpoint: file.path);
+  try {
+    runApp(
+      VehicouleApp(
+        home: BloodShell(owner, '61', key: key, ready: ready, closed: closed),
+      ),
+    );
+    await ready.future.timeout(const Duration(seconds: 10));
+    final state = key.currentState!;
+    if (state.liked) throw StateError('Unexpected initial state');
+    gate(true);
+    final edit = state.send(
+      PlaybackCommand(
+        action: PlaybackAction.favorite,
+        mediaId: 'vehicoule-sillage',
+        playing: false,
+        liked: false,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    if (pending() != 1) throw StateError('Write did not reach native queue');
+    runApp(const SizedBox.shrink());
+    await closed.future.timeout(const Duration(seconds: 10));
+    if (state.mounted || pending() != 1)
+      throw StateError('Expected disposal during queued edit');
+    gate(false);
+    await edit;
+    await state.shutdown.timeout(const Duration(seconds: 10));
+
+    final next = WireOwner(lib, 62, checkpoint: file.path);
+    final life = ShellLifecycle(
+      BridgeClient(next.exchange),
+      '62',
+      ItemRef('track', '42'),
+    );
+    try {
+      if (!(await life.resume()).favorite)
+        throw StateError('Lost write after disposal');
+      file.writeAsStringSync('invalid checkpoint', flush: true);
+      try {
+        await life.setFavorite(false);
+        throw StateError('Accepted failed save');
+      } on BridgeTransportException {
+        if (!(await life.resume()).favorite)
+          throw StateError('Failed rollback');
+      }
+    } finally {
+      await life.dispose();
+      await next.close();
+    }
+    try {
+      final invalid = WireOwner(lib, 63, checkpoint: file.path);
+      await invalid.close();
+      throw Exception('Opened corrupt file');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (file.readAsStringSync() != 'invalid checkpoint')
+      throw StateError('Replaced damaged file');
+  } finally {
+    gate(false);
+    await owner.close();
+    dir.deleteSync(recursive: true);
+  }
+  runApp(
+    const MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: Text('PASS · disposal, restart, rollback, corruption'),
+        ),
+      ),
+    ),
+  );
+}

@@ -12,6 +12,12 @@ Future<void> main() async {
   await _favoriteNoOp();
   await _attachSnapshot();
   await _reattach();
+  await _concurrentAttachOutOfOrder();
+  await _attachRetiredByDetach();
+  await _detachDuringAttachCompletion();
+  await _reconnectDuringAttachCompletion();
+  await _attachValidationBeforeMutation();
+  await _favoriteEventsGatedOnResult();
   await _maxU64RoundTrip();
   await _eventBeforeReply();
   await _strictCorrelation();
@@ -301,6 +307,388 @@ Future<void> _reattach() async {
   client.detach();
 }
 
+Future<void> _concurrentAttachOutOfOrder() async {
+  final attachReplies = <String, Completer<List<String>>>{};
+  final transport = FakeTransport((command) {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return Future.value([_result(id, session, 'applied', change: null)]);
+    }
+    if (op == 'attach') {
+      final completer = Completer<List<String>>();
+      attachReplies[id] = completer;
+      return completer.future;
+    }
+    return Future.value([_result(id, session, 'applied', change: null)]);
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  final first = client.attach();
+  final second = client.attach();
+  _check(
+    attachReplies.length == 2 &&
+        attachReplies.containsKey('2') &&
+        attachReplies.containsKey('3'),
+    'two attach commands in flight: ${attachReplies.keys}',
+  );
+  // The second attach reply arrives first; it alone may store its generation.
+  attachReplies['3']!.complete([
+    _result('3', '6', 'applied', change: null, value: _attachValue('6', '2')),
+  ]);
+  final secondSnapshot = await second;
+  _check(secondSnapshot.generation == '2', 'second attach generation');
+  _check(client.generation == '2', 'client stores the latest generation');
+  // The first attach reply arrives late and out of order; it must not
+  // overwrite the generation the second attach stored.
+  attachReplies['2']!.complete([
+    _result('2', '6', 'applied', change: null, value: _attachValue('6', '1')),
+  ]);
+  await _expectThrows<BridgeRetiredException>(
+    () => first,
+    'superseded attach retired',
+  );
+  _check(
+    client.generation == '2',
+    'out-of-order attach reply leaves generation untouched',
+  );
+  // Client-scoped commands keep carrying the surviving generation.
+  await client.setFavorite(ItemRef('track', '42'), true);
+  final favorite = transport.sent.last;
+  _check(
+    _sameJson(favorite['client'], <String, Object?>{
+      'session': '6',
+      'generation': '2',
+    }),
+    'favorite carries the surviving generation',
+  );
+  client.detach();
+}
+
+Future<void> _attachRetiredByDetach() async {
+  final firstAttachReply = Completer<List<String>>();
+  var attachCount = 0;
+  final transport = FakeTransport((command) {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return Future.value([_result(id, session, 'applied', change: null)]);
+    }
+    if (op == 'attach') {
+      attachCount += 1;
+      if (attachCount == 1) return firstAttachReply.future;
+      return Future.value([
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(session, '1'),
+        ),
+      ]);
+    }
+    return Future.value([_result(id, session, 'applied', change: null)]);
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  final pending = client.attach();
+  final retiredFuture = _expectThrows<BridgeRetiredException>(
+    () => pending,
+    'attach retired by detach while in flight',
+  );
+  client.detach();
+  final retired = await retiredFuture;
+  _check(retired.message.contains('detached'), 'detach reason');
+  _check(!client.isConnected && client.generation == null, 'detach state');
+  // The late attach reply is dropped and cannot resurrect the generation.
+  firstAttachReply.complete([
+    _result('2', '6', 'applied', change: null, value: _attachValue('6', '1')),
+  ]);
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+  _check(
+    !client.isConnected && client.generation == null,
+    'late attach reply dropped',
+  );
+  // The client recovers on a fresh session.
+  await client.connect('8');
+  final snapshot = await client.attach();
+  _check(
+    snapshot.session == '8' && client.generation == '1',
+    'attach after re-connect',
+  );
+  client.detach();
+}
+
+Future<void> _detachDuringAttachCompletion() async {
+  var attachCount = 0;
+  final transport = FakeTransport((command) {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return Future.value([_result(id, session, 'applied', change: null)]);
+    }
+    if (op == 'attach') {
+      attachCount += 1;
+      final result = _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: _attachValue(session, '1'),
+      );
+      if (attachCount == 1) {
+        // An event arrives with the attach reply; the handler detaches while
+        // the reply is being applied, before attach() can store the generation.
+        return Future.value([
+          _eventLine(session, '1', _favoriteChange('track', '42')),
+          result,
+        ]);
+      }
+      return Future.value([result]);
+    }
+    return Future.value([_result(id, session, 'applied', change: null)]);
+  });
+  late BridgeClient client;
+  var detachOnce = true;
+  client = BridgeClient(transport.exchange, onEvent: (event) {
+    if (detachOnce) {
+      detachOnce = false;
+      client.detach();
+    }
+  });
+  await client.connect('6');
+  await _expectThrows<BridgeRetiredException>(
+    () => client.attach(),
+    'attach retired by detach during completion',
+  );
+  _check(
+    !client.isConnected && client.generation == null,
+    'detach wins the completion race',
+  );
+  client.detach();
+}
+
+Future<void> _reconnectDuringAttachCompletion() async {
+  var attachCount = 0;
+  final transport = FakeTransport((command) {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return Future.value([_result(id, session, 'applied', change: null)]);
+    }
+    if (op == 'attach') {
+      attachCount += 1;
+      final result = _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: _attachValue(session, '1'),
+      );
+      if (attachCount == 1) {
+        return Future.value([
+          _eventLine(session, '1', _favoriteChange('track', '42')),
+          result,
+        ]);
+      }
+      return Future.value([result]);
+    }
+    return Future.value([_result(id, session, 'applied', change: null)]);
+  });
+  late BridgeClient client;
+  late Future<void> reconnecting;
+  var reconnectOnce = true;
+  client = BridgeClient(transport.exchange, onEvent: (event) {
+    if (reconnectOnce) {
+      reconnectOnce = false;
+      reconnecting = client.reconnect('7');
+    }
+  });
+  await client.connect('6');
+  await _expectThrows<BridgeRetiredException>(
+    () => client.attach(),
+    'attach retired by reconnect during completion',
+  );
+  await reconnecting;
+  _check(
+    client.session == '7' && client.generation == null,
+    'reconnect wins the completion race',
+  );
+  final snapshot = await client.attach();
+  _check(
+    snapshot.session == '7' && client.generation == '1',
+    'attach on the new session',
+  );
+  client.detach();
+}
+
+Future<void> _attachValidationBeforeMutation() async {
+  final transport = FakeTransport((command) {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return Future.value([_result(id, session, 'applied', change: null)]);
+    }
+    if (op == 'attach') {
+      // The active load carries another session: valid on the wire, but the
+      // snapshot must be rejected before the generation mutates.
+      return Future.value([
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: _attachValue(
+            session,
+            '9',
+            active: <String, Object?>{
+              'load': <String, Object?>{'session': '7', 'serial': '12'},
+              'position_ms': '95000',
+            },
+          ),
+        ),
+      ]);
+    }
+    return Future.value([_result(id, session, 'applied', change: null)]);
+  });
+  final client = BridgeClient(transport.exchange);
+  await client.connect('6');
+  await _expectThrows<BridgeProtocolException>(
+    () => client.attach(),
+    'attach active load session mismatch',
+  );
+  _check(client.generation == null, 'rejected attach leaves generation unset');
+  await _expectThrows<StateError>(
+    () => client.setFavorite(ItemRef('track', '42'), true),
+    'favorite still requires a successful attach',
+  );
+  client.detach();
+}
+
+Future<void> _favoriteEventsGatedOnResult() async {
+  // A mismatched reply change suppresses the event arriving with it.
+  {
+    final transport = _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(id, session, 'applied', change: _favoriteChange('track', '43')),
+        _eventLine(session, '1', _favoriteChange('track', '43')),
+      ];
+    });
+    final events = <BridgeEvent>[];
+    final client = BridgeClient(transport.exchange, onEvent: events.add);
+    await client.connect('6');
+    await client.attach();
+    await _expectThrows<BridgeProtocolException>(
+      () => client.setFavorite(ItemRef('track', '42'), true),
+      'mismatched favorite reply change',
+    );
+    _check(events.isEmpty, 'mismatched reply emits no event');
+    client.detach();
+  }
+  // A favorite event for another item is rejected even when the reply matches.
+  {
+    final transport = _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+        _eventLine(session, '1', _favoriteChange('track', '99')),
+      ];
+    });
+    final events = <BridgeEvent>[];
+    final client = BridgeClient(transport.exchange, onEvent: events.add);
+    await client.connect('6');
+    await client.attach();
+    await _expectThrows<BridgeProtocolException>(
+      () => client.setFavorite(ItemRef('track', '42'), true),
+      'mismatched favorite event',
+    );
+    _check(events.isEmpty, 'mismatched favorite event not emitted');
+    client.detach();
+  }
+  // A refused result suppresses the events arriving with it.
+  {
+    final transport = _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(id, session, 'refused', refusal: 'stale_client'),
+        _eventLine(session, '1', _favoriteChange('track', '42')),
+      ];
+    });
+    final events = <BridgeEvent>[];
+    final client = BridgeClient(transport.exchange, onEvent: events.add);
+    await client.connect('6');
+    await client.attach();
+    await _expectThrows<BridgeRefusedException>(
+      () => client.setFavorite(ItemRef('track', '42'), true),
+      'refused favorite result',
+    );
+    _check(events.isEmpty, 'refused result emits no event');
+    client.detach();
+  }
+  // A malformed favorite event line fails the request before any emission.
+  {
+    final transport = _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+        jsonEncode(<String, Object?>{
+          'v': 1,
+          'kind': 'event',
+          'session': session,
+          'seq': '1',
+          'change': <String, Object?>{
+            'kind': 'favorite',
+            'item': <String, Object?>{'kind': 'track', 'id': '01'},
+          },
+        }),
+      ];
+    });
+    final events = <BridgeEvent>[];
+    final client = BridgeClient(transport.exchange, onEvent: events.add);
+    await client.connect('6');
+    await client.attach();
+    await _expectThrows<BridgeProtocolException>(
+      () => client.setFavorite(ItemRef('track', '42'), true),
+      'malformed favorite event',
+    );
+    _check(events.isEmpty, 'malformed favorite event not emitted');
+    client.detach();
+  }
+  // A valid exchange still emits exactly one matching event.
+  {
+    final transport = _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(id, session, 'applied', change: _favoriteChange('track', '42')),
+        _eventLine(session, '1', _favoriteChange('track', '42')),
+      ];
+    });
+    final events = <BridgeEvent>[];
+    final client = BridgeClient(transport.exchange, onEvent: events.add);
+    await client.connect('6');
+    await client.attach();
+    final result = await client.setFavorite(ItemRef('track', '42'), true);
+    _check(result.changed && result.item!.id == '42', 'valid favorite applied');
+    _check(
+      events.length == 1 && events.single.seq == '1',
+      'valid event emitted once',
+    );
+    client.detach();
+  }
+}
+
 Future<void> _maxU64RoundTrip() async {
   const max = '18446744073709551615';
   final transport = FakeTransport((command) async {
@@ -493,6 +881,10 @@ Future<void> _attachSessionMismatch() async {
   await _expectThrows<BridgeProtocolException>(
     () => client.attach(),
     'attach client session mismatch',
+  );
+  _check(
+    client.generation == null,
+    'mismatched attach leaves generation unset',
   );
   client.detach();
 }

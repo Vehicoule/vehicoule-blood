@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:ffi' show DynamicLibrary;
+import 'dart:ffi'
+    show DynamicLibrary, DynamicLibraryExtension, Bool, Void, Int32;
 import 'dart:io';
 import 'dart:math' show Random;
 
@@ -14,6 +15,7 @@ import 'package:vehicoule/playback.g.dart';
 import 'client.dart';
 import 'lifecycle.dart';
 import 'owner.dart';
+part 'acceptance.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -29,12 +31,17 @@ Future<void> main() async {
         '$home/Library/Application Support',
       ).create(recursive: true)).path;
     }
-    final checkpoint = selectShellPath(root!, 'org.vehicoule.bloodprobe');
+
     final rng = Random.secure();
     final session = (rng.nextInt(1 << 31) << 32) | rng.nextInt(1 << 32);
     final path = Platform.isAndroid
         ? 'libvehicoule_owner.so'
         : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
+    if (const bool.fromEnvironment('BLOOD_ACCEPTANCE')) {
+      await runAcceptance(DynamicLibrary.open(path), root!);
+      return;
+    }
+    final checkpoint = selectShellPath(root!, 'org.vehicoule.bloodprobe');
     final owner = WireOwner(
       DynamicLibrary.open(path),
       session,
@@ -54,9 +61,16 @@ Future<void> main() async {
 }
 
 class BloodShell extends StatefulWidget {
-  const BloodShell(this.owner, this.session, {super.key});
+  const BloodShell(
+    this.owner,
+    this.session, {
+    super.key,
+    this.ready,
+    this.closed,
+  });
   final WireOwner owner;
   final String session;
+  final Completer<void>? ready, closed;
   @override
   State<BloodShell> createState() => _BloodShellState();
 }
@@ -66,6 +80,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   final item = ItemRef('track', '42');
   late final WireOwner owner;
   late final ShellLifecycle lifecycle;
+  late final Future<void> shutdown;
   bool liked = false;
   bool busy = false;
   bool attaching = false;
@@ -95,6 +110,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       debugPrint('Blood attached generation ${snapshot.generation}');
       events.add(Connection(ready: true));
       publish();
+      if (widget.ready?.isCompleted == false) widget.ready!.complete();
     } catch (error) {
       if (mounted) events.addError(error);
     } finally {
@@ -154,8 +170,10 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    shutdown = lifecycle.dispose().then((_) => owner.close());
+    widget.closed?.complete();
     unawaited(
-      lifecycle.dispose().then((_) => owner.close()).catchError((Object error) {
+      shutdown.catchError((Object error) {
         debugPrint("Blood close failed: $error");
       }),
     );
