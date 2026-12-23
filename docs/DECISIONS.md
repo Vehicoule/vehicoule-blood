@@ -67,10 +67,26 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | ID | Candidate | Evidence needed |
 | --- | --- | --- |
 | D05 | Android NativeActivity with Vulkan | The [probes](../probes/render/README.md) require a Vulkan image pass and a managed accessibility bridge on Blood 0.0.19. Verify TalkBack, lifecycle and frame pacing on hardware before choosing the host. |
-| D06 | Runtime and adapter for Wasm providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
+| D06 | Runtime and adapter for Wasm providers | Evaluate the [provider options](#provider-options) against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
 | D07 | Web client | Verify browser rendering, storage, background audio and provider access under CORS. |
 | D20 | SQLite behind a versioned storage adapter | Verify transactions, migrations, indexed search, interrupted writes and a two-process restore on supported hosts. |
 | D21 | Blood audio, Media3, libmpv or dedicated decoders | Compare format support, background controls, time to first audio, CPU and package size with the same workload. |
 | D22 | Cross-device transport and conflict resolution | Preserve offline edits and stable identity without sharing device grants. Decide account policy before choosing a service. |
 
 Book renderers and the [sync design](archive/PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.
+
+## Provider options
+
+The application core runs as native Blood. D28 retains Wasm for independently distributed providers. D06 concerns the engine that executes them. The original plan (commit `cd3b7de`, Providers section) also considered two alternatives for specific integrations.
+
+| Integration | When it fits | Trade-off |
+| --- | --- | --- |
+| Blood compiled into the app | Trusted code shipped on the app release schedule | A provider fix requires a new app build. |
+| Signed Wasm guest | Providers that need independent releases, including YTM | The host must enforce isolation, permissions and resource budgets. Rust and Blood are both candidate guest languages. |
+| Declarative mapping | A fixed set of fields and transformations covers a real provider | Demonstrate coverage without adding arbitrary scripting before introducing a second format. |
+
+These alternatives do not require implementing three backends. Keep downloaded native libraries outside the application process.
+
+The [runtime audit](migration/audit/runtime.md#runtime-reuse-options-d06) identifies the Rust wasmi host behind a narrow adapter as the first candidate to test. The JavaScript probe lacks deterministic fuel accounting. A metered Blood-native engine remains unproven. The [offline replay](../probes/providers/replay.sh) uses a separate linker from the reference app and starts with fresh trust state. Its 32 checks establish guest behavior only within that harness.
+
+Before closing D06, run the same signed releases and recorded responses through the proposed Blood adapter on macOS and Android. Check reactivation, revocation, malformed output, cancellation during computation and deadlines without HTTP. Measure cold start, warm latency, peak memory and added package bytes. To compare guest languages, hold the engine and workload fixed and record guest size separately.
