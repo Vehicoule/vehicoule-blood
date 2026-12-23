@@ -1,0 +1,30 @@
+namespace bridgeprobe
+
+@export("vc_open")
+pub fn open_session(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    match std.hot.try_box_new<app.Application>(move model) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+// Return the synchronous application event by value. No borrowed data crosses the ABI.
+@export("vc_favorite")
+pub fn favorite(handle: u64, recording: u64, value: bool) -> i32 {
+    let result = std.hot.try_with_box_mut<app.Application, i32>(handle) { model =>
+        let item = vehicoule.Item.Track(vehicoule.Recording { id: recording })
+        match model.set_favorite(item, value) {
+            .Favorite(_) => 1
+            .None => 0
+            _ => -2
+        }
+    }
+    let .Some(event) = result else { return -1 }
+    event
+}
+
+@export("vc_close")
+pub fn close_session(handle: u64) -> bool {
+    std.hot.try_box_drop<app.Application>(handle)
+}
