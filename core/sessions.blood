@@ -70,7 +70,11 @@ pub fn Sessions.checkpoint(move s: Sessions) -> Checkpoint {
     Checkpoint { state: move s.state, reading: move s.reading }
 }
 
-pub fn Sessions.enqueue(mut s: Sessions, track: Recording) -> Entry {
+@derive(Copy)
+pub struct QueueExhausted {}
+
+pub fn Sessions.enqueue(mut s: Sessions, track: Recording) -> Entry fails { QueueExhausted } {
+    if s.state.queue.serial >= std.u64.MAX - 1 { fail QueueExhausted {} }
     s.state.queue.append(s.state.session, track)
 }
 
@@ -111,14 +115,15 @@ priv fn Sessions.start(mut s: Sessions, playing: Playing) -> Playback {
 pub fn Sessions.pause(mut s: Sessions) { s.active = .None }
 
 pub fn Sessions.play_music(mut s: Sessions, entry: Entry) -> Option<Playback> {
-    if s.track(entry).is_none() { return .None }
+    if s.state.serial == std.u64.MAX || s.track(entry).is_none() { return .None }
     if s.state.selected != .Some(entry) { s.state.music_ms = 0 }
     s.state.selected = .Some(entry)
     .Some(s.start(.Music(entry)))
 }
 
-pub fn Sessions.play_video(mut s: Sessions, cut: Cut) -> Playback {
-    s.start(.Video(cut))
+pub fn Sessions.play_video(mut s: Sessions, cut: Cut) -> Option<Playback> {
+    if s.state.serial == std.u64.MAX { return .None }
+    .Some(s.start(.Video(cut)))
 }
 
 priv fn Sessions.playing_for(s: Sessions, load: Load) -> Option<Playing> {

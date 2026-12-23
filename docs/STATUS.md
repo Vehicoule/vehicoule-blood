@@ -13,8 +13,8 @@
 
 ## Next
 
-1. Consolidate [audit findings](migration/inventory.md) into testable requirements. Track unsupported features separately from regressions.
+1. All 22 [domain reports](migration/inventory.md) are available. Verify remaining proposals against source and fixtures before adoption.
 2. Verify thread ownership across asynchronous Flutter calls. Check allocation ownership, callbacks and shutdown before freezing any interface.
-3. Prioritize data loss and runtime failures. Check queue allocation near the serial limit and session ID freshness during restore.
+3. Queue allocation now fails before exhaustion. Ensure fresh session IDs at the host boundary and integrate seek tags with the decoder. Video and reading actions are available through Application.
 
 Use [verification commands](../CONTRIBUTING.md#find-the-relevant-test) and update this handoff when evidence changes.

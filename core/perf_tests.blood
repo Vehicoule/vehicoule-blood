@@ -48,7 +48,7 @@ pub fn bench_playlist_10k(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_playback_position(mut b: std.perf.Bencher) -> u64 {
     let s = Sessions.new(1)
-    let video = s.play_video(Cut { id: 4 })
+    let .Some(video) = s.play_video(Cut { id: 4 }) else { return 0 }
     s.position(video.load, 0)
     let ms = 0u64
     while b.step() {

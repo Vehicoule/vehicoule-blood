@@ -63,7 +63,7 @@ test "missing metadata preserves the player, favorites and focus through a late 
         let lib = vehicoule.Library.new()
         lib.append(s.playlist, song)
         s.model = app.Application.new(move lib, vehicoule.Sessions.new(2))
-        let entry = s.model.enqueue(song)
+        let entry = s.model.enqueue(song)?
         let now = s.model.play_music(entry)
         let sh = ui.FakeShell {}
         let w = ui.Scene.open<MusicAction>(64, 390.0, 720.0)

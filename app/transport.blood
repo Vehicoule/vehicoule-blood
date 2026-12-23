@@ -8,8 +8,8 @@ pub fn Application.queued_track(app: Application, entry: vehicoule.Entry) -> Opt
     app.sessions.track(entry)
 }
 
-pub fn Application.enqueue(mut app: Application, track: vehicoule.Recording) -> vehicoule.Entry {
-    app.sessions.enqueue(track)
+pub fn Application.enqueue(mut app: Application, track: vehicoule.Recording) -> vehicoule.Entry fails { vehicoule.QueueExhausted } {
+    app.sessions.enqueue(track)?
 }
 
 pub fn Application.move_queued(mut app: Application, entry: vehicoule.Entry, before: Option<vehicoule.Entry>) -> bool {
@@ -68,6 +68,7 @@ pub struct Seek {
 pub fn Application.seek(mut app: Application, load: vehicoule.Load, target_ms: u64) -> Option<Seek> {
     let .Some(current) = app.active() else { return .None }
     if current.load != load { return .None }
+    if app.seek_serial == std.u64.MAX { return .None }
     app.seek_serial += 1
     let request = Seek { load, target_ms, serial: app.seek_serial }
     app.pending = .Some(request)
@@ -84,6 +85,25 @@ pub fn Application.pending_seek(app: Application) -> Option<Seek> {
 pub fn Application.finish_seek(mut app: Application, request: Seek, actual_ms: Option<u64>) -> bool {
     if app.pending_seek() != .Some(request) { return false }
     app.pending = .None
-    if actual_ms is .Some(ms) { let _ = app.sessions.position(request.load, ms) }
+    if actual_ms is .Some(ms) {
+        app.confirmed = .Some(request)
+        let _ = app.sessions.position(request.load, ms)
+    }
     true
+}
+
+/// Tag samples at capture time with the last successful seek on this load.
+pub fn Application.position_after_seek(mut app: Application, request: Seek, ms: u64) -> Change {
+    if app.confirmed != .Some(request) || app.pending_seek().is_some() { return .None }
+    if app.sessions.position(request.load, ms) { .Position(request.load) } else { .None }
+}
+
+pub fn Application.play_video(mut app: Application, cut: vehicoule.Cut) -> Option<vehicoule.Playback> {
+    let .Some(playback) = app.sessions.play_video(cut) else { return .None }
+    app.pending = .None
+    .Some(playback)
+}
+
+pub fn Application.video_ms(app: Application, cut: vehicoule.Cut) -> Option<u64> {
+    app.sessions.video_ms(cut)
 }

@@ -1,15 +1,15 @@
 namespace vehicoule
 
-priv fn session_fixture(shuffled: bool) -> str {
+priv fn session_fixture(shuffled: bool) -> str fails { QueueExhausted, NotFound } {
     let s = Sessions.new(1)
-    let first = s.enqueue(Recording { id: 10 })
-    let second = s.enqueue(Recording { id: 11 })
+    let first = s.enqueue(Recording { id: 10 })?
+    let second = s.enqueue(Recording { id: 11 })?
     assert first != second
     if shuffled { assert s.set_shuffle(true, 17) }
 
-    let first_video = s.play_video(Cut { id: 20 })
+    let .Some(first_video) = s.play_video(Cut { id: 20 }) else { fail NotFound {} }
     assert s.position(first_video.load, 200)
-    let second_video = s.play_video(Cut { id: 21 })
+    let .Some(second_video) = s.play_video(Cut { id: 21 }) else { fail NotFound {} }
     assert s.position(second_video.load, 201)
 
     let first_edition = Edition { id: 30 }
@@ -30,7 +30,7 @@ priv fn invalid_session_rejected(data: str) {
 }
 
 test "session_invalid_regression rejects duplicate queue serials" {
-    let valid = session_fixture(false)
+    let valid = session_fixture(false)?
     invalid_session_control(valid)
     let bad = valid.replace("{\"serial\":2,\"recording\":11}", "{\"serial\":1,\"recording\":11}")
     assert bad != valid
@@ -38,7 +38,7 @@ test "session_invalid_regression rejects duplicate queue serials" {
 }
 
 test "session_invalid_regression rejects absent original entries" {
-    let valid = session_fixture(true)
+    let valid = session_fixture(true)?
     invalid_session_control(valid)
     let missing = valid.replace("\"original\":[1,2]", "\"original\":[1]")
     let unknown = valid.replace("\"original\":[1,2]", "\"original\":[1,99]")
@@ -48,7 +48,7 @@ test "session_invalid_regression rejects absent original entries" {
 }
 
 test "session_invalid_regression rejects duplicate video cuts" {
-    let valid = session_fixture(false)
+    let valid = session_fixture(false)?
     invalid_session_control(valid)
     let bad = valid.replace("{\"cut\":21,\"ms\":201}", "{\"cut\":20,\"ms\":201}")
     assert bad != valid
@@ -56,7 +56,7 @@ test "session_invalid_regression rejects duplicate video cuts" {
 }
 
 test "session_invalid_regression rejects duplicate book progress" {
-    let valid = session_fixture(false)
+    let valid = session_fixture(false)?
     invalid_session_control(valid)
     let passage = valid.replace(
         "{\"edition\":31,\"section\":3,\"offset\":4}",
@@ -73,7 +73,7 @@ test "session_invalid_regression rejects duplicate book progress" {
 
 test "session_invalid_regression decode expires old session identities" {
     let old = Sessions.new(1)
-    let old_entry = old.enqueue(Recording { id: 10 })
+    let old_entry = old.enqueue(Recording { id: 10 })?
     let .Some(old_playback) = old.play_music(old_entry) else { fail NotFound {} }
     let data = old.encode()
     let fresh = Sessions.decode(data, 2)?
@@ -90,4 +90,21 @@ test "session_invalid_regression decode expires old session identities" {
     assert !fresh.position(old_playback.load, 200)
     assert fresh.ended(old_playback.load) == .Ignored
     assert fresh.active() == .Some(new_playback)
+}
+
+test "queue exhaustion refuses an append without poisoning either shuffle order" {
+    let encoded = session_fixture(true)?
+    let near = encoded.replace("\"last_entry\":2", "\"last_entry\":18446744073709551613")
+    assert near != encoded
+    let s = Sessions.decode(near, 17)?
+    let song = Recording { id: 33 }
+    let entry = s.enqueue(song)?
+    assert s.track(entry) == .Some(song)
+    let before = s.encode()
+    for _ in 0..2 { assert (try s.enqueue(song)).is_err() }
+    assert s.encode() == before
+    let restored = Sessions.decode(before, 18)?
+    assert restored.set_shuffle(false, 0)
+    assert restored.queue().len() == 3
+    assert restored.track(restored.queue()[2]) == .Some(song)
 }

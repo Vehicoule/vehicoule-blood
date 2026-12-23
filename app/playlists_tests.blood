@@ -9,7 +9,7 @@ test "adding an album takes a snapshot while playlist deletion leaves playback a
     let b = vehicoule.Recording { id: 11 }
     assert music.set_tracks(5, [a, b, a])
     let sessions = vehicoule.Sessions.new(1)
-    let queued = sessions.enqueue(a)
+    let queued = sessions.enqueue(a)?
     let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
     let app = Application.new(vehicoule.Library.new(), move sessions)
     let p = vehicoule.Playlist { id: 4 }

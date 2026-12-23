@@ -3,6 +3,7 @@ namespace app
 /// The host keeps this state alive when a view or surface is replaced.
 pub struct Application {
     priv seek_serial: u64 = 0
+    priv confirmed: Option<Seek> = .None
     priv pending: Option<Seek> = .None
     priv metadata: vehicoule.Metadata
     priv library: vehicoule.Library
@@ -22,6 +23,8 @@ pub enum Change {
     Unsaved { item: vehicoule.Item }
     Favorite { item: vehicoule.Item }
     PlaylistEdited { playlist: vehicoule.Playlist }
+    PassageChanged { edition: vehicoule.Edition }
+    PageChanged { layout: vehicoule.Layout }
     Position { load: vehicoule.Load }
 }
 
@@ -54,6 +57,9 @@ pub fn Application.tracks(app: Application, playlist: vehicoule.Playlist) -> Opt
 pub fn Application.active(app: Application) -> Option<vehicoule.Playback> { app.sessions.active() }
 
 pub fn Application.position(mut app: Application, load: vehicoule.Load, ms: u64) -> Change {
+    if app.confirmed is .Some(request) {
+        if request.load == load { return .None }
+    }
     if app.pending_seek().is_some() { return .None }
     if app.sessions.position(load, ms) { .Position(load) } else { .None }
 }

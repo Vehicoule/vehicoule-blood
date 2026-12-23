@@ -31,6 +31,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D29 | Qualify a small Blood component catalogue before assembling new screens. Freeze current rendering and web probes as diagnostics. | The rejected Library layout demonstrated input and state sharing only. |
 | D30 | Unsave removes only saved membership. Keep favorites, playlist entries, progress, playback and device copies intact. | Users can save and favorite independently. The legacy cascading delete would lose unrelated state. |
 | D31 | Exclude failed sources per attempt and recheck provider state on retry. Only link verified complete downloads. | Temporary failures should leave durable source associations intact. |
+| D32 | Reject exhausted queue allocations without mutation. Guard new playback and seek IDs against wraparound. | Reusing an identity can let stale events affect another occurrence. |
+| D33 | Require the last successful seek token for subsequent samples on the same load. | A load ID alone cannot distinguish samples captured on either side of a seek. |
 
 ## Under evaluation
 

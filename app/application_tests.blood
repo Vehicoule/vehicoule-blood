@@ -19,8 +19,8 @@ test "a favorite survives view replacement while a duplicate keeps playing" {
     library.append(playlist, track)
     library.append(playlist, track)
     let sessions = vehicoule.Sessions.new(1)
-    let first = sessions.enqueue(track)
-    let second = sessions.enqueue(track)
+    let first = sessions.enqueue(track)?
+    let second = sessions.enqueue(track)?
     let .Some(old) = sessions.play_music(first) else { fail NotFound {} }
     let .Some(current) = sessions.play_music(second) else { fail NotFound {} }
     let app = Application.new(move library, move sessions)
@@ -87,13 +87,13 @@ pub fn bench_favorites_10k(mut b: std.perf.Bencher) -> u64 {
 test "paused and replaced loads cannot refresh time controls" {
     let cut = vehicoule.Cut { id: 2 }
     let old = vehicoule.Sessions.new(10)
-    let retired = old.play_video(cut)
+    let .Some(retired) = old.play_video(cut) else { fail NotFound {} }
     old.pause()
     let paused = Application.new(vehicoule.Library.new(), move old)
     assert paused.playing_item().is_none()
     assert paused.position(retired.load, 12) == .None
     let fresh = vehicoule.Sessions.new(11)
-    let current = fresh.play_video(cut)
+    let .Some(current) = fresh.play_video(cut) else { fail NotFound {} }
     let app = Application.new(vehicoule.Library.new(), move fresh)
     assert app.playing_item() == .Some(.Video(cut))
     assert app.position(retired.load, 12) == .None
@@ -108,7 +108,7 @@ test "deleting one playlist row preserves its playing duplicate and shared state
     library.append(playlist, track)
     library.append(playlist, track)
     let sessions = vehicoule.Sessions.new(1)
-    let queued = sessions.enqueue(track)
+    let queued = sessions.enqueue(track)?
     let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
     let app = Application.new(move library, move sessions)
     let first = row(app, playlist, 0)?
@@ -130,7 +130,7 @@ test "reordering preserves row keys, shared metadata and playback" {
     lib.append(p, track)
     lib.append(p, track)
     let sessions = vehicoule.Sessions.new(1)
-    let queued = sessions.enqueue(track)
+    let queued = sessions.enqueue(track)?
     let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
     let app = Application.new(move lib, move sessions)
     assert app.track_info(track).is_none()

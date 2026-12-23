@@ -9,13 +9,13 @@ priv fn initial_state() -> storage.Restored fails { bsqlite.Error } {
     if !library.create_playlist(p, "Écoute") { fail bsqlite.Error.Corrupt }
     if !library.append_many(p, [song, song]) { fail bsqlite.Error.Corrupt }
     let s = vehicoule.Sessions.new(1)
-    let _ = s.enqueue(song)
-    let second = s.enqueue(song)
+    let _ = s.enqueue(song) catch { vehicoule.QueueExhausted {} => fail bsqlite.Error.Corrupt }
+    let second = s.enqueue(song) catch { vehicoule.QueueExhausted {} => fail bsqlite.Error.Corrupt }
     let .Some(music) = s.play_music(second) else { fail bsqlite.Error.Corrupt }
     let _ = s.position(music.load, 4000)
     let _ = s.set_repeat(.All)
     let _ = s.set_shuffle(true, 13)
-    let video = s.play_video(vehicoule.Cut { id: 7 })
+    let .Some(video) = s.play_video(vehicoule.Cut { id: 7 }) else { fail bsqlite.Error.Corrupt }
     let _ = s.position(video.load, 7000)
     s.reading.mark_passage(vehicoule.Edition { id: 9 }, vehicoule.Passage { section: 4, offset: 123 })
     storage.Restored { library: move library, sessions: move s }

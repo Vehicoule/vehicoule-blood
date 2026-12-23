@@ -21,3 +21,4 @@ Read [journey coverage](parity.md) first. Reports record the starting revisions.
 - [Local files](audit/files.md), [downloads](audit/downloads.md), [storage](audit/storage.md), [sync](audit/sync.md) and [performance](audit/performance.md)
 - [Shell](audit/flutter.md), [events](audit/events.md) and [settings](audit/settings.md)
 - [Contract](audit/contract.md), [runtime](audit/runtime.md), [provider behavior](audit/providers.md) and [catalog distribution](audit/catalog.md)
+- [Queue](audit/queue.md), [playback](audit/playback.md), [video](audit/video.md), [books](audit/books.md) and [lyrics](audit/lyrics.md)

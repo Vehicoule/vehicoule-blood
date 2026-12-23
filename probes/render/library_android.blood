@@ -7,7 +7,7 @@ priv struct LibraryHost {
 
 /// Stock Vulkan skips images and system symbols. Use the shared missing-art fallback.
 priv fn open_library_host(light: bool, french: bool) -> Option<LibraryHost> {
-    let fixture = music_fixture(light, french, ui.ImageId { raw: 0 }, ui.ImageId { raw: 0 }) catch { vehicoule.SourceConflict { .. } => return .None }
+    let fixture = music_fixture(light, french, ui.ImageId { raw: 0 }, ui.ImageId { raw: 0 }) catch { vehicoule.SourceConflict { .. } => return .None, vehicoule.QueueExhausted {} => return .None }
     fixture.android = true
     .Some(LibraryHost {
         surface: ui.android.Surface.new<MusicAction>(128, if light { .Light } else { .Dark }),

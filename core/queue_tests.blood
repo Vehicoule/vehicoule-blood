@@ -41,16 +41,16 @@ test "queue lists occurrences in order and edits resolve stable identities" {
     assert s.queue().is_empty()
     assert !s.shuffled()
     assert s.repeat() == .Off
-    let first = s.enqueue(a)
-    let second = s.enqueue(b)
-    let third = s.enqueue(a)
+    let first = s.enqueue(a)?
+    let second = s.enqueue(b)?
+    let third = s.enqueue(a)?
     assert first != second && second != third && first != third
     expect_order(s, [first, second, third])
     assert s.track(first) == .Some(a)
     assert s.track(third) == .Some(a)
 
     // Foreign entries and no-op moves are rejected.
-    let foreign = other.enqueue(a)
+    let foreign = other.enqueue(a)?
     assert !s.remove_entry(foreign)
     assert !s.move_entry(foreign, .None)
     assert !s.move_entry(first, .Some(foreign))
@@ -81,9 +81,9 @@ test "queue lists occurrences in order and edits resolve stable identities" {
 
 test "removing the selected entry clears selection and progress but keeps video" {
     let s = Sessions.new(1)
-    let first = s.enqueue(Recording { id: 1 })
-    let second = s.enqueue(Recording { id: 2 })
-    let third = s.enqueue(Recording { id: 3 })
+    let first = s.enqueue(Recording { id: 1 })?
+    let second = s.enqueue(Recording { id: 2 })?
+    let third = s.enqueue(Recording { id: 3 })?
 
     // Removing an unselected entry preserves selection, progress and the load.
     let .Some(playing) = s.play_music(second) else { fail NotFound {} }
@@ -121,7 +121,7 @@ test "removing the selected entry clears selection and progress but keeps video"
     let .Some(back) = s.play_music(second) else { fail NotFound {} }
     assert s.position(back.load, 3_000)
     let cut = Cut { id: 9 }
-    let video = s.play_video(cut)
+    let .Some(video) = s.play_video(cut) else { fail NotFound {} }
     assert s.position(video.load, 61_000)
     assert !s.position(back.load, 100)
     assert s.remove_entry(second)
@@ -141,9 +141,9 @@ test "removing the selected entry clears selection and progress but keeps video"
 test "duplicate recordings keep independent occurrences across edits" {
     let s = Sessions.new(1)
     let song = Recording { id: 7 }
-    let first = s.enqueue(song)
-    let second = s.enqueue(song)
-    let third = s.enqueue(song)
+    let first = s.enqueue(song)?
+    let second = s.enqueue(song)?
+    let third = s.enqueue(song)?
     assert first != second && second != third && first != third
     expect_order(s, [first, second, third])
 
@@ -184,8 +184,8 @@ test "shuffle is deterministic, keeps the selection first and reverses" {
     let entries: Vec<Entry> = []
     for i in 0..8 {
         let track = Recording { id: i }
-        entries.push(s.enqueue(track))
-        let _ = t.enqueue(track)
+        entries.push(s.enqueue(track)?)
+        let _ = t.enqueue(track)?
     }
     expect_order(s, entries.view_of())
     expect_order(t, entries.view_of())
@@ -227,7 +227,7 @@ test "shuffle is deterministic, keeps the selection first and reverses" {
 test "moves while shuffled affect only the effective order" {
     let s = Sessions.new(1)
     let entries: Vec<Entry> = []
-    for i in 0..6 { entries.push(s.enqueue(Recording { id: i })) }
+    for i in 0..6 { entries.push(s.enqueue(Recording { id: i })?) }
     assert s.set_shuffle(true, 99)
     let effective = order(s)
     assert effective.len() == 6
@@ -260,9 +260,9 @@ test "moves while shuffled affect only the effective order" {
 test "appends and removals while shuffled update both orders" {
     let s = Sessions.new(1)
     let entries: Vec<Entry> = []
-    for i in 0..4 { entries.push(s.enqueue(Recording { id: i })) }
+    for i in 0..4 { entries.push(s.enqueue(Recording { id: i })?) }
     assert s.set_shuffle(true, 3)
-    let extra = s.enqueue(Recording { id: 99 })
+    let extra = s.enqueue(Recording { id: 99 })?
     let appended = order(s)
     assert appended.len() == 5
     assert appended[4] == extra
@@ -289,7 +289,7 @@ test "appends and removals while shuffled update both orders" {
 test "ended advances to the next entry in the current effective order" {
     let s = Sessions.new(1)
     let entries: Vec<Entry> = []
-    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })) }
+    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })?) }
     assert s.set_shuffle(true, 5)
     let shuffled = order(s)
     let start = shuffled[2]
@@ -307,9 +307,9 @@ test "ended advances to the next entry in the current effective order" {
 
 test "repeat wraps with fresh loads and retires stale callbacks" {
     let s = Sessions.new(1)
-    let a = s.enqueue(Recording { id: 1 })
-    let b = s.enqueue(Recording { id: 2 })
-    let c = s.enqueue(Recording { id: 3 })
+    let a = s.enqueue(Recording { id: 1 })?
+    let b = s.enqueue(Recording { id: 2 })?
+    let c = s.enqueue(Recording { id: 3 })?
     assert s.repeat() == .Off
     assert !s.set_repeat(.Off)
     assert s.set_repeat(.All)
@@ -358,7 +358,7 @@ test "repeat wraps with fresh loads and retires stale callbacks" {
 test "repeat all walks the effective order and wraps while shuffled" {
     let s = Sessions.new(1)
     let entries: Vec<Entry> = []
-    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })) }
+    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })?) }
     let selected = entries[2]
     let .Some(playing) = s.play_music(selected) else { fail NotFound {} }
     assert s.set_repeat(.All)
@@ -381,9 +381,9 @@ test "repeat all walks the effective order and wraps while shuffled" {
 test "checkpoint preserves the queue, shuffle, repeat and selection" {
     let s = Sessions.new(1)
     let song = Recording { id: 4 }
-    let first = s.enqueue(song)
-    let second = s.enqueue(Recording { id: 5 })
-    let third = s.enqueue(song)
+    let first = s.enqueue(song)?
+    let second = s.enqueue(Recording { id: 5 })?
+    let third = s.enqueue(song)?
     let .Some(playing) = s.play_music(third) else { fail NotFound {} }
     assert s.position(playing.load, 8_000)
     assert s.set_shuffle(true, 77)
@@ -470,7 +470,7 @@ test "queue edits preserve every other occurrence in order" (seed: u64) {
         } else {
             // Append a new occurrence, duplicating recordings on purpose.
             let track = Recording { id: rng.below(4) }
-            let entry = s.enqueue(track)
+            let entry = s.enqueue(track)?
             expected.push(entry)
             tracks.push(track)
         }

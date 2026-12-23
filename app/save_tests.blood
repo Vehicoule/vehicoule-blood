@@ -8,7 +8,7 @@ test "save is idempotent and independent of favorite and playback" {
 
     // Start playback before handing sessions to the app.
     let sessions = vehicoule.Sessions.new(1)
-    let entry = sessions.enqueue(song)
+    let entry = sessions.enqueue(song)?
     let .Some(before) = sessions.play_music(entry) else { fail NotFound {} }
     let app = Application.new(vehicoule.Library.new(), move sessions)
 
@@ -54,7 +54,7 @@ test "unsave preserves playback, favorites, duplicate rows and saved order acros
     assert library.create_playlist(list, "Mix")
     assert library.append_many(list, [song, song])
     let sessions = vehicoule.Sessions.new(9)
-    let entry = sessions.enqueue(song)
+    let entry = sessions.enqueue(song)?
     let .Some(before) = sessions.play_music(entry) else { fail NotFound {} }
     let model = Application.new(move library, move sessions)
     for i in 1..5 { let _ = model.save(.Album(i)) }

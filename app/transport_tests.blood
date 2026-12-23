@@ -3,8 +3,8 @@ namespace app
 test "a delayed backend failure cannot pause a replacement or a repeat" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
     let song = vehicoule.Recording { id: 4 }
-    let a = app.enqueue(song)
-    let b = app.enqueue(song)
+    let a = app.enqueue(song)?
+    let b = app.enqueue(song)?
     let .Some(first) = app.play_music(a) else { fail NotFound {} }
     assert app.move_queued(b, .Some(a))
     assert app.remove_queued(a)

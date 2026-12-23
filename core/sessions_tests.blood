@@ -4,8 +4,8 @@ test "duplicate rows share a favorite but reject stale load events" {
     let sessions = Sessions.new(1)
     let library = Library.new()
     let song = Recording { id: 8 }
-    let first = sessions.enqueue(song)
-    let second = sessions.enqueue(song)
+    let first = sessions.enqueue(song)?
+    let second = sessions.enqueue(song)?
     assert first != second
     let .Some(a) = sessions.play_music(first) else { fail NotFound {} }
     sessions.position(a.load, 12_500)
@@ -25,8 +25,8 @@ test "duplicate rows share a favorite but reject stale load events" {
 test "reflow and an episode preserve the selected music entry across restart" {
     let s = Sessions.new(1)
     let song = Recording { id: 11 }
-    let _ = s.enqueue(song)
-    let second = s.enqueue(song)
+    let _ = s.enqueue(song)?
+    let second = s.enqueue(song)?
     let .Some(music) = s.play_music(second) else { fail NotFound {} }
     s.position(music.load, 12_500)
 
@@ -49,11 +49,11 @@ test "reflow and an episode preserve the selected music entry across restart" {
 
     let episode = Cut { id: 5 }
     let longer = Cut { id: 6 }
-    let video = s.play_video(episode)
+    let .Some(video) = s.play_video(episode) else { fail NotFound {} }
     s.position(video.load, 61_000)
     assert s.ended(music.load) == .Ignored
     assert s.video_ms(longer).is_none()
-    let alternate = s.play_video(longer)
+    let .Some(alternate) = s.play_video(longer) else { fail NotFound {} }
     assert alternate.position_ms == 0
     s.position(alternate.load, 25_000)
     assert s.selected() == .Some(second)
@@ -73,7 +73,7 @@ test "reflow and an episode preserve the selected music entry across restart" {
     assert restored.reading.passage(translation) == .Some(Passage { section: 1, offset: 4 })
     assert restored.video_ms(episode) == .Some(61_000)
     assert restored.video_ms(longer) == .Some(25_000)
-    let restarted = restored.play_video(episode)
+    let .Some(restarted) = restored.play_video(episode) else { fail NotFound {} }
     assert restarted.position_ms == 61_000
     assert restarted.load != resumed.load
     assert restored.ended(music.load) == .Ignored
@@ -96,8 +96,8 @@ test "fixed pages are scoped to one layout of one edition" {
 
 test "a music load advances once and video completion leaves music paused" {
     let s = Sessions.new(1)
-    let first = s.enqueue(Recording { id: 1 })
-    let last = s.enqueue(Recording { id: 2 })
+    let first = s.enqueue(Recording { id: 1 })?
+    let last = s.enqueue(Recording { id: 2 })?
     let .Some(a) = s.play_music(first) else { fail NotFound {} }
     let .Advanced(b) = s.ended(a.load) else { fail NotFound {} }
     assert b.playing == .Music(last)
@@ -106,7 +106,7 @@ test "a music load advances once and video completion leaves music paused" {
     assert s.active() == .Some(b)
     s.position(b.load, 540)
     let cut = Cut { id: 1 }
-    let episode = s.play_video(cut)
+    let .Some(episode) = s.play_video(cut) else { fail NotFound {} }
     s.position(episode.load, 680)
     assert s.ended(episode.load) == .Stopped
     s.position(episode.load, 740)
@@ -125,7 +125,7 @@ test "a music load advances once and video completion leaves music paused" {
 test "retries of the same entry ignore every retired load" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let s = Sessions.new(1)
-    let entry = s.enqueue(Recording { id: 1 })
+    let entry = s.enqueue(Recording { id: 1 })?
     let retired: Vec<Load> = []
     let expected = 0u64
     for _ in 0..32 {
@@ -151,8 +151,8 @@ test "retries of the same entry ignore every retired load" (seed: u64) {
 test "replacing a queue rejects foreign entries and callbacks with matching counters" {
     let old = Sessions.new(1)
     let fresh = Sessions.new(2)
-    let first = old.enqueue(Recording { id: 1 })
-    let next = fresh.enqueue(Recording { id: 2 })
+    let first = old.enqueue(Recording { id: 1 })?
+    let next = fresh.enqueue(Recording { id: 2 })?
     let .Some(a) = old.play_music(first) else { fail NotFound {} }
     let .Some(b) = fresh.play_music(next) else { fail NotFound {} }
     assert fresh.track(first).is_none()
@@ -165,7 +165,7 @@ test "replacing a queue rejects foreign entries and callbacks with matching coun
 test "the first video progress event records zero exactly once" {
     let sessions = Sessions.new(2)
     let cut = Cut { id: 8 }
-    let playback = sessions.play_video(cut)
+    let .Some(playback) = sessions.play_video(cut) else { fail NotFound {} }
     assert sessions.video_ms(cut).is_none()
     assert sessions.position(playback.load, 0)
     assert sessions.video_ms(cut) == .Some(0)

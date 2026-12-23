@@ -19,7 +19,7 @@ priv fn mac_library(light: bool, french: bool, path: Option<str>, smoke: bool) -
     let coast = sh.upload_image(square.view_of(), 180, 180)
     if coast.is_none() { return 31 }
     defer sh.release_image(coast)
-    let sample = music_fixture(light, french, cover, coast) catch { vehicoule.SourceConflict { .. } => return 32 }
+    let sample = music_fixture(light, french, cover, coast) catch { vehicoule.SourceConflict { .. } => return 32, vehicoule.QueueExhausted {} => return 32 }
     let scene = ui.Scene.open<MusicAction>(128, 412.0, 800.0)
     if path is .Some(file) {
         let kind = scene.step_host(sample, mut sh)

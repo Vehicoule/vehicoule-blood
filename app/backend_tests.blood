@@ -2,8 +2,8 @@ namespace app
 
 test "selected removal stops playback and retires pending backend events" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(21))
-    let selected = app.enqueue(vehicoule.Recording { id: 4 })
-    let remaining = app.enqueue(vehicoule.Recording { id: 5 })
+    let selected = app.enqueue(vehicoule.Recording { id: 4 })?
+    let remaining = app.enqueue(vehicoule.Recording { id: 5 })?
     let .Some(playing) = app.play_music(selected) else { fail NotFound {} }
     assert app.position(playing.load, 125) == .Position(playing.load)
     assert app.remove_queued(selected)
@@ -22,7 +22,7 @@ test "selected removal stops playback and retires pending backend events" {
 
 test "late seek samples cannot change a replay of the same recording" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(22))
-    let entry = app.enqueue(vehicoule.Recording { id: 7 })
+    let entry = app.enqueue(vehicoule.Recording { id: 7 })?
     assert app.set_repeat(.One)
     let .Some(first) = app.play_music(entry) else { fail NotFound {} }
     assert app.position(first.load, 400) == .Position(first.load)
@@ -41,8 +41,8 @@ test "late seek samples cannot change a replay of the same recording" {
 
 test "a delayed failure after natural advancement leaves the new load playing" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(23))
-    let first_entry = app.enqueue(vehicoule.Recording { id: 1 })
-    let next_entry = app.enqueue(vehicoule.Recording { id: 2 })
+    let first_entry = app.enqueue(vehicoule.Recording { id: 1 })?
+    let next_entry = app.enqueue(vehicoule.Recording { id: 2 })?
     let .Some(first) = app.play_music(first_entry) else { fail NotFound {} }
     let .Advanced(second) = app.ended(first.load) else { fail NotFound {} }
     assert second.playing == .Music(next_entry) && second.position_ms == 0
@@ -56,8 +56,8 @@ test "a delayed failure after natural advancement leaves the new load playing" {
 
 test "an end event after pause does not advance the queue" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(24))
-    let first = app.enqueue(vehicoule.Recording { id: 8 })
-    let second = app.enqueue(vehicoule.Recording { id: 9 })
+    let first = app.enqueue(vehicoule.Recording { id: 8 })?
+    let second = app.enqueue(vehicoule.Recording { id: 9 })?
     let .Some(playing) = app.play_music(first) else { fail NotFound {} }
     assert app.position(playing.load, 200) == .Position(playing.load)
     assert app.pause(playing.load)
@@ -74,7 +74,7 @@ test "an end event after pause does not advance the queue" {
 test "only the latest seek on one load can resolve in either reply order" {
     for old_first in [true, false] {
         let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(25))
-        let entry = app.enqueue(vehicoule.Recording { id: 8 })
+        let entry = app.enqueue(vehicoule.Recording { id: 8 })?
         let .Some(play) = app.play_music(entry) else { fail NotFound {} }
         let .Some(a) = app.seek(play.load, 800) else { fail NotFound {} }
         let .Some(b) = app.seek(play.load, 800) else { fail NotFound {} }
@@ -93,7 +93,7 @@ test "only the latest seek on one load can resolve in either reply order" {
 
 test "rejected seeks keep confirmed progress and pause retires pending requests" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(26))
-    let entry = app.enqueue(vehicoule.Recording { id: 1 })
+    let entry = app.enqueue(vehicoule.Recording { id: 1 })?
     let .Some(play) = app.play_music(entry) else { fail NotFound {} }
     assert app.position(play.load, 45) == .Position(play.load)
     let .Some(a) = app.seek(play.load, 400) else { fail NotFound {} }
@@ -111,8 +111,8 @@ test "rejected seeks keep confirmed progress and pause retires pending requests"
 
 test "unrelated edits and retired callbacks preserve the current seek" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(27))
-    let a = app.enqueue(vehicoule.Recording { id: 8 })
-    let b = app.enqueue(vehicoule.Recording { id: 9 })
+    let a = app.enqueue(vehicoule.Recording { id: 8 })?
+    let b = app.enqueue(vehicoule.Recording { id: 9 })?
     let .Some(old) = app.play_music(a) else { fail NotFound {} }
     let .Some(active) = app.play_music(b) else { fail NotFound {} }
     let .Some(request) = app.seek(active.load, 800) else { fail NotFound {} }
@@ -129,8 +129,8 @@ test "unrelated edits and retired callbacks preserve the current seek" {
 
 test "only the selected music occurrence resumes after a pause" {
     let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(28))
-    let a = app.enqueue(vehicoule.Recording { id: 1 })
-    let b = app.enqueue(vehicoule.Recording { id: 2 })
+    let a = app.enqueue(vehicoule.Recording { id: 1 })?
+    let b = app.enqueue(vehicoule.Recording { id: 2 })?
     let .Some(first) = app.play_music(a) else { fail NotFound {} }
     let _ = app.position(first.load, 500)
     assert app.pause(first.load)
@@ -141,4 +141,27 @@ test "only the selected music occurrence resumes after a pause" {
     let _ = app.position(other.load, 250)
     let .Some(restarted) = app.play_music(a) else { fail NotFound {} }
     assert restarted.position_ms == 0 && restarted.load != resumed.load
+}
+
+test "post-seek samples require the latest confirmed request even after a backward seek" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let entry = model.enqueue(vehicoule.Recording { id: 12 })?
+    let .Some(play) = model.play_music(entry) else { fail NotFound {} }
+    let .Some(a) = model.seek(play.load, 800) else { fail NotFound {} }
+    assert model.finish_seek(a, .Some(800))
+    assert model.position(play.load, 10) == .None
+    assert model.position_after_seek(a, 810) == .Position(play.load)
+    let .Some(b) = model.seek(play.load, 40) else { fail NotFound {} }
+    assert model.position_after_seek(a, 820) == .None
+    assert model.finish_seek(b, .Some(40))
+    assert model.position_after_seek(a, 830) == .None
+    assert model.position(play.load, 840) == .None
+    let .Some(c) = model.seek(play.load, 90) else { fail NotFound {} }
+    assert model.finish_seek(c, .None)
+    assert model.position_after_seek(c, 91) == .None
+    assert model.position_after_seek(b, 45) == .Position(play.load)
+    let .Some(next) = model.play_music(entry) else { fail NotFound {} }
+    assert next.position_ms == 45
+    assert model.position_after_seek(b, 50) == .None
+    assert model.position(next.load, 55) == .Position(next.load)
 }

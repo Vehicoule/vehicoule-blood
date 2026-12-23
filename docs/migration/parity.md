@@ -14,3 +14,8 @@ The [audit notes](inventory.md) describe the starting revisions. Recommendations
 | Use Flutter | [Dart smoke test](flutter-bridge.md) passes synchronously. | Bridge must deliver asynchronous changes on the correct thread and discard callbacks after close. |
 | Replace a provider | Signed Wasm guests exist in the sibling checkout. | Host must exercise version negotiation, capabilities, cancellation, update failure and offline recovery against fixtures. |
 | Restore a large collection | Current checkpoint rewrites full JSON. | Storage must measure restart, memory and mutation cost on 10,000 mixed items and cover upgrades. |
+| Queue after restore | [Near-limit regression](../../core/session_invalid_tests.blood) verifies repeated failures preserve both orders and a decodable snapshot. | Host must issue fresh session IDs and handle QueueExhausted explicitly. |
+| Seek under delayed delivery | [Backend tests](../../app/backend_tests.blood) distinguish the latest confirmed seek, including backward jumps and rejected requests. | Decoder must tag at capture time and enforce cancellation deadlines. |
+| Watch an alternate cut | [Media test](../../app/media_tests.blood) exercises explicit resume and independent positions. | Core must model series, seasons, episodes, tracks and completion. |
+| Read while listening | Application actions retain passage and fixed-page progress independently across restart. | Add named bookmarks and verify locations against real reflow and fixed-page readers. |
+| Find lyrics | The existing guests support lyrics requests. | Distinguish unavailable from failure across the adapter. Preserve timing, language and stale-load protection. |

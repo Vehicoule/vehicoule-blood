@@ -1,0 +1,21 @@
+namespace app
+
+pub fn Application.passage(app: Application, edition: vehicoule.Edition) -> Option<vehicoule.Passage> {
+    app.sessions.reading.passage(edition)
+}
+
+pub fn Application.mark_passage(mut app: Application, edition: vehicoule.Edition, passage: vehicoule.Passage) -> Change {
+    if app.passage(edition) == .Some(passage) { return .None }
+    app.sessions.reading.mark_passage(edition, passage)
+    .PassageChanged(edition)
+}
+
+pub fn Application.page(app: Application, layout: vehicoule.Layout) -> Option<u64> {
+    app.sessions.reading.page(layout)
+}
+
+pub fn Application.mark_page(mut app: Application, layout: vehicoule.Layout, page: u64) -> Change {
+    if app.page(layout) == .Some(page) { return .None }
+    app.sessions.reading.mark_page(layout, page)
+    .PageChanged(layout)
+}

@@ -15,7 +15,7 @@ priv struct MusicLibrary {
     coast: ui.ImageId
 }
 
-priv fn music_fixture(light: bool, french: bool, cover: ui.ImageId, coast: ui.ImageId) -> MusicLibrary fails { vehicoule.SourceConflict } {
+priv fn music_fixture(light: bool, french: bool, cover: ui.ImageId, coast: ui.ImageId) -> MusicLibrary fails { vehicoule.SourceConflict, vehicoule.QueueExhausted } {
     let playlist = vehicoule.Playlist { id: 1 }
     let lib = vehicoule.Library.new()
     let catalog = vehicoule.Catalog.new()
@@ -36,7 +36,7 @@ priv fn music_fixture(light: bool, french: bool, cover: ui.ImageId, coast: ui.Im
         if i != 2 { catalog.link(.Track(song), .Stream { provider, entry: i + 1 })? }
     }
     let current = vehicoule.Recording { id: 1 }
-    let entry = model.enqueue(current)
+    let entry = model.enqueue(current)?
     let _ = model.play_music(entry)
     let _ = model.set_favorite(.Track(current), true)
     MusicLibrary { model: move model, catalog: move catalog, playlist, light, french, cover, coast }

@@ -27,7 +27,7 @@ priv fn compact_text(w: ui.Scene<MusicAction>, id: ui.Id) -> str {
 }
 
 /// Opens the library at the compact viewport in the given theme and locale, then steps once.
-priv fn compact_open(light: bool, french: bool) -> (ui.Scene<MusicAction>, MusicLibrary, ui.FakeShell) fails { vehicoule.SourceConflict } {
+priv fn compact_open(light: bool, french: bool) -> (ui.Scene<MusicAction>, MusicLibrary, ui.FakeShell) fails { vehicoule.SourceConflict, vehicoule.QueueExhausted } {
     let image = ui.ImageId { raw: 1 }
     let s = music_fixture(light, french, image, image)?
     let sh = ui.FakeShell {}

@@ -3,16 +3,16 @@ namespace vehicoule
 test "a persisted session restores all media paused with fresh callback identities" {
     let s = Sessions.new(7)
     let song = Recording { id: 8 }
-    let first = s.enqueue(song)
-    let second = s.enqueue(song)
-    let third = s.enqueue(Recording { id: 9 })
+    let first = s.enqueue(song)?
+    let second = s.enqueue(song)?
+    let third = s.enqueue(Recording { id: 9 })?
     let .Some(music) = s.play_music(second) else { fail NotFound {} }
     assert s.position(music.load, 4321)
     assert s.set_shuffle(true, 57)
     assert s.remove_entry(third)
     assert s.set_repeat(.All)
     let cut = Cut { id: 4 }
-    let video = s.play_video(cut)
+    let .Some(video) = s.play_video(cut) else { fail NotFound {} }
     assert s.position(video.load, 789)
     let layout = Layout { edition: Edition { id: 9 }, id: 123 }
     let point = Passage { section: 4, offset: 52 }
@@ -39,8 +39,8 @@ test "a persisted session restores all media paused with fresh callback identiti
 
 test "session decoder rejects invalid version, selection and permutation" {
     let s = Sessions.new(1)
-    let a = s.enqueue(Recording { id: 5 })
-    let _ = s.enqueue(Recording { id: 6 })
+    let a = s.enqueue(Recording { id: 5 })?
+    let _ = s.enqueue(Recording { id: 6 })?
     let _ = s.play_music(a)
     let _ = s.set_shuffle(true, 1)
     let data = s.encode()

@@ -1,0 +1,40 @@
+namespace app
+
+test "reading coexists with music and video restores independently by cut" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let entry = model.enqueue(vehicoule.Recording { id: 5 })?
+    let .Some(music) = model.play_music(entry) else { fail NotFound {} }
+    assert model.position(music.load, 450) == .Position(music.load)
+    let edition = vehicoule.Edition { id: 6 }
+    let point = vehicoule.Passage { section: 2, offset: 75 }
+    let layout = vehicoule.Layout { edition, id: 7 }
+    assert model.mark_passage(edition, point) == .PassageChanged(edition)
+    assert model.mark_passage(edition, point) == .None
+    assert model.mark_page(layout, 12) == .PageChanged(layout)
+    assert model.mark_page(layout, 12) == .None
+    assert model.passage(vehicoule.Edition { id: 8 }).is_none()
+    assert model.page(vehicoule.Layout { edition, id: 8 }).is_none()
+    let .Some(request) = model.seek(music.load, 900) else { fail NotFound {} }
+    let cut = vehicoule.Cut { id: 4 }
+    let .Some(video) = model.play_video(cut) else { fail NotFound {} }
+    assert model.pending_seek().is_none()
+    assert !model.finish_seek(request, .Some(899))
+    assert model.ended(music.load) == .Ignored
+    assert model.playing_item() == .Some(.Video(cut))
+    assert model.position(video.load, 1200) == .Position(video.load)
+    let saved = model.sessions_view().encode()
+    let restored = Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(saved, 2)?)
+    assert restored.active().is_none()
+    assert restored.page(layout) == .Some(12)
+    assert restored.passage(edition) == .Some(point)
+    assert restored.video_ms(cut) == .Some(1200)
+    let .Some(other) = restored.play_video(vehicoule.Cut { id: 5 }) else { fail NotFound {} }
+    assert other.position_ms == 0
+    let .Some(resumed) = restored.play_video(cut) else { fail NotFound {} }
+    assert resumed.position_ms == 1200
+    assert restored.ended(resumed.load) == .Stopped
+    assert restored.active().is_none()
+    let .Some(selected) = restored.selected() else { fail NotFound {} }
+    let .Some(back) = restored.play_music(selected) else { fail NotFound {} }
+    assert back.position_ms == 450
+}
