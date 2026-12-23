@@ -1,0 +1,188 @@
+namespace rendercheck
+
+/// Compact viewport: short enough that the five-track list overflows the scroll area,
+/// forcing scrolling while the header, mini-player and nav bar stay on screen.
+priv const COMPACT_W: f32 = 412.0
+priv const COMPACT_H: f32 = 480.0
+/// Minimum hit-target sizes: the favorite toggle is a 56 pt square (docs/CONTROLS.md),
+/// the transport button is fixed at 70 x 48 in the scene.
+priv const COMPACT_FAV_PT: f32 = 56.0
+priv const COMPACT_TRANSPORT_W: f32 = 70.0
+priv const COMPACT_TRANSPORT_H: f32 = 48.0
+
+/// Row keys are `track-<entry serial>`: the fixture appends recordings [1, 2, 3, 1, 4],
+/// so serials 1..5 map to Solstice, Les lumières, Sillage, Solstice (again), Cobalt.
+priv const COMPACT_ROWS: [str; 5] = ["track-1", "track-2", "track-3", "track-4", "track-5"]
+
+/// The UTF-8 text a node declared this frame, or "" when absent or not a text node.
+priv fn compact_text(w: ui.Scene<MusicAction>, id: ui.Id) -> str {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return "" }
+    let i = ix.to_u64()
+    if i >= w.slab.v.decl.text_at.len() || i >= w.slab.v.decl.text_len.len() { return "" }
+    let at = w.slab.v.decl.text_at[i].to_u64()
+    let len = w.slab.v.decl.text_len[i].to_u64()
+    let bytes = w.slab.v.decl.bytes.view_of()
+    if at + len > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes[at..at + len]) catch { std.Malformed { .. } => "<invalid UTF-8>" }
+}
+
+/// Opens the library at the compact viewport in the given theme and locale, then steps once.
+priv fn compact_open(light: bool, french: bool) -> (ui.Scene<MusicAction>, MusicLibrary, ui.FakeShell) fails { vehicoule.SourceConflict } {
+    let image = ui.ImageId { raw: 1 }
+    let s = music_fixture(light, french, image, image)?
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<MusicAction>(128, COMPACT_W, COMPACT_H)
+    w.prefer(.Instant)
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+    (w, s, sh)
+}
+
+/// Sends a vertical wheel scroll at the center of the scroll viewport, then steps.
+priv fn compact_wheel(mut w: ui.Scene<MusicAction>, mut s: MusicLibrary, mut sh: ui.FakeShell, dy: f32) {
+    let scroll_id = ui.key("music").child("scroll")
+    let .Some(r) = w.rect_of(scroll_id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input(mut s, ui.Input.Wheel { x, y, dy })
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+}
+
+test "compact library scrolls the track list at short height in both languages and themes" {
+    for light in [false, true] {
+        for french in [false, true] {
+            let (w, s, sh) = compact_open(light, french)?
+            let root = ui.key("music")
+            let scroll_id = root.child("scroll")
+            let rows = scroll_id.child("tracks")
+            let last = rows.child("track-5")
+
+            assert w.scroll_of(scroll_id) == 0.0
+            let .Some(before) = w.rect_of(last) else { assert false; return }
+
+            // Scroll down: the offset grows and the last row moves up.
+            compact_wheel(mut w, mut s, mut sh, 240.0)
+            let off = w.scroll_of(scroll_id)
+            assert off > 0.0
+            let .Some(after) = w.rect_of(last) else { assert false; return }
+            assert after.y < before.y
+
+            // Scroll back to the top: the offset returns to zero.
+            compact_wheel(mut w, mut s, mut sh, -480.0)
+            assert w.scroll_of(scroll_id) == 0.0
+        }
+    }
+}
+
+test "compact library hit targets keep their minimum sizes in both languages and themes" {
+    for light in [false, true] {
+        for french in [false, true] {
+            let (w, s, sh) = compact_open(light, french)?
+            let root = ui.key("music")
+            let rows = root.child("scroll").child("tracks")
+
+            // Every track row's favorite button is at least 56 x 56 pt.
+            for key in COMPACT_ROWS {
+                let fav = music_fav(rows.child(key))
+                let .Some(r) = w.rect_of(fav) else { assert false; return }
+                assert r.w >= COMPACT_FAV_PT && r.h >= COMPACT_FAV_PT
+            }
+
+            // The mini-player's favorite and transport buttons keep their sizes.
+            let player_fav = music_fav(root.child("player"))
+            let .Some(pf) = w.rect_of(player_fav) else { assert false; return }
+            assert pf.w >= COMPACT_FAV_PT && pf.h >= COMPACT_FAV_PT
+
+            let transport = root.child("player").child("transport")
+            let .Some(tr) = w.rect_of(transport) else { assert false; return }
+            assert tr.w >= COMPACT_TRANSPORT_W && tr.h >= COMPACT_TRANSPORT_H
+        }
+    }
+}
+
+test "compact library mini-player stays fixed at the bottom while scrolling" {
+    for light in [false, true] {
+        for french in [false, true] {
+            let (w, s, sh) = compact_open(light, french)?
+            let root = ui.key("music")
+            let player = root.child("player")
+            let scroll_id = root.child("scroll")
+
+            let .Some(before) = w.rect_of(player) else { assert false; return }
+
+            compact_wheel(mut w, mut s, mut sh, 240.0)
+            assert w.scroll_of(scroll_id) > 0.0
+
+            // The player does not move with the scroll offset and stays inside the viewport.
+            let .Some(after) = w.rect_of(player) else { assert false; return }
+            assert after.y == before.y && after.h == before.h
+            assert after.y + after.h <= COMPACT_H
+        }
+    }
+}
+
+test "compact library falls back to note glyph and localized unavailable label" {
+    for light in [false, true] {
+        for french in [false, true] {
+            let (w, s, sh) = compact_open(light, french)?
+            let root = ui.key("music")
+            let rows = root.child("scroll").child("tracks")
+
+            // Track 3 (Sillage, serial 3) has no artwork and no source: note glyph + unavailable label.
+            let sillage = rows.child("track-3")
+            let note = sillage.child("art").child("missing").child("note")
+            assert compact_text(w, note) == "♪"
+
+            let status = sillage.child("meta").child("status")
+            let expected = if french { "Indisponible" } else { "Unavailable" }
+            assert compact_text(w, status) == expected
+
+            // Track 5 (Cobalt, serial 5) has no artwork but is available: note glyph, no status label.
+            let cobalt = rows.child("track-5")
+            let note5 = cobalt.child("art").child("missing").child("note")
+            assert compact_text(w, note5) == "♪"
+            assert w.rect_of(cobalt.child("meta").child("status")) is .None
+
+            // Track 1 (Solstice, serial 1) has artwork: no note fallback.
+            let solstice = rows.child("track-1")
+            assert w.rect_of(solstice.child("art").child("missing")) is .None
+
+            // The favorite button keeps its localized accessibility label (zero-size visual font).
+            let fav = music_fav(solstice)
+            let say = w.a11y.speak(fav)
+            if french {
+                assert say == "Retirer des favoris, button, selected"
+            } else {
+                assert say == "Remove from favorites, button, selected"
+            }
+        }
+    }
+}
+
+test "the fixed player receives taps above a clipped row after scrolling" {
+    for light in [false, true] {
+        for french in [false, true] {
+            let (w, s, sh) = compact_open(light, french)?
+            let root = ui.key("music")
+            let scroll = root.child("scroll")
+            let player = root.child("player")
+            let button = player.child("transport")
+            let last = music_fav(scroll.child("tracks").child("track-5"))
+            let .Some(target) = w.rect_of(button) else { fail NotFound {} }
+            let .Some(start) = w.rect_of(last) else { fail NotFound {} }
+            let x = target.x + target.w * 0.5
+            let y = target.y + target.h * 0.5
+            compact_wheel(mut w, mut s, mut sh, start.y + start.h * 0.5 - y)
+            let .Some(behind) = w.rect_of(last) else { fail NotFound {} }
+            assert w.scroll_of(scroll) > 0.0
+            assert behind.x <= x && x < behind.x + behind.w
+            assert behind.y <= y && y < behind.y + behind.h
+            let cobalt: vehicoule.Item = .Track(vehicoule.Recording { id: 4 })
+            assert !s.model.is_favorite(cobalt) && s.model.active().is_some()
+            music_click(mut w, mut s, mut sh, button)
+            assert s.model.active().is_none() && !s.model.is_favorite(cobalt)
+            compact_wheel(mut w, mut s, mut sh, 480.0)
+            music_click(mut w, mut s, mut sh, last)
+            assert s.model.is_favorite(cobalt) && s.model.active().is_none()
+        }
+    }
+}
