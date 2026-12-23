@@ -1,0 +1,19 @@
+[package]
+name = "provider-host-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vehicoule-plugins-host = { path = "../../../../vehicoule/crates/vehicoule-plugins-host" }
+vehicoule-contract = { path = "../../../../vehicoule-plugins/crates/vehicoule-contract", features = ["host"] }
+vehicoule-trust = { path = "../../../../vehicoule-plugins/crates/vehicoule-trust" }
+vehicoule-egress = { path = "../../../../vehicoule/crates/vehicoule-egress" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = "0.3"

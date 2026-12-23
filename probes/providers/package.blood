@@ -1,0 +1,9 @@
+Package {
+    name: "providerprobe"
+    entry: "providerprobe.main"
+    deps: [Dep { name: "vehicoule" }, Dep { name: "app" }]
+    ffi: Ffi {
+        symbols: ["read_fixture"]
+        common: Link { c_sources: ["fixture.c"] }
+    }
+}

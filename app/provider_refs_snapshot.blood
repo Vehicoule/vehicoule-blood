@@ -1,0 +1,127 @@
+namespace app
+
+/// Maximum UTF-8 byte length of a version 1 ProviderRefs snapshot.
+pub const MAX_PROVIDER_REFS_SNAPSHOT_BYTES: u64 = 1048576
+/// Maximum provider and media assignment rows in one snapshot.
+pub const MAX_PROVIDER_REFS_SNAPSHOT_ROWS: u64 = 4096
+/// Maximum UTF-8 byte length of one opaque plugin or media ID.
+pub const MAX_PROVIDER_REF_ID_BYTES: u64 = 1024
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotProviderRef {
+    plugin: str
+    provider: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMediaRef {
+    plugin: str
+    media: str
+    entry: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProviderRefsSnapshot {
+    version: u64
+    providers: Vec<SnapshotProviderRef>
+    media: Vec<SnapshotMediaRef>
+}
+
+@derive(Copy)
+pub struct InvalidProviderRefsSnapshot {}
+
+priv fn provider_ref_id_valid(id: str) -> bool {
+    id.len() <= MAX_PROVIDER_REF_ID_BYTES
+}
+
+/// Encode all explicit bindings in canonical row order. Opaque IDs are kept
+/// as exact strings; no numeric, case or whitespace normalization is applied.
+pub fn ProviderRefs.encode(refs: ProviderRefs) -> str fails { InvalidProviderRefsSnapshot } {
+    if refs.plugins.len() > MAX_PROVIDER_REFS_SNAPSHOT_ROWS || refs.media.len() > MAX_PROVIDER_REFS_SNAPSHOT_ROWS {
+        fail InvalidProviderRefsSnapshot {}
+    }
+
+    let providers: Vec<SnapshotProviderRef> = []
+    for plugin in refs.plugins.keys_view() {
+        if !provider_ref_id_valid(plugin) { fail InvalidProviderRefsSnapshot {} }
+        let .Some(provider) = refs.plugins.lookup(plugin) else { fail InvalidProviderRefsSnapshot {} }
+        providers.push(SnapshotProviderRef { plugin: plugin.clone(), provider: provider.id })
+    }
+
+    let media: Vec<SnapshotMediaRef> = []
+    for key in refs.media.keys_view() {
+        if !provider_ref_id_valid(key.plugin) || !provider_ref_id_valid(key.media) {
+            fail InvalidProviderRefsSnapshot {}
+        }
+        let .Some(entry) = refs.media.lookup(key) else { fail InvalidProviderRefsSnapshot {} }
+        media.push(SnapshotMediaRef {
+            plugin: key.plugin.clone(),
+            media: key.media.clone(),
+            entry
+        })
+    }
+
+    providers.sort_by { a, b => a.plugin.cmp(b.plugin) }
+    media.sort_by { a, b =>
+        match a.plugin.cmp(b.plugin) {
+            .Equal => a.media.cmp(b.media)
+            other => other
+        }
+    }
+    let data = std.json.encode(ProviderRefsSnapshot {
+        version: 1,
+        providers: move providers,
+        media: move media
+    })
+    if data.len() > MAX_PROVIDER_REFS_SNAPSHOT_BYTES { fail InvalidProviderRefsSnapshot {} }
+    data
+}
+
+/// Decode a version 1 snapshot without I/O. Rejects malformed or unknown
+/// fields, duplicate keys, excess bounds, and duplicate or conflicting
+/// assignments in either direction. Accepted row order is canonicalized by
+/// the next encode.
+pub fn ProviderRefs.decode(data: str) -> ProviderRefs fails { InvalidProviderRefsSnapshot } {
+    if data.len() > MAX_PROVIDER_REFS_SNAPSHOT_BYTES { fail InvalidProviderRefsSnapshot {} }
+    let snap: ProviderRefsSnapshot = std.json.decode(data) catch {
+        std.json.Bad { .. } => fail InvalidProviderRefsSnapshot {}
+    }
+    if snap.version != 1 ||
+       snap.providers.len() > MAX_PROVIDER_REFS_SNAPSHOT_ROWS ||
+       snap.media.len() > MAX_PROVIDER_REFS_SNAPSHOT_ROWS {
+        fail InvalidProviderRefsSnapshot {}
+    }
+
+    let refs = ProviderRefs.new()
+    for row in snap.providers {
+        let plugin = row.plugin.clone()
+        if !provider_ref_id_valid(plugin) { fail InvalidProviderRefsSnapshot {} }
+        let provider = vehicoule.Provider { id: row.provider }
+        // Unlike a repeated public bind, a repeated snapshot row is invalid.
+        if refs.provider_for(plugin).is_some() || refs.plugin_for(provider).is_some() {
+            fail InvalidProviderRefsSnapshot {}
+        }
+        refs.bind_provider(move plugin, provider) catch {
+            _ => fail InvalidProviderRefsSnapshot {}
+        }
+    }
+
+    for row in snap.media {
+        let plugin = row.plugin.clone()
+        let media = row.media.clone()
+        let entry = row.entry
+        if !provider_ref_id_valid(plugin) || !provider_ref_id_valid(media) {
+            fail InvalidProviderRefsSnapshot {}
+        }
+        if refs.entry_for(plugin, media).is_some() || refs.media_for(plugin, entry).is_some() {
+            fail InvalidProviderRefsSnapshot {}
+        }
+        refs.bind_media(move plugin, move media, entry) catch {
+            _ => fail InvalidProviderRefsSnapshot {}
+        }
+    }
+    move refs
+}

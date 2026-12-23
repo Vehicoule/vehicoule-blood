@@ -1,0 +1,38 @@
+namespace providerprobe
+
+extern service Fixture {
+    fn lyrics(mut out: [u8]) -> i64 = "read_fixture"
+}
+
+pub fn main() -> u8 {
+    provide { Fixture, std.mem.Arena } {
+        let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+        let song = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 1 }
+        let .Some(active) = model.play_music(song) else { return 2 }
+        let catalog = vehicoule.Catalog.for_host()
+        let provider = vehicoule.Provider { id: 1 }
+        let c = app.LyricsCoordinator.new()
+        if model.plan_lyrics(mut c, catalog, [provider]) is .Some(.Fetch { .. }) { return 3 }
+        catalog.configure(provider, vehicoule.ProviderAccess { lyrics: true }, true)
+        let .Some(.Fetch { request, .. }) = model.plan_lyrics(mut c, catalog, [provider]) else { return 4 }
+
+        let short = std.slice.new<u8>(8, 0xCD)
+        if Fixture.lyrics(mut short) != -2 { return 5 }
+        for byte in short { if byte != 0xCD { return 6 } }
+        let out = std.slice.new<u8>(1048576, 0)
+        let n = Fixture.lyrics(mut out)
+        if n <= 0 || n.to_u64() > out.len() { return 7 }
+        let text = std.bytes.to_str(out[0..n.to_u64()]) catch { std.Malformed { .. } => return 8 }
+        let reply = model.receive_provider_lyrics(mut c, request, provider, text) catch { std.json.Bad { .. } => return 9 }
+        let .Applied { load, .. } = reply else { return 10 }
+        if load != active.load || c.current().is_some() { return 11 }
+        let .Some(timeline) = model.lyrics() else { return 12 }
+        if timeline.lines().len() < 2 { return 13 }
+
+        let .Some(.Fetch { request: late, .. }) = model.plan_lyrics(mut c, catalog, [provider]) else { return 14 }
+        if model.play_music(song).is_none() { return 15 }
+        let stale = model.receive_provider_lyrics(mut c, late, provider, text) catch { std.json.Bad { .. } => return 16 }
+        if stale != .Ignored || model.lyrics().is_some() { return 17 }
+    }
+    0
+}
