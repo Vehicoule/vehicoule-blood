@@ -1,0 +1,137 @@
+namespace app
+
+// Explicit user navigation through the ordered episode catalogue. Natural
+// video ends remain a separate transport concern and never call these actions.
+
+/// The result of an explicit next/previous episode action or cut selection.
+/// SelectCut never chooses a cut on the user's behalf. NoCuts describes a
+/// known target without playable cuts; None means the action does not apply
+/// to the current playback or playback could not start.
+@derive(Eq)
+pub enum EpisodeNavigation {
+    Playing { playback: vehicoule.Playback }
+    SelectCut { load: vehicoule.Load, episode: vehicoule.Episode, cuts: Vec<vehicoule.Cut> }
+    NoCuts { episode: vehicoule.Episode }
+    None
+    Stale
+    Boundary
+}
+
+@derive(Copy, Eq)
+priv enum EpisodeContext {
+    Ready { episode: vehicoule.Episode }
+    None
+    Stale
+}
+
+@derive(Copy, Eq)
+priv enum EpisodeTarget {
+    Found { episode: vehicoule.Episode }
+    Boundary
+    Stale
+}
+
+/// Resolve the active episode only for the load and ownership currently
+/// supplied by the host. A removed cut is stale; music and films are not
+/// episode navigation contexts.
+priv fn episode_context(app: Application, catalog: vehicoule.VideoCatalog, load: vehicoule.Load) -> EpisodeContext {
+    let .Some(current) = app.active() else { return .Stale }
+    if current.load != load { return .Stale }
+    let cut = match current.playing {
+        .Music { .. } => return .None,
+        .Video(cut) => cut
+    }
+    let .Some(owner) = catalog.cut_owner(cut) else { return .Stale }
+    match owner {
+        .Episode(episode) => .Ready { episode },
+        .Film { .. } => .None
+    }
+}
+
+/// Find the adjacent episode in season attachment order and episode list
+/// order. Empty or not-yet-supplied seasons are traversed, while a missing
+/// current episode indicates a stale catalogue view.
+priv fn episode_target(catalog: vehicoule.VideoCatalog, current: vehicoule.Episode, forward: bool) -> EpisodeTarget {
+    let .Some(season) = catalog.episode_season(current) else { return .Stale }
+    let .Some(series) = catalog.season_series(season) else { return .Stale }
+    let .Some(seasons) = catalog.seasons(series) else { return .Stale }
+    let found = false
+    let previous: Option<vehicoule.Episode> = .None
+    for season in seasons {
+        let .Some(episodes) = catalog.episodes(season) else { continue }
+        for episode in episodes {
+            if forward {
+                if found { return .Found { episode } }
+                if episode == current { found = true }
+            } else {
+                if episode == current {
+                    found = true
+                    let .Some(target) = previous else { return .Boundary }
+                    return .Found { episode: target }
+                }
+                previous = .Some(episode)
+            }
+        }
+    }
+    if found { .Boundary } else { .Stale }
+}
+
+priv fn navigate_episode(mut app: Application, catalog: vehicoule.VideoCatalog, load: vehicoule.Load, forward: bool) -> EpisodeNavigation {
+    let current = match episode_context(app, catalog, load) {
+        .Ready { episode } => episode,
+        .None => return .None,
+        .Stale => return .Stale
+    }
+    let target = match episode_target(catalog, current, forward) {
+        .Found { episode } => episode,
+        .Boundary => return .Boundary,
+        .Stale => return .Stale
+    }
+    let .Some(cuts) = catalog.episode_cuts(target) else { return .NoCuts { episode: target } }
+    if cuts.len() == 0 { return .NoCuts { episode: target } }
+    if cuts.len() > 1 {
+        let choices: Vec<vehicoule.Cut> = []
+        for cut in cuts { choices.push(cut) }
+        return .SelectCut { load, episode: target, cuts: choices }
+    }
+    let cut = cuts[0]
+    if catalog.cut_owner(cut) != .Some(.Episode(target)) { return .Stale }
+    let .Some(playback) = app.play_catalog_video(catalog, .Episode(target), cut) else { return .None }
+    .Playing { playback }
+}
+
+/// Play the next episode, or return the cuts requiring an explicit choice.
+/// This is a user action; it does not install or perform autoplay.
+pub fn Application.next_episode(mut app: Application, catalog: vehicoule.VideoCatalog, load: vehicoule.Load) -> EpisodeNavigation {
+    navigate_episode(mut app, catalog, load, true)
+}
+
+/// Play the previous episode, or return the cuts requiring an explicit choice.
+/// This is a user action; it does not install or perform autoplay.
+pub fn Application.previous_episode(mut app: Application, catalog: vehicoule.VideoCatalog, load: vehicoule.Load) -> EpisodeNavigation {
+    navigate_episode(mut app, catalog, load, false)
+}
+
+/// Apply an explicit cut choice only while the originating load and current
+/// episode ownership are still valid. The target cut must still belong to the
+/// supplied episode; playback and resume go through play_catalog_video.
+pub fn Application.select_episode_cut(mut app: Application, catalog: vehicoule.VideoCatalog, load: vehicoule.Load, episode: vehicoule.Episode, cut: vehicoule.Cut) -> EpisodeNavigation {
+    let current = match episode_context(app, catalog, load) {
+        .Ready { episode } => episode,
+        .None => return .None,
+        .Stale => return .Stale
+    }
+    let expected = EpisodeTarget.Found { episode }
+    if episode_target(catalog, current, true) != expected &&
+       episode_target(catalog, current, false) != expected { return .Stale }
+    let .Some(cuts) = catalog.episode_cuts(episode) else { return .NoCuts { episode } }
+    if cuts.len() == 0 { return .NoCuts { episode } }
+    if catalog.cut_owner(cut) != .Some(.Episode(episode)) { return .Stale }
+    let found = false
+    for candidate in cuts {
+        if candidate == cut { found = true }
+    }
+    if !found { return .Stale }
+    let .Some(playback) = app.play_catalog_video(catalog, .Episode(episode), cut) else { return .None }
+    .Playing { playback }
+}

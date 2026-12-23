@@ -29,6 +29,8 @@ pub struct SearchResult {
 }
 
 priv struct ActiveSearch {
+    priv filter: SearchMediaFilter = .Any
+    priv allowed: Map<vehicoule.Provider, SearchCapabilities> = Map.new()
     priv request: SearchRequest
     priv providers: Vec<vehicoule.Provider>
     priv results: Map<vehicoule.Provider, Vec<vehicoule.Item>>
@@ -95,11 +97,21 @@ priv fn search_can_answer(coordinator: SearchCoordinator, request: SearchRequest
 }
 
 /// Keep at most limit distinct canonical items from one provider, in callback order.
-priv fn search_bounded_items(items: [vehicoule.Item], limit: u64) -> Vec<vehicoule.Item> {
+priv fn search_bounded_items(items: [vehicoule.Item], limit: u64, filter: SearchMediaFilter, allowed: Option<SearchCapabilities>) -> Vec<vehicoule.Item> {
     let bounded: Vec<vehicoule.Item> = Vec.new()
     let seen: Set<vehicoule.Item> = Set.new()
     for item in items {
         if bounded.len() >= limit { break }
+        if allowed is .Some(caps) {
+            let kind: SearchMediaFilter = match item {
+                .Track(_) => .Track
+                .Album(_) => .Album
+                .Video(_) => .Video
+                .Book(_) => .Book
+            }
+            if filter != .Any && kind != filter { continue }
+            if !search_supports(caps, kind) { continue }
+        }
         if seen.insert(item) { bounded.push(item) }
     }
     bounded
@@ -108,7 +120,7 @@ priv fn search_bounded_items(items: [vehicoule.Item], limit: u64) -> Vec<vehicou
 /// Accept one successful callback. False means stale, cancelled, unknown or already settled.
 pub fn SearchCoordinator.succeed(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider, items: [vehicoule.Item]) -> bool {
     if !search_can_answer(coordinator, request, provider) { return false }
-    let bounded = search_bounded_items(items, coordinator.active.limit)
+    let bounded = search_bounded_items(items, coordinator.active.limit, coordinator.active.filter, coordinator.active.allowed.lookup(provider))
     coordinator.active.results.insert(provider, move bounded)
     coordinator.active.settled.insert(provider, .Succeeded)
     true

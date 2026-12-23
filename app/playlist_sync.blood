@@ -1,0 +1,8 @@
+namespace app
+
+/// The host maps local entry keys to stable portable identities and records
+/// the returned mapping in the new row order before accepting another edit.
+pub fn Application.sync_playlist(mut app: Application, playlist: vehicoule.Playlist, revision: vehicoule.PlaylistRevision, base: [vehicoule.Occurrence], bindings: Map<vehicoule.PlaylistEntry, vehicoule.OccurrenceId>, remote: [vehicoule.Occurrence]) -> vehicoule.PlaylistMerge {
+    if app.playlist_revision(playlist) != .Some(revision) { return .Conflict }
+    app.library.merge_rows(playlist, base, bindings, remote)
+}

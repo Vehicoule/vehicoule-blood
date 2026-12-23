@@ -1,0 +1,113 @@
+namespace app
+
+// Bounded paged reads over saved items and playlist occurrences, scoped to
+// the attached client. Pages walk borrowed slices in their stable order; a
+// page allocates only its own rows, capped by MAX_BROWSE_PAGE, and never
+// copies the full list. Playlist pages require the caller's revision to
+// match the current one, so a stale client, a stale revision, a missing
+// playlist and an empty list stay distinguishable.
+
+/// Why a client-scoped paged read was refused.
+@derive(Copy, Eq)
+pub enum PageRefusal {
+    /// The client token belongs to a retired generation or session.
+    StaleClient
+    /// The supplied playlist revision no longer matches the current one.
+    StaleRevision
+    /// The playlist does not exist in the library.
+    MissingPlaylist
+}
+
+/// One saved item row. favorite resolves through the library at read time.
+@derive(Copy, Eq)
+pub struct SavedRow {
+    pub item: vehicoule.Item
+    pub favorite: bool
+}
+
+/// One playlist occurrence row. A repeated recording stays distinct through
+/// its own entry serial.
+@derive(Copy, Eq)
+pub struct OccurrenceRow {
+    pub entry: vehicoule.PlaylistEntry
+    pub track: vehicoule.Recording
+}
+
+@derive(Eq)
+pub struct SavedPage {
+    pub revision: SavedRevision
+    pub rows: Vec<SavedRow>
+    pub total: u64
+    pub has_more: bool
+}
+
+@derive(Eq)
+pub struct OccurrencePage {
+    pub rows: Vec<OccurrenceRow>
+    pub total: u64
+    pub has_more: bool
+}
+
+/// The result of a saved-items page read.
+@derive(Eq)
+pub enum SavedPageResult {
+    Ready { page: SavedPage }
+    Refused { refusal: PageRefusal }
+}
+
+/// The result of a playlist occurrences page read.
+@derive(Eq)
+pub enum OccurrencePageResult {
+    Ready { page: OccurrencePage }
+    Refused { refusal: PageRefusal }
+}
+
+/// Page through saved items in their stable insertion order. Returns
+/// Refused.StaleClient when the client token is no longer attached. An
+/// empty library is Ready with zero rows.
+pub fn Application.saved_page(app: Application, client: Client, start: u64, limit: u64) -> SavedPageResult {
+    if !app.attached(client) { return .Refused(.StaleClient) }
+    let items = app.items()
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let rows: Vec<SavedRow> = Vec.new()
+    let i = start
+    while i < items.len() && rows.len() < cap {
+        let item = items[i]
+        rows.push(SavedRow { item, favorite: app.is_favorite(item) })
+        i += 1
+    }
+    .Ready(SavedPage { revision: SavedRevision { client, generation: app.saved_generation }, rows, total: items.len(), has_more: i < items.len() })
+}
+
+/// Page through one playlist's occurrences in their stable order. The
+/// caller's revision must match the current one; a stale client, a missing
+/// playlist and a stale revision each refuse with a distinct reason. An
+/// empty playlist is Ready with zero rows, distinct from all refusals.
+pub fn Application.occurrence_page(app: Application, client: Client, playlist: vehicoule.Playlist, revision: vehicoule.PlaylistRevision, start: u64, limit: u64) -> OccurrencePageResult {
+    if !app.attached(client) { return .Refused(.StaleClient) }
+    let .Some(current) = app.playlist_revision(playlist) else { return .Refused(.MissingPlaylist) }
+    if current != revision { return .Refused(.StaleRevision) }
+    let .Some(tracks) = app.tracks(playlist) else { return .Refused(.MissingPlaylist) }
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let rows: Vec<OccurrenceRow> = Vec.new()
+    let i = start
+    while i < tracks.len() && rows.len() < cap {
+        let row = tracks[i]
+        rows.push(OccurrenceRow { entry: row.entry, track: row.track })
+        i += 1
+    }
+    .Ready(OccurrencePage { rows, total: tracks.len(), has_more: i < tracks.len() })
+}
+
+@derive(Copy, Eq)
+pub struct SavedRevision {
+    priv client: Client
+    priv generation: u64
+}
+
+/// Continue a read without mixing rows from two different library states.
+pub fn Application.continue_saved_page(app: Application, revision: SavedRevision, start: u64, limit: u64) -> SavedPageResult {
+    if !app.attached(revision.client) { return .Refused(.StaleClient) }
+    if app.saved_generation != revision.generation { return .Refused(.StaleRevision) }
+    app.saved_page(revision.client, start, limit)
+}

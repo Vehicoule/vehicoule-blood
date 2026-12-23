@@ -1,0 +1,231 @@
+namespace vehicoule
+
+priv fn occ(replica: u64, serial: u64, recording: u64) -> Occurrence {
+    Occurrence { id: OccurrenceId { replica: replica, serial: serial }, recording: Recording { id: recording } }
+}
+
+priv fn assert_resolved(result: PlaylistMerge, expected: [Occurrence]) fails { NotFound } {
+    let .Resolved { occurrences } = result else { fail NotFound {} }
+    assert occurrences.len() == expected.len()
+    for i in 0..expected.len() {
+        assert occurrences[i] == expected[i]
+    }
+}
+
+test "empty base and empty sides resolve to empty" {
+    assert_resolved(merge_playlist([], [], []), [])?
+}
+
+test "unchanged on both sides resolves to base" {
+    let base = [occ(1, 1, 10), occ(1, 2, 20), occ(1, 3, 10)]
+    assert_resolved(merge_playlist(base, base, base), base)?
+}
+
+test "duplicate recordings are distinct occurrences and survive" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 10)
+    let base = [a, b]
+    assert_resolved(merge_playlist(base, base, base), [a, b])?
+    assert a.id != b.id
+    assert a.recording == b.recording
+}
+
+test "a unilateral append resolves to the appended side" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let base = [a]
+    let left = [a, b]
+    assert_resolved(merge_playlist(base, left, base), [a, b])?
+    assert_resolved(merge_playlist(base, base, left), [a, b])?
+}
+
+test "concurrent appends resolve in replica then serial order" {
+    let a = occ(1, 1, 10)
+    let base = [a]
+    let left_new = occ(2, 1, 20)
+    let right_new = occ(3, 1, 30)
+    let left = [a, left_new]
+    let right = [a, right_new]
+    assert_resolved(merge_playlist(base, left, right), [a, left_new, right_new])?
+    assert_resolved(merge_playlist(base, right, left), [a, left_new, right_new])?
+}
+
+test "concurrent appends from the same replica sort by serial" {
+    let a = occ(1, 1, 10)
+    let base = [a]
+    let low = occ(2, 1, 20)
+    let high = occ(2, 2, 30)
+    let left = [a, high]
+    let right = [a, low]
+    assert_resolved(merge_playlist(base, left, right), [a, low, high])?
+    assert_resolved(merge_playlist(base, right, left), [a, low, high])?
+}
+
+test "the same append on both sides with the same recording resolves once" {
+    let a = occ(1, 1, 10)
+    let shared = occ(2, 1, 20)
+    let base = [a]
+    let left = [a, shared]
+    let right = [a, shared]
+    assert_resolved(merge_playlist(base, left, right), [a, shared])?
+}
+
+test "the same occurrence ID with different recordings conflicts" {
+    let a = occ(1, 1, 10)
+    let base = [a]
+    let left = [a, occ(2, 1, 20)]
+    let right = [a, occ(2, 1, 99)]
+    assert merge_playlist(base, left, right) == .Conflict
+    assert merge_playlist(base, right, left) == .Conflict
+}
+
+test "a base occurrence whose recording changed on one side conflicts" {
+    let a = occ(1, 1, 10)
+    let changed = occ(1, 1, 99)
+    let base = [a]
+    assert merge_playlist(base, [changed], base) == .Conflict
+    assert merge_playlist(base, base, [changed]) == .Conflict
+}
+
+test "independent deletions on each side both apply" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [a, c]
+    let right = [a, b]
+    assert_resolved(merge_playlist(base, left, right), [a])?
+    assert_resolved(merge_playlist(base, right, left), [a])?
+}
+
+test "a unilateral deletion wins over an unchanged side" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let base = [a, b]
+    let left = [a]
+    assert_resolved(merge_playlist(base, left, base), [a])?
+    assert_resolved(merge_playlist(base, base, left), [a])?
+}
+
+test "both sides deleting the same row resolves to its absence" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let base = [a, b]
+    let left = [a]
+    let right = [a]
+    assert_resolved(merge_playlist(base, left, right), [a])?
+}
+
+test "delete vs move conflicts" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [a, c]
+    let right = [b, a, c]
+    assert merge_playlist(base, left, right) == .Conflict
+    assert merge_playlist(base, right, left) == .Conflict
+    let right2 = [a, c, b]
+    assert merge_playlist(base, left, right2) == .Conflict
+}
+
+test "delete vs move does not fire when the keeping side did not move the row" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let d = occ(1, 4, 40)
+    let base = [a, c, d, b]
+    let left = [a, c, d]
+    let right = [c, a, d, b]
+    // Left deletes b. Right swaps a and c but b stays at index 3 on both sides.
+    // The merge accepts left's deletion of b and right's reorder of a and c.
+    assert_resolved(merge_playlist(base, left, right), [c, a, d])?
+}
+
+test "a unilateral reorder resolves to the reordered side" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [c, a, b]
+    assert_resolved(merge_playlist(base, left, base), [c, a, b])?
+    assert_resolved(merge_playlist(base, base, left), [c, a, b])?
+}
+
+test "both sides reordering surviving rows differently conflicts" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [a, c, b]
+    let right = [b, a, c]
+    assert merge_playlist(base, left, right) == .Conflict
+    assert merge_playlist(base, right, left) == .Conflict
+}
+
+test "both sides reordering to the same order resolves" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [c, b, a]
+    let right = [c, b, a]
+    assert_resolved(merge_playlist(base, left, right), [c, b, a])?
+}
+
+test "duplicate occurrence IDs within one side are rejected" {
+    let a = occ(1, 1, 10)
+    let dup = occ(1, 1, 20)
+    assert merge_playlist([a, dup], [a], [a]) == .Conflict
+    assert merge_playlist([a], [a, dup], [a]) == .Conflict
+    assert merge_playlist([a], [a], [a, dup]) == .Conflict
+}
+
+test "merge_playlist is symmetric in left and right" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let c = occ(1, 3, 30)
+    let base = [a, b, c]
+    let left = [a, c, occ(2, 1, 40)]
+    let right = [b, a, c]
+    assert merge_playlist(base, left, right) == merge_playlist(base, right, left)
+}
+
+test "appends after independent deletions sort to the end" {
+    let a = occ(1, 1, 10)
+    let b = occ(1, 2, 20)
+    let base = [a, b]
+    let left = [a, occ(2, 1, 30)]
+    let right = [b, occ(3, 1, 40)]
+    assert_resolved(merge_playlist(base, left, right), [occ(2, 1, 30), occ(3, 1, 40)])?
+}
+
+test "a middle insertion never moves silently to the end" {
+    let a = occ(1, 1, 1)
+    let b = occ(1, 2, 2)
+    let added = occ(2, 1, 3)
+    assert merge_playlist([a, b], [a, added, b], [a, b]) == .Conflict
+    assert merge_playlist([a, b], [a, b], [a, added, b]) == .Conflict
+}
+
+test "a deleted occurrence with changed predecessors conflicts even at the same index" {
+    let a = occ(1, 1, 1)
+    let b = occ(1, 2, 2)
+    let c = occ(1, 3, 3)
+    assert merge_playlist([a, b, c], [c, b, a], [a, c]) == .Conflict
+}
+
+test "large playlists preserve occurrence identities across independent deletes" {
+    let base: Vec<Occurrence> = []
+    let left: Vec<Occurrence> = []
+    let right: Vec<Occurrence> = []
+    for i in 0..10000 {
+        let row = occ(1, i + 1, i % 8)
+        base.push(row)
+        if i % 2 == 0 { left.push(row) }
+        if i % 5 == 0 { right.push(row) }
+    }
+    let .Resolved { occurrences } = merge_playlist(base, left, right) else { fail NotFound {} }
+    assert occurrences.len() == 1000
+    for i in 0..occurrences.len() { assert occurrences[i] == base[i * 10] }
+}

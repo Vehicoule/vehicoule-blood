@@ -1,0 +1,68 @@
+namespace app
+
+// Headless book navigation uses the content bounds supplied in Books and the
+// independent reading slots in Sessions. The displayed location is a fence:
+// a view that has not observed the latest slot cannot move it.
+
+priv fn book_chapter_destination(app: Application, books: vehicoule.Books, edition: vehicoule.Edition, displayed: vehicoule.Passage, forward: bool) -> Option<vehicoule.Passage> {
+    if app.passage(edition) != .Some(displayed) { return .None }
+    if !books.valid_passage(edition, displayed) { return .None }
+    let .Some(rows) = books.chapters(edition) else { return .None }
+    for i in 0..rows.len() {
+        if rows[i].section != displayed.section { continue }
+        if forward {
+            if i + 1 >= rows.len() { return .None }
+            let target = vehicoule.Passage { section: rows[i + 1].section, offset: 0 }
+            if !books.valid_passage(edition, target) { return .None }
+            return .Some(target)
+        }
+        if i == 0 { return .None }
+        let target = vehicoule.Passage { section: rows[i - 1].section, offset: 0 }
+        if !books.valid_passage(edition, target) { return .None }
+        return .Some(target)
+    }
+    .None
+}
+
+/// Move to the next chapter in supplier order, starting at its first byte.
+/// Stale displays, unknown or empty bounds, and the last chapter are silent.
+pub fn Application.next_chapter(mut app: Application, books: vehicoule.Books, edition: vehicoule.Edition, displayed: vehicoule.Passage) -> Change {
+    let .Some(target) = book_chapter_destination(app, books, edition, displayed, true) else { return .None }
+    app.mark_passage(edition, target)
+}
+
+/// Move to the previous chapter in supplier order, starting at its first byte.
+/// Stale displays, unknown or empty bounds, and the first chapter are silent.
+pub fn Application.previous_chapter(mut app: Application, books: vehicoule.Books, edition: vehicoule.Edition, displayed: vehicoule.Passage) -> Change {
+    let .Some(target) = book_chapter_destination(app, books, edition, displayed, false) else { return .None }
+    app.mark_passage(edition, target)
+}
+
+priv fn book_page_destination(app: Application, books: vehicoule.Books, layout: vehicoule.Layout, displayed: u64, forward: bool) -> Option<u64> {
+    if app.page(layout) != .Some(displayed) { return .None }
+    if !books.valid_page(layout, displayed) { return .None }
+    if forward {
+        if displayed == std.u64.MAX { return .None }
+        let target = displayed + 1
+        if !books.valid_page(layout, target) { return .None }
+        return .Some(target)
+    }
+    if displayed == 0 { return .None }
+    let target = displayed - 1
+    if !books.valid_page(layout, target) { return .None }
+    .Some(target)
+}
+
+/// Advance one zero-based page in exactly this fixed layout.
+/// Stale displays, unknown or empty layouts, and the last page are silent.
+pub fn Application.next_page(mut app: Application, books: vehicoule.Books, layout: vehicoule.Layout, displayed: u64) -> Change {
+    let .Some(target) = book_page_destination(app, books, layout, displayed, true) else { return .None }
+    app.mark_page(layout, target)
+}
+
+/// Go back one zero-based page in exactly this fixed layout.
+/// Stale displays, unknown or empty layouts, and the first page are silent.
+pub fn Application.previous_page(mut app: Application, books: vehicoule.Books, layout: vehicoule.Layout, displayed: u64) -> Change {
+    let .Some(target) = book_page_destination(app, books, layout, displayed, false) else { return .None }
+    app.mark_page(layout, target)
+}

@@ -1,0 +1,159 @@
+namespace vehicoule
+
+// Conservative pure three-way merge of offline playlist occurrences.
+// No transport, no wall clock, no persisted schema. Two replicas edit a
+// common base; divergent edits conflict instead of picking a winner.
+//
+// Limits:
+// - Occurrence identity is (replica, serial); a replica must never reuse a
+//   serial within one playlist lifetime.
+// - The recording of an occurrence is immutable; any disagreement across
+//   sides conflicts.
+// - Occurrences appended on either side sort to the end by (replica, serial).
+//   Inserting a new occurrence between base rows is an ambiguous reordering.
+// - Both sides reordering the same surviving base rows differently conflicts.
+// - Deleting a row on one side while the other moves it conflicts.
+// - Duplicate occurrence IDs within one side are rejected as corrupt input.
+
+/// Portable occurrence identity, separate from the canonical Recording.
+/// The replica component scopes the serial so two devices minting serials
+/// independently never collide.
+@derive(Copy, Eq, Hash)
+pub struct OccurrenceId {
+    pub replica: u64
+    pub serial: u64
+}
+
+/// One occurrence of a recording in a playlist, with its portable identity.
+/// Duplicate recordings are distinct occurrences with distinct IDs.
+@derive(Copy, Eq)
+pub struct Occurrence {
+    pub id: OccurrenceId
+    pub recording: Recording
+}
+
+/// The conservative outcome of merging two offline edits against a common
+/// base. No clock, position order or device priority breaks a tie.
+@derive(Eq)
+pub enum PlaylistMerge {
+    /// The edits agree or only one side changed each occurrence.
+    /// `occurrences` is the resolved ordered list.
+    Resolved { occurrences: Vec<Occurrence> }
+    /// Identity conflict, delete vs move, ambiguous reordering, or corrupt
+    /// input. A person must resolve it.
+    Conflict
+}
+
+/// Index each side once and reject inconsistent identity before choosing order.
+priv fn index_occurrences(rows: [Occurrence], mut known: Map<OccurrenceId, Occurrence>) -> Option<Set<OccurrenceId>> {
+    let ids: Set<OccurrenceId> = Set.new()
+    for row in rows {
+        if !ids.insert(row.id) { return .None }
+        if known.lookup(row.id) is .Some(previous) {
+            if previous != row { return .None }
+        } else { known.insert(row.id, row) }
+    }
+    .Some(move ids)
+}
+
+/// Rank the retained base rows in their original order. A deleted row must
+/// still have the same predecessors on the other replica. Comparing only its
+/// absolute index misses exchanges across that row in opposite directions.
+priv fn compatible_order(base: [Occurrence], side: [Occurrence], kept: Set<OccurrenceId>, other: Set<OccurrenceId>) -> bool {
+    let ranks: Map<OccurrenceId, u64> = Map.new()
+    for row in base {
+        if kept.contains(row.id) {
+            let rank = ranks.len()
+            ranks.insert(row.id, rank)
+        }
+    }
+    let position = 0u64
+    let prefix_end = 0u64
+    let appended = false
+    for row in side {
+        let .Some(rank) = ranks.lookup(row.id) else {
+            appended = true
+            continue
+        }
+        if appended { return false }
+        if !other.contains(row.id) && (position != rank || prefix_end > rank) { return false }
+        if rank >= prefix_end { prefix_end = rank + 1 }
+        position += 1
+    }
+    true
+}
+
+/// IDs from `rows` that are also in `keep`, preserving `rows` order.
+priv fn filter_ids(rows: [Occurrence], keep: Set<OccurrenceId>) -> Vec<OccurrenceId> {
+    let out: Vec<OccurrenceId> = []
+    for occ in rows {
+        if keep.contains(occ.id) { out.push(occ.id) }
+    }
+    move out
+}
+
+priv fn same_ids(a: [OccurrenceId], b: [OccurrenceId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Merge two offline edits to one playlist against the common base.
+/// Returns .Conflict on identity disagreement, delete vs move, ambiguous
+/// reordering, or duplicate IDs within one side. A base row survives only
+/// when both sides kept it; a clean unilateral deletion wins. Concurrent
+/// appends resolve in (replica, serial) order at the end. The result is
+/// symmetric: merge_playlist(base, left, right) equals
+/// merge_playlist(base, right, left).
+pub fn merge_playlist(base: [Occurrence], left: [Occurrence], right: [Occurrence]) -> PlaylistMerge {
+    let known: Map<OccurrenceId, Occurrence> = Map.new()
+    let .Some(base_ids) = index_occurrences(base, mut known) else { return .Conflict }
+    let .Some(left_ids) = index_occurrences(left, mut known) else { return .Conflict }
+    let .Some(right_ids) = index_occurrences(right, mut known) else { return .Conflict }
+    if !compatible_order(base, left, left_ids, right_ids) ||
+       !compatible_order(base, right, right_ids, left_ids) { return .Conflict }
+
+    let surviving_set: Set<OccurrenceId> = Set.new()
+    let appended: Vec<OccurrenceId> = []
+    for id in known.keys_view() {
+        if !base_ids.contains(id) { appended.push(id) }
+        else if left_ids.contains(id) && right_ids.contains(id) { let _ = surviving_set.insert(id) }
+    }
+
+    let base_surviving = filter_ids(base, surviving_set)
+    let left_surviving = filter_ids(left, surviving_set)
+    let right_surviving = filter_ids(right, surviving_set)
+
+    let ordered_base: Vec<OccurrenceId> = []
+    if same_ids(left_surviving.view_of(), right_surviving.view_of()) {
+        ordered_base = left_surviving
+    } else if same_ids(left_surviving.view_of(), base_surviving.view_of()) {
+        ordered_base = right_surviving
+    } else if same_ids(right_surviving.view_of(), base_surviving.view_of()) {
+        ordered_base = left_surviving
+    } else {
+        return .Conflict
+    }
+
+    // New occurrences sort by (replica, serial) for a deterministic,
+    // symmetric order regardless of which side is left or right.
+    appended.sort_by { a, b =>
+        match a.replica.cmp(b.replica) {
+            .Equal => a.serial.cmp(b.serial)
+            other => other
+        }
+    }
+
+    let result: Vec<Occurrence> = []
+    for id in ordered_base.view_of() {
+        let .Some(row) = known.lookup(id) else { return .Conflict }
+        result.push(row)
+    }
+    for id in appended.view_of() {
+        let .Some(row) = known.lookup(id) else { return .Conflict }
+        result.push(row)
+    }
+    .Resolved { occurrences: move result }
+}

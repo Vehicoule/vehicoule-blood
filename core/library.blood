@@ -185,3 +185,34 @@ priv fn move_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry, before: Optio
 pub fn PlaylistEntry.key(entry: PlaylistEntry) -> u64 { entry.serial }
 
 pub fn Library.is_saved(lib: Library, item: Item) -> bool { lib.saved.contains(item) }
+
+/// Replace rows atomically after merging. Existing local occurrence IDs stay
+/// attached to their portable IDs. Only imported rows need new local serials.
+pub fn Library.merge_rows(mut lib: Library, playlist: Playlist, base: [Occurrence], bindings: Map<PlaylistEntry, OccurrenceId>, remote: [Occurrence]) -> PlaylistMerge {
+    let .Some(rows) = lib.tracks(playlist) else { return .Conflict }
+    if bindings.len() != rows.len() { return .Conflict }
+    let local: Vec<Occurrence> = []
+    let entries: Map<OccurrenceId, PlaylistEntry> = Map.new()
+    for row in rows {
+        let .Some(id) = bindings.lookup(row.entry) else { return .Conflict }
+        local.push(Occurrence { id, recording: row.track })
+        entries.insert(id, row.entry)
+    }
+    let .Resolved { occurrences } = merge_playlist(base, local, remote) else { return .Conflict }
+    if occurrences == local { return .Resolved { occurrences } }
+    if lib.revision_serial == std.u64.MAX { return .Conflict }
+    let serial = lib.serial
+    let replacement: Vec<PlaylistRow> = []
+    for row in occurrences.view_of() {
+        let entry = if entries.lookup(row.id) is .Some(existing) { existing } else {
+            if serial >= std.u64.MAX - 1 { return .Conflict }
+            serial += 1
+            PlaylistEntry { serial }
+        }
+        replacement.push(PlaylistRow { entry, track: row.recording })
+    }
+    lib.serial = serial
+    lib.playlists.insert(playlist, move replacement)
+    lib.bump_revision(playlist)
+    .Resolved { occurrences }
+}

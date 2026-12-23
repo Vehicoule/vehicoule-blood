@@ -2,6 +2,7 @@ namespace app
 
 /// The host keeps this state alive when a view or surface is replaced.
 pub struct Application {
+    priv saved_generation: u64 = 0
     priv client_generation: u64 = 0
     priv client_active: bool = false
     priv lyrics: Option<vehicoule.Lyrics> = .None
@@ -43,11 +44,15 @@ pub enum Change {
 }
 
 pub fn Application.save(mut app: Application, item: vehicoule.Item) -> Change {
-    if app.library.save(item) { .Saved(item) } else { .None }
+    if !app.library.save(item) { return .None }
+    app.invalidate_saved_pages()
+    .Saved(item)
 }
 
 pub fn Application.unsave(mut app: Application, item: vehicoule.Item) -> Change {
-    if app.library.unsave(item) { .Unsaved(item) } else { .None }
+    if !app.library.unsave(item) { return .None }
+    app.invalidate_saved_pages()
+    .Unsaved(item)
 }
 
 pub fn Application.items(app: Application) -> [vehicoule.Item] from { app } {
@@ -61,6 +66,7 @@ pub fn Application.is_favorite(app: Application, item: vehicoule.Item) -> bool {
 pub fn Application.set_favorite(mut app: Application, item: vehicoule.Item, value: bool) -> Change {
     if app.is_favorite(item) == value { return .None }
     app.library.set_favorite(item, value)
+    if app.library.is_saved(item) { app.invalidate_saved_pages() }
     .Favorite(item)
 }
 
@@ -122,4 +128,11 @@ pub fn Application.sessions_view(app: Application) -> view vehicoule.Sessions fr
 
 pub fn Application.metadata_view(app: Application) -> view vehicoule.Metadata from { app } {
     app.metadata
+}
+
+priv fn Application.invalidate_saved_pages(mut app: Application) {
+    if app.saved_generation == std.u64.MAX {
+        app.client_active = false
+        app.saved_generation = 0
+    } else { app.saved_generation += 1 }
 }

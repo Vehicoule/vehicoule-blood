@@ -1,0 +1,169 @@
+namespace app
+
+// Fixture order is deliberately not numeric: season attachment and episode
+// list order define navigation, and the middle season is empty.
+priv fn episode_nav_catalog() -> vehicoule.VideoCatalog {
+    let catalog = vehicoule.VideoCatalog.new()
+    let series = vehicoule.Series { id: 1 }
+    let first_season = vehicoule.Season { id: 30 }
+    let empty_season = vehicoule.Season { id: 20 }
+    let last_season = vehicoule.Season { id: 10 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, first_season)
+    assert catalog.put_season(series, empty_season)
+    assert catalog.put_season(series, last_season)
+    let first = vehicoule.Episode { id: 1 }
+    let second = vehicoule.Episode { id: 2 }
+    let third = vehicoule.Episode { id: 3 }
+    assert catalog.set_episodes(first_season, [first, second])
+    assert catalog.set_episodes(empty_season, [])
+    assert catalog.set_episodes(last_season, [third])
+    assert catalog.set_episode_cuts(first, [vehicoule.Cut { id: 101 }])
+    assert catalog.set_episode_cuts(second, [vehicoule.Cut { id: 201 }, vehicoule.Cut { id: 202 }])
+    assert catalog.set_episode_cuts(third, [vehicoule.Cut { id: 301 }])
+    catalog
+}
+
+priv fn episode_nav_start(mut app: Application, catalog: vehicoule.VideoCatalog, episode: vehicoule.Episode, cut: vehicoule.Cut) -> vehicoule.Playback fails { NotFound } {
+    let .Some(playback) = app.play_catalog_video(catalog, .Episode(episode), cut) else { fail NotFound {} }
+    playback
+}
+
+test "episode navigation crosses ordered seasons and resumes one cut" {
+    let catalog = episode_nav_catalog()
+    assert catalog.set_episode_cuts(vehicoule.Episode { id: 2 }, [vehicoule.Cut { id: 201 }])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(710))
+    let first_episode = vehicoule.Episode { id: 1 }
+    let third_episode = vehicoule.Episode { id: 3 }
+    let first_cut = vehicoule.Cut { id: 101 }
+    let second_cut = vehicoule.Cut { id: 201 }
+    let third_cut = vehicoule.Cut { id: 301 }
+
+    // Save a position for the later target before starting the first episode.
+    let saved = episode_nav_start(mut app, catalog, third_episode, third_cut)?
+    assert app.position(saved.load, 730) == .Position(saved.load)
+    let first = episode_nav_start(mut app, catalog, first_episode, first_cut)?
+    assert app.previous_episode(catalog, first.load) == .Boundary
+    assert app.active() == .Some(first)
+
+    let .Playing { playback: second } = app.next_episode(catalog, first.load) else { fail NotFound {} }
+    assert second.playing == .Video(second_cut) && second.load != first.load
+    let .Playing { playback: third } = app.next_episode(catalog, second.load) else { fail NotFound {} }
+    assert third.playing == .Video(third_cut) && third.position_ms == 730
+    assert app.next_episode(catalog, third.load) == .Boundary
+    assert app.active() == .Some(third)
+
+    let .Playing { playback: back_second } = app.previous_episode(catalog, third.load) else { fail NotFound {} }
+    assert back_second.playing == .Video(second_cut)
+    let .Playing { playback: back_first } = app.previous_episode(catalog, back_second.load) else { fail NotFound {} }
+    assert back_first.playing == .Video(first_cut)
+    assert app.previous_episode(catalog, back_first.load) == .Boundary
+    assert app.active() == .Some(back_first)
+}
+
+test "episode navigation returns ambiguous cuts and explicit selection resumes" {
+    let catalog = episode_nav_catalog()
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(711))
+    let first_episode = vehicoule.Episode { id: 1 }
+    let second_episode = vehicoule.Episode { id: 2 }
+    let first_cut = vehicoule.Cut { id: 101 }
+    let chosen_cut = vehicoule.Cut { id: 202 }
+
+    let saved = episode_nav_start(mut app, catalog, second_episode, chosen_cut)?
+    assert app.position(saved.load, 640) == .Position(saved.load)
+    let first = episode_nav_start(mut app, catalog, first_episode, first_cut)?
+    let .SelectCut { load, episode, cuts } = app.next_episode(catalog, first.load) else { fail NotFound {} }
+    assert load == first.load && episode == second_episode
+    assert cuts.len() == 2 && cuts[0] == vehicoule.Cut { id: 201 } && cuts[1] == chosen_cut
+    assert app.active() == .Some(first)
+    assert app.video_ms(chosen_cut) == .Some(640)
+
+    // A cut owned by another episode cannot be substituted for the choice.
+    assert app.select_episode_cut(catalog, load, episode, first_cut) == .Stale
+    assert app.active() == .Some(first)
+    let .Playing { playback } = app.select_episode_cut(catalog, load, episode, chosen_cut) else { fail NotFound {} }
+    assert playback.playing == .Video(chosen_cut) && playback.position_ms == 640
+    assert playback.load != first.load
+
+    // The selection is fenced to the load that requested it.
+    assert app.select_episode_cut(catalog, load, episode, chosen_cut) == .Stale
+    assert app.active() == .Some(playback)
+}
+
+test "episode navigation reports no cuts without skipping the target" {
+    let catalog = episode_nav_catalog()
+    let second_episode = vehicoule.Episode { id: 2 }
+    assert catalog.set_episode_cuts(second_episode, [])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(712))
+    let first = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 1 }, vehicoule.Cut { id: 101 })?
+
+    let .NoCuts { episode } = app.next_episode(catalog, first.load) else { fail NotFound {} }
+    assert episode == second_episode
+    assert app.active() == .Some(first)
+
+    let third = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 3 }, vehicoule.Cut { id: 301 })?
+    let .NoCuts { episode: back_episode } = app.previous_episode(catalog, third.load) else { fail NotFound {} }
+    assert back_episode == second_episode
+    assert app.active() == .Some(third)
+}
+
+test "episode navigation rejects stale loads and removed current ownership" {
+    let catalog = episode_nav_catalog()
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(713))
+    let first = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 1 }, vehicoule.Cut { id: 101 })?
+    let third = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 3 }, vehicoule.Cut { id: 301 })?
+    assert app.position(third.load, 310) == .Position(third.load)
+
+    assert app.next_episode(catalog, first.load) == .Stale
+    assert app.previous_episode(catalog, first.load) == .Stale
+    assert app.select_episode_cut(catalog, first.load, vehicoule.Episode { id: 2 }, vehicoule.Cut { id: 202 }) == .Stale
+    assert app.active() == .Some(vehicoule.Playback { load: third.load, playing: third.playing, position_ms: 310 })
+
+    // Removing the active episode releases its cut but must not erase progress
+    // or replace the active playback with another episode.
+    assert catalog.set_episodes(vehicoule.Season { id: 10 }, [])
+    assert app.next_episode(catalog, third.load) == .Stale
+    assert app.active() == .Some(vehicoule.Playback { load: third.load, playing: third.playing, position_ms: 310 })
+    assert app.video_ms(vehicoule.Cut { id: 301 }) == .Some(310)
+}
+
+test "episode navigation selection revalidates target ownership" {
+    let catalog = episode_nav_catalog()
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(714))
+    let first = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 1 }, vehicoule.Cut { id: 101 })?
+    let .SelectCut { load, episode, cuts } = app.next_episode(catalog, first.load) else { fail NotFound {} }
+    assert cuts.len() == 2
+
+    // The offered episode disappears before the user answers.
+    assert catalog.set_episodes(vehicoule.Season { id: 30 }, [vehicoule.Episode { id: 1 }])
+    assert app.select_episode_cut(catalog, load, episode, cuts[1]) == .Stale
+    assert app.active() == .Some(first)
+}
+
+test "episode navigation is manual and ignores non-episode playback" {
+    let catalog = episode_nav_catalog()
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(715))
+    let entry = app.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.next_episode(catalog, music.load) == .None
+    assert app.previous_episode(catalog, music.load) == .None
+    assert app.active() == .Some(music)
+
+    let first = episode_nav_start(mut app, catalog, vehicoule.Episode { id: 1 }, vehicoule.Cut { id: 101 })?
+    // Natural video completion stops; it never advances to episode two.
+    assert app.ended(first.load) == .Stopped
+    assert app.active().is_none()
+    assert app.next_episode(catalog, first.load) == .Stale
+    assert app.previous_episode(catalog, first.load) == .Stale
+}
+
+test "an offered episode that moved away from its neighbor is stale" {
+    let catalog = episode_nav_catalog()
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(715))
+    let origin = vehicoule.Episode { id: 1 }
+    let first = episode_nav_start(mut model, catalog, origin, vehicoule.Cut { id: 101 })?
+    let .SelectCut { load, episode, cuts } = model.next_episode(catalog, first.load) else { fail NotFound {} }
+    assert catalog.set_episodes(vehicoule.Season { id: 30 }, [origin, vehicoule.Episode { id: 9 }, episode])
+    assert model.select_episode_cut(catalog, load, episode, cuts[0]) == .Stale
+    assert model.active() == .Some(first)
+}

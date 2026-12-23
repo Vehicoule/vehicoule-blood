@@ -1,0 +1,151 @@
+namespace app
+
+/// Cross-domain offline journey through public Application actions: a verified
+/// download plays with an enabled stream fallback, seeks, loses its file and
+/// keeps every saved trace while delayed callbacks stay ignored. The host
+/// events are supplied inline; no real I/O happens.
+test "a verified download plays offline and falls back to the enabled stream after seek and file loss" {
+    let song = vehicoule.Recording { id: 1 }
+    let item: vehicoule.Item = .Track(song)
+    let provider = vehicoule.Provider { id: 1 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    let catalog = vehicoule.Catalog.new()
+
+    // A download source exists only after verified publication.
+    let download = vehicoule.Download.new(1, 100, item)
+    let .Some(attempt) = download.start() else { fail NotFound {} }
+    assert download.update(mut catalog, .Progress { attempt, bytes: 1024 })? == .Applied
+    assert download.update(mut catalog, .Complete { attempt })? == .Applied
+    assert download.source().is_none()
+    assert download.update(mut catalog, .Verified { attempt })? == .Published
+    assert download.source() == .Some(.Download(100))
+    catalog.link(item, stream)?
+    catalog.set_enabled(provider, true)
+    assert catalog.resolve(item) == .Some(.Download(100))
+    assert availability(catalog, item) == .Download
+
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(50))
+    let entry = app.enqueue(song)?
+    let .Some(play) = app.play_music(entry) else { fail NotFound {} }
+    assert app.save(item) == .Saved(item)
+    assert app.set_favorite(item, true) == .Favorite(item)
+    let history = vehicoule.History.new(4)
+    assert app.record_playback(mut history, play.load, 1)
+
+    // The verified download is the first source attempted.
+    let retry = PlaybackRetry.new()
+    let .Some(first) = app.begin_source(mut retry, catalog) else { fail NotFound {} }
+    assert first == RetryRequest { load: play.load, source: .Download(100) }
+    assert app.source_sample(retry, first, .None, 400) == .Position(play.load)
+
+    // A seek fences plain samples until the backend confirms it.
+    let .Some(seek) = app.seek(play.load, 800) else { fail NotFound {} }
+    assert app.position(play.load, 410) == .None
+    assert app.source_sample(retry, first, .None, 410) == .None
+    assert app.finish_seek(seek, .Some(799))
+    assert app.position(play.load, 805) == .None
+    assert app.source_sample(retry, first, .Some(seek), 810) == .Position(play.load)
+
+    // The file is lost: the decoder fails transiently and the host revokes
+    // the published copy. Playback falls back to the stream at 810 ms.
+    let .Retry { request: next, position_ms } = app.source_failed(mut retry, first, .Transient, catalog) else { fail NotFound {} }
+    assert next.source == stream && next.load != play.load && position_ms == 810
+    assert download.update(mut catalog, .Revoked { attempt })? == .Applied
+    assert download.phase() == .Revoked
+    assert download.source().is_none()
+    assert catalog.resolve(item) == .Some(stream)
+    assert availability(catalog, item) == .Stream(provider)
+
+    // Delayed callbacks from the retired load, request and attempt change nothing.
+    assert app.ended(play.load) == .Ignored
+    assert !app.pause(play.load)
+    assert app.position(play.load, 900) == .None
+    assert !app.finish_seek(seek, .Some(800))
+    assert app.source_sample(retry, first, .None, 999) == .None
+    assert app.source_failed(mut retry, first, .Transient, catalog) == .Ignored
+    assert download.update(mut catalog, .Progress { attempt, bytes: 2048 })? == .Ignored
+    assert download.update(mut catalog, .Verified { attempt })? == .Ignored
+    assert download.update(mut catalog, .Revoked { attempt })? == .Ignored
+    assert !app.record_playback(mut history, play.load, 2)
+    assert !app.record_playback(mut history, next.load, 1)
+
+    // The replacement load plays the stream and keeps every saved trace.
+    assert app.source_sample(retry, next, .None, 820) == .Position(next.load)
+    assert app.record_playback(mut history, next.load, 2)
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert current.load == next.load && current.position_ms == 820
+    assert app.selected() == .Some(entry)
+    assert app.is_favorite(item)
+    assert app.items().len() == 1 && app.items()[0] == item
+    assert history.contains(item)
+}
+
+/// Persistence restore with a fresh session ID: favorites and the history
+/// opt-out survive, while stale client commands, queue entries, loads and
+/// seek confirmations from the previous process stay retired.
+test "restore with a fresh session preserves favorites and history opt-out and retires stale commands" {
+    let song = vehicoule.Recording { id: 2 }
+    let item: vehicoule.Item = .Track(song)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(60))
+    let entry = app.enqueue(song)?
+    let .Some(play) = app.play_music(entry) else { fail NotFound {} }
+    assert app.save(item) == .Saved(item)
+    assert app.set_favorite(item, true) == .Favorite(item)
+    assert app.position(play.load, 500) == .Position(play.load)
+    let history = vehicoule.History.new(4)
+    assert app.record_playback(mut history, play.load, 1)
+    assert history.set_recording(false, 2)
+    let attachment = app.attach()?
+    let .Some(old_seek) = app.seek(play.load, 700) else { fail NotFound {} }
+    let lib_data = app.library_view().encode()
+    let session_data = app.sessions_view().encode()
+    let history_data = history.encode()
+
+    // The host restarts with a fresh session ID and restores the checkpoint.
+    let library = vehicoule.Library.decode(lib_data)?
+    let sessions = vehicoule.Sessions.decode(session_data, 61)?
+    let restored_history = vehicoule.History.decode(history_data)?
+    let restored = Application.new(move library, move sessions)
+    assert restored.active().is_none()
+    assert restored.pending_seek().is_none()
+    let .Some(restored_entry) = restored.selected() else { fail NotFound {} }
+    let queue = restored.queue()
+    assert queue.len() == 1 && queue[0] == restored_entry
+    assert restored_entry != entry
+    assert restored.queued_track(restored_entry) == .Some(song)
+    assert restored.queued_track(entry).is_none()
+    assert restored.play_music(entry).is_none()
+    assert restored.sessions_view().music_ms() == 500
+    assert restored.is_favorite(item)
+    assert restored.items().len() == 1 && restored.items()[0] == item
+
+    // The history opt-out and its sequence watermark survive the restart.
+    assert !restored_history.recording()
+    assert restored_history.contains(item) && restored_history.len() == 1
+    assert restored_history.next_sequence() == .Some(3)
+
+    // A replayed client command from the old process is refused, even after
+    // a fresh client reuses the same generation number.
+    assert !restored.attached(attachment.client)
+    assert restored.client_favorite(attachment.client, item, false) == .Refused(.Stale)
+    assert restored.snapshot(attachment.client).is_none()
+    assert restored.is_favorite(item)
+    let fresh = restored.attach()?
+    assert restored.client_favorite(attachment.client, item, false) == .Refused(.Stale)
+    assert restored.client_favorite(fresh.client, item, false) == .Applied(.Favorite(item))
+    assert !restored.is_favorite(item)
+
+    // Delayed callbacks from the old process cannot touch the restored state.
+    let .Some(resumed) = restored.play_music(restored_entry) else { fail NotFound {} }
+    assert resumed.position_ms == 500 && resumed.load != play.load
+    assert restored.position(play.load, 900) == .None
+    assert !restored.pause(play.load)
+    assert restored.ended(play.load) == .Ignored
+    assert !restored.finish_seek(old_seek, .Some(700))
+    assert !restored.record_playback(mut restored_history, resumed.load, 2)
+    assert !restored.record_playback(mut restored_history, resumed.load, 3)
+    assert restored_history.len() == 1
+    assert restored_history.set_recording(true, 4)
+    assert restored.record_playback(mut restored_history, resumed.load, 5)
+    assert restored_history.contains(item)
+}

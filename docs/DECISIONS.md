@@ -55,6 +55,9 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D53 | Keep history recording and retention local. Exchange explicit accesses, removals and clears against the receiving device's known base. Reject divergent edits and suppress imports while recording is off. | Eviction does not imply deletion. A stale access cannot repopulate cleared history. The host must deduplicate operations and retain the original base for conflict resolution. |
 | D54 | Use a declared provider access profile for host stream admission and resolution. Filter lyrics providers before planning and recheck before dispatch. | Enablement alone cannot authorize an unknown host provider. Stored links survive a capability downgrade. |
 | D55 | The host owns transfer jobs and ordered privacy commands alongside Application. Observe availability through the shared device catalogue and record consumption through Application. | Download jobs and privacy changes outlive an attached view. A command can advance the privacy sequence without changing any visible rows. |
+| D56 | Match portable playlist occurrences by replica and serial. Preserve surviving local entry keys. Order concurrent appends by replica then serial. | Conflicting identities, insertions between existing rows, incompatible reorders and delete versus move require reconciliation. An adapter must persist replica bindings before cross-device delivery. |
+| D57 | Scope saved-page continuations to a client and revision. Require the current playlist revision on occurrence pages. Cap pages at 128 rows. | Membership changes can shift offsets and favorite changes can invalidate visible rows. |
+| D58 | Navigate episodes manually in catalogue order. Ask for a cut when several are available, rechecking adjacency and ownership on selection. | Do not start a different episode automatically after an end event or stale selection. |
 
 ## Under evaluation
 

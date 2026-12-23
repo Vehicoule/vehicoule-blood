@@ -1,0 +1,106 @@
+namespace app
+
+/// The media a host wants a search request to cover.
+@derive(Copy, Eq)
+pub enum SearchMediaFilter {
+    /// Any one explicitly supported medium is sufficient.
+    Any
+    Track
+    Album
+    Video
+    Book
+}
+
+/// Capabilities declared by the host for one provider. No capability is
+/// inferred from the provider's presence or from another medium.
+@derive(Copy, Eq)
+pub struct SearchCapabilities {
+    pub search: bool
+    pub track: bool
+    pub album: bool
+    pub video: bool
+    pub book: bool
+}
+
+/// Host-supplied provider state used to plan a search. Lower priority values
+/// are contacted first; equal priorities retain their input order.
+@derive(Copy, Eq)
+pub struct SearchProvider {
+    pub provider: vehicoule.Provider
+    pub enabled: bool
+    pub capabilities: SearchCapabilities
+    pub priority: u64
+}
+
+/// Why a provider was not added to a search request. These are planning
+/// outcomes, not provider failures.
+@derive(Copy, Eq)
+pub enum SearchSkipReason {
+    Disabled
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub struct SearchSkippedProvider {
+    pub provider: vehicoule.Provider
+    pub reason: SearchSkipReason
+}
+
+/// The ordered providers to register and the providers deliberately omitted.
+/// Skipped providers retain input order. Disabled takes precedence when a
+/// provider is both disabled and unsupported.
+@derive(Eq)
+pub struct SearchPlan {
+    priv filter: SearchMediaFilter
+    priv allowed: Map<vehicoule.Provider, SearchCapabilities>
+    pub providers: Vec<vehicoule.Provider>
+    pub skipped: Vec<SearchSkippedProvider>
+}
+
+pub fn search_supports(capabilities: SearchCapabilities, filter: SearchMediaFilter) -> bool {
+    if !capabilities.search { return false }
+    match filter {
+        .Any => capabilities.track || capabilities.album || capabilities.video || capabilities.book
+        .Track => capabilities.track
+        .Album => capabilities.album
+        .Video => capabilities.video
+        .Book => capabilities.book
+    }
+}
+
+/// Select enabled providers with explicit search and media support, then
+/// stably order them by priority. Unsupported and disabled providers are
+/// reported as skipped rather than being registered as failed requests.
+pub fn plan_search(candidates: [SearchProvider], filter: SearchMediaFilter) -> SearchPlan {
+    let eligible: Vec<SearchProvider> = Vec.new()
+    let skipped: Vec<SearchSkippedProvider> = Vec.new()
+    for candidate in candidates {
+        if !candidate.enabled {
+            skipped.push(SearchSkippedProvider { provider: candidate.provider, reason: .Disabled })
+            continue
+        }
+        if !search_supports(candidate.capabilities, filter) {
+            skipped.push(SearchSkippedProvider { provider: candidate.provider, reason: .Unsupported })
+            continue
+        }
+        eligible.push(candidate)
+    }
+    eligible.sort_by { a, b => a.priority.cmp(b.priority) }
+    let allowed: Map<vehicoule.Provider, SearchCapabilities> = Map.new()
+    let providers: Vec<vehicoule.Provider> = Vec.new()
+    for candidate in eligible.view_of() {
+        allowed.insert(candidate.provider, candidate.capabilities)
+        providers.push(candidate.provider)
+    }
+    SearchPlan { filter, allowed: move allowed, providers, skipped }
+}
+
+/// Register a plan with the existing coordinator. Duplicate eligible
+/// providers and exhausted generations retain SearchCoordinator.begin's
+/// rejection behavior; skipped providers never receive a provider status.
+pub fn SearchCoordinator.begin_plan(mut coordinator: SearchCoordinator, plan: SearchPlan, limit: u64) -> Option<SearchRequest> {
+    let .Some(request) = coordinator.begin(plan.providers.view_of(), limit) else { return .None }
+    coordinator.active.filter = plan.filter
+    coordinator.active.allowed = plan.allowed.clone()
+    .Some(request)
+}
