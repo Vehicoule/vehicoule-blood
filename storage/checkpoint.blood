@@ -1,7 +1,25 @@
 namespace storage
 
-/// Complete process-independent state. The device catalog must be rebuilt.
+/// The host restores these alongside Application. Provider permissions,
+/// local files and downloads require fresh verification.
+pub struct Resources {
+    pub music: vehicoule.Music
+    pub books: vehicoule.Books
+    pub video: vehicoule.VideoCatalog
+    pub streams: vehicoule.Catalog
+    pub settings: vehicoule.DeviceSettings
+}
+
+pub fn Resources.new() -> Resources {
+    Resources {
+        music: vehicoule.Music.new(), books: vehicoule.Books.new(),
+        video: vehicoule.VideoCatalog.new(), streams: vehicoule.Catalog.for_host(),
+        settings: vehicoule.DeviceSettings.new()
+    }
+}
+
 pub struct Restored {
+    pub resources: Resources
     pub history: vehicoule.History
     pub metadata: vehicoule.Metadata
     pub library: vehicoule.Library
@@ -14,16 +32,16 @@ priv fn text(rows: bsqlite.RowSet, col: u64) -> str fails { bsqlite.Error } {
 }
 
 priv fn check_columns(rows: bsqlite.RowSet) fails { bsqlite.Error } {
-    if rows.columns.len() < 4 { fail bsqlite.Error.Corrupt }
-    let names = ["id", "version", "library", "sessions"]
-    for i in 0..4 {
+    let names = ["id", "version", "library", "sessions", "metadata", "history", "music", "books", "video", "streams", "settings"]
+    let n = rows.columns.len()
+    if n != 4 && n != 5 && n != 6 && n != names.len() { fail bsqlite.Error.Corrupt }
+    for i in 0..n {
         if rows.columns[i].name != names[i] { fail bsqlite.Error.Corrupt }
     }
 }
 
 priv fn decode(rows: bsqlite.RowSet, session: u64) -> Restored fails { bsqlite.Error } {
     if rows.rows.len() != 1 { fail bsqlite.Error.Corrupt }
-    check_columns(rows)?
     let .Some(id) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
     if id.as_i64() != .Some(1) { fail bsqlite.Error.Corrupt }
     let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
@@ -32,26 +50,38 @@ priv fn decode(rows: bsqlite.RowSet, session: u64) -> Restored fails { bsqlite.E
         1 => 4
         2 => 5
         3 => 6
+        4 => 11
         _ => fail bsqlite.Error.Unsupported
     }
     if rows.columns.len() != expected { fail bsqlite.Error.Corrupt }
-    if expected >= 5 && rows.columns[4].name != "metadata" { fail bsqlite.Error.Corrupt }
-    if expected == 6 && rows.columns[5].name != "history" { fail bsqlite.Error.Corrupt }
-    let details = if expected >= 5 { text(rows, 4)? } else { vehicoule.Metadata.new().encode() }
-    // Older databases have no retention preference. Do not start collecting on upgrade.
-    let recent = if expected == 6 { text(rows, 5)? } else { vehicoule.History.new(0).encode() }
-    parse_state(text(rows, 2)?, text(rows, 3)?, details, recent, session)?
+    check_columns(rows)?
+    let payloads: Vec<str> = []
+    for i in 2..expected { payloads.push(text(rows, i)?) }
+    parse_state(payloads, session)?
 }
 
-priv fn parse_state(contents: str, progress: str, details: str, recent: str, session: u64) -> Restored fails { bsqlite.Error } {
-    let history = vehicoule.History.decode(recent) catch { _ => fail bsqlite.Error.Corrupt }
-    let metadata = vehicoule.Metadata.decode(details) catch { _ => fail bsqlite.Error.Corrupt }
-    let library = vehicoule.Library.decode(contents) catch { _ => fail bsqlite.Error.Corrupt }
-    let sessions = vehicoule.Sessions.decode(progress, session) catch { _ => fail bsqlite.Error.Corrupt }
-    Restored { history: move history, library: move library, sessions: move sessions, metadata: move metadata }
+/// Call only with a validated schema width or the complete outgoing row.
+priv fn parse_state(data: [str], session: u64) -> Restored fails { bsqlite.Error } {
+    let library = vehicoule.Library.decode(data[0]) catch { _ => fail bsqlite.Error.Corrupt }
+    let sessions = vehicoule.Sessions.decode(data[1], session) catch { _ => fail bsqlite.Error.Corrupt }
+    let metadata = if data.len() >= 3 {
+        vehicoule.Metadata.decode(data[2]) catch { _ => fail bsqlite.Error.Corrupt }
+    } else { vehicoule.Metadata.new() }
+    let history = if data.len() >= 4 {
+        vehicoule.History.decode(data[3]) catch { _ => fail bsqlite.Error.Corrupt }
+    } else { vehicoule.History.new(0) }
+    let resources = if data.len() == 9 {
+        Resources {
+            music: vehicoule.Music.decode(data[4]) catch { _ => fail bsqlite.Error.Corrupt },
+            books: vehicoule.Books.decode(data[5]) catch { _ => fail bsqlite.Error.Corrupt },
+            video: vehicoule.VideoCatalog.decode(data[6]) catch { _ => fail bsqlite.Error.Corrupt },
+            streams: vehicoule.Catalog.decode_streams(data[7]) catch { _ => fail bsqlite.Error.Corrupt },
+            settings: vehicoule.DeviceSettings.decode(data[8]) catch { _ => fail bsqlite.Error.Corrupt }
+        }
+    } else { Resources.new() }
+    Restored { resources: move resources, history: move history, library: move library, sessions: move sessions, metadata: move metadata }
 }
 
-// Read the complete row in one statement. The v1 schema has no metadata column.
 priv const READ: str = "SELECT * FROM vehicoule_state"
 
 pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -62,37 +92,29 @@ pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bs
     decode(db.query(READ)?, session)?
 }
 
-/// Refuse to replace an unreadable or newer checkpoint.
-pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions, metadata: vehicoule.Metadata, history: vehicoule.History) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let contents = library.encode()
-    let progress = sessions.encode()
-    let details = metadata.encode()
-    let recent = history.encode()
-    let _ = parse_state(contents, progress, details, recent, 0)?
+/// Validate both versions before replacing a checkpoint in one transaction.
+pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions, metadata: vehicoule.Metadata, history: vehicoule.History, resources: Resources) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let data = [library.encode(), sessions.encode(), metadata.encode(), history.encode(),
+        resources.music.encode(), resources.books.encode(), resources.video.encode(),
+        resources.streams.encode_streams(), resources.settings.encode()]
+    let _ = parse_state(data, 0)?
+    let values: Vec<bsqlite.OwnedVal> = []
+    for payload in data { values.push(bsqlite.OwnedVal.text(payload)) }
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec("CREATE TABLE IF NOT EXISTS vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL, music TEXT NOT NULL, books TEXT NOT NULL, video TEXT NOT NULL, streams TEXT NOT NULL, settings TEXT NOT NULL)")?
         let rows = tx.query(READ)?
         if !rows.rows.is_empty() {
             let _ = decode(rows, 0)?
             let _ = tx.exec("DELETE FROM vehicoule_state")?
+        } else { check_columns(rows)? }
+        let columns = ["metadata", "history", "music", "books", "video", "streams", "settings"]
+        for i in (rows.columns.len() - 4)..columns.len() {
+            let name = columns[i]
+            let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN ${name} TEXT")?
         }
-        if rows.rows.is_empty() {
-            check_columns(rows)?
-            if rows.columns.len() > 6 ||
-                (rows.columns.len() >= 5 && rows.columns[4].name != "metadata") ||
-                (rows.columns.len() == 6 && rows.columns[5].name != "history") {
-                fail bsqlite.Error.Unsupported
-            }
-        }
-        if rows.columns.len() == 4 {
-            let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN metadata TEXT")?
-        }
-        if rows.columns.len() <= 5 {
-            let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN history TEXT")?
-        }
-        let _ = tx.exec_params("INSERT INTO vehicoule_state VALUES(1,3,?,?,?,?)",
-            [bsqlite.OwnedVal.text(contents), bsqlite.OwnedVal.text(progress), bsqlite.OwnedVal.text(details), bsqlite.OwnedVal.text(recent)])?
+        let changed = tx.exec_params("INSERT INTO vehicoule_state VALUES(1,4,?,?,?,?,?,?,?,?,?)", values.view_of())?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
     })?
 }

@@ -58,6 +58,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D56 | Match portable playlist occurrences by replica and serial. Preserve surviving local entry keys. Order concurrent appends by replica then serial. | Conflicting identities, insertions between existing rows, incompatible reorders and delete versus move require reconciliation. An adapter must persist replica bindings before cross-device delivery. |
 | D57 | Scope saved-page continuations to a client and revision. Require the current playlist revision on occurrence pages. Cap pages at 128 rows. | Membership changes can shift offsets and favorite changes can invalidate visible rows. |
 | D58 | Navigate episodes manually in catalogue order. Ask for a cut when several are available, rechecking adjacency and ownership on selection. | Do not start a different episode automatically after an end event or stale selection. |
+| D59 | Add five versioned payloads in checkpoint v4. Restore stream identity and order with all providers disabled until host verification. | File handles, downloads, permissions and correction receipts expire on restart. Older versions upgrade in the same transaction as the replacement row. |
+| D60 | Keep language, theme, region and disabled providers device-local. Defaults for the headless adapter are English, system theme and world region. | Local opt-outs can restrict host permissions. A preference cannot grant access. Revisit locale selection during Flutter integration. |
 
 ## Under evaluation
 

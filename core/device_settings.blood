@@ -1,0 +1,141 @@
+namespace vehicoule
+
+@derive(Copy, Eq)
+pub enum DeviceTheme {
+    System
+    Zinc
+    Graphite
+}
+
+/// Local preferences and explicit provider opt-outs. No provider is declared
+/// or authorized by these settings.
+pub struct DeviceSettings {
+    priv language: str
+    priv theme: DeviceTheme
+    priv r#region: str
+    priv disabled_providers: Set<Provider>
+}
+
+pub struct InvalidDeviceSettings {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeviceSettingsData {
+    version: u64
+    language: str
+    theme: str
+    r#region: str
+    disabled_providers: Vec<u64>
+}
+
+priv fn valid_language(language: str) -> bool {
+    if language.is_empty() || language.len() > 128 { return false }
+    let segment_len: u64 = 0
+    for i in 0..language.len() {
+        let b = language.byte(i)
+        if b == '-' {
+            if segment_len == 0 { return false }
+            segment_len = 0
+        } else {
+            if !std.text.is_ascii_alnum(b) { return false }
+            segment_len += 1
+        }
+    }
+    segment_len > 0
+}
+
+priv fn valid_region(value: str) -> bool {
+    if value == "world" { return true }
+    if value.len() != 2 { return false }
+    std.text.is_ascii_upper(value.byte(0)) && std.text.is_ascii_upper(value.byte(1))
+}
+
+pub fn DeviceSettings.new() -> DeviceSettings {
+    DeviceSettings {
+        language: "en",
+        theme: .System,
+        r#region: "world",
+        disabled_providers: Set.new()
+    }
+}
+
+pub fn DeviceSettings.language(s: DeviceSettings) -> str { s.language.clone() }
+
+pub fn DeviceSettings.theme(s: DeviceSettings) -> DeviceTheme { s.theme }
+
+pub fn DeviceSettings.r#region(s: DeviceSettings) -> str { s.r#region.clone() }
+
+/// Set a syntactically valid language tag. Invalid input leaves the setting unchanged.
+pub fn DeviceSettings.set_language(mut s: DeviceSettings, move language: str) -> bool {
+    if !valid_language(language) { return false }
+    s.language = move language
+    true
+}
+
+pub fn DeviceSettings.set_theme(mut s: DeviceSettings, theme: DeviceTheme) {
+    s.theme = theme
+}
+
+/// Set `world` or an uppercase two-letter region. Invalid input changes nothing.
+pub fn DeviceSettings.set_region(mut s: DeviceSettings, move value: str) -> bool {
+    if !valid_region(value) { return false }
+    s.r#region = move value
+    true
+}
+
+/// Record only an explicit local opt-out. Clearing it does not declare a provider.
+pub fn DeviceSettings.set_disabled(mut s: DeviceSettings, provider: Provider, disabled: bool) {
+    if disabled { let _ = s.disabled_providers.insert(provider) }
+    else { let _ = s.disabled_providers.remove(provider) }
+}
+
+pub fn DeviceSettings.is_disabled(s: DeviceSettings, provider: Provider) -> bool {
+    s.disabled_providers.contains(provider)
+}
+
+/// Combine a host declaration with the local opt-out. Undeclared providers stay disabled.
+pub fn DeviceSettings.allows_provider(s: DeviceSettings, provider: Provider, host_declared: bool) -> bool {
+    host_declared && !s.disabled_providers.contains(provider)
+}
+
+/// Serialize version 1 with provider IDs sorted for deterministic checkpoints.
+pub fn DeviceSettings.encode(s: DeviceSettings) -> str {
+    let disabled: Vec<u64> = []
+    for provider in s.disabled_providers.items_view() { disabled.push(provider.id) }
+    disabled.sort()
+    let theme = match s.theme {
+        .System => "system"
+        .Zinc => "zinc"
+        .Graphite => "graphite"
+    }
+    std.json.encode(DeviceSettingsData {
+        version: 1,
+        language: s.language.clone(),
+        theme,
+        r#region: s.r#region.clone(),
+        disabled_providers: move disabled
+    })
+}
+
+/// Restore strict version 1 data. Reject malformed JSON, unknown or missing
+/// fields, unsupported versions, invalid values and duplicate provider IDs.
+pub fn DeviceSettings.decode(data: str) -> DeviceSettings fails { InvalidDeviceSettings } {
+    let saved: DeviceSettingsData = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidDeviceSettings {} }
+    if saved.version != 1 || !valid_language(saved.language) || !valid_region(saved.r#region) {
+        fail InvalidDeviceSettings {}
+    }
+    let theme: DeviceTheme = match saved.theme {
+        "system" => .System
+        "zinc" => .Zinc
+        "graphite" => .Graphite
+        _ => fail InvalidDeviceSettings {}
+    }
+    let settings = DeviceSettings.new()
+    settings.language = move saved.language
+    settings.theme = theme
+    settings.r#region = move saved.r#region
+    for id in saved.disabled_providers {
+        if !settings.disabled_providers.insert(Provider { id }) { fail InvalidDeviceSettings {} }
+    }
+    move settings
+}

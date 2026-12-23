@@ -1,0 +1,213 @@
+namespace vehicoule
+
+test "music snapshot round-trip preserves identities, credits, order and occurrences" {
+    let music = Music.new()
+    let artist_a = Artist { id: 20 }
+    let artist_b = Artist { id: 10 }
+    music.put_artist(artist_a, ArtistInfo { name: "Björk \"A\"" })
+    music.put_artist(artist_b, ArtistInfo { name: "Artist B" })
+    music.put_album(10, AlbumInfo {
+        title: "Empty", artist: artist_a, artwork: .None
+    })
+    music.put_album(30, AlbumInfo {
+        title: "Full",
+        artist: Artist { id: 99 },
+        credits: [
+            ArtistCredit { name: "Known", artist: .Some(artist_b) },
+            ArtistCredit { name: "Guest" },
+            ArtistCredit { name: "Unresolved", artist: .Some(Artist { id: 77 }) }
+        ],
+        artwork: .Some(0)
+    })
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert music.set_occurrences(30, [
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .None, track_number: .None },
+        TrackOccurrence { recording: a, disc_number: .Some(0), track_number: .Some(0) },
+        TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        TrackOccurrence { recording: b, disc_number: .Some(1), track_number: .None }
+    ])
+    assert music.set_occurrences(10, [])
+
+    let data = music.encode()
+    let restored = Music.decode(data)?
+    assert restored.encode() == data
+
+    let artist_ids = restored.artist_ids()
+    assert artist_ids.len() == 2
+    assert artist_ids[0] == artist_a && artist_ids[1] == artist_b
+    let album_ids = restored.album_ids()
+    assert album_ids.len() == 2
+    assert album_ids[0] == 10 && album_ids[1] == 30
+    let .Some(name) = restored.artist(artist_a) else { fail NotFound {} }
+    assert name.name == "Björk \"A\""
+
+    let .Some(album) = restored.album(30) else { fail NotFound {} }
+    assert album.title == "Full"
+    assert album.artist == Artist { id: 99 }
+    assert album.artwork == .Some(0)
+    assert album.credits.len() == 3
+    assert album.credits[0].name == "Known"
+    assert album.credits[0].artist == .Some(artist_b)
+    assert album.credits[1].name == "Guest" && album.credits[1].artist.is_none()
+    assert album.credits[2].artist == .Some(Artist { id: 77 })
+    assert restored.artist(Artist { id: 99 }).is_none()
+    assert restored.artist(Artist { id: 77 }).is_none()
+
+    let .Some(rows) = restored.occurrences(30) else { fail NotFound {} }
+    assert rows.len() == 5
+    assert rows[0].recording == a && rows[0].disc_number == .Some(2) && rows[0].track_number == .Some(1)
+    assert rows[1].recording == b && rows[1].disc_number.is_none() && rows[1].track_number.is_none()
+    assert rows[2].disc_number == .Some(0) && rows[2].track_number == .Some(0)
+    assert rows[3] == rows[0]
+    assert rows[4].disc_number == .Some(1) && rows[4].track_number.is_none()
+    let .Some(tracks) = restored.tracks(30) else { fail NotFound {} }
+    assert tracks.len() == 5
+    assert tracks[0] == a && tracks[1] == b && tracks[2] == a && tracks[3] == a && tracks[4] == b
+    let .Some(discs) = restored.discs(30) else { fail NotFound {} }
+    assert discs.len() == 4
+    assert discs[0].is_none()
+    assert discs[1] == .Some(0) && discs[2] == .Some(1) && discs[3] == .Some(2)
+    let .Some(disc_two) = restored.disc_tracks(30, .Some(2)) else { fail NotFound {} }
+    assert disc_two.len() == 2 && disc_two[0] == a && disc_two[1] == a
+    let .Some(unnumbered) = restored.disc_tracks(30, .None) else { fail NotFound {} }
+    assert unnumbered.len() == 1 && unnumbered[0] == b
+
+    let .Some(empty_rows) = restored.occurrences(10) else { fail NotFound {} }
+    assert empty_rows.is_empty()
+    let .Some(empty_tracks) = restored.tracks(10) else { fail NotFound {} }
+    assert empty_tracks.is_empty()
+    let .Some(empty_discs) = restored.discs(10) else { fail NotFound {} }
+    assert empty_discs.is_empty()
+}
+
+test "music snapshot distinguishes unknown and empty tracklists" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_album(10, AlbumInfo { title: "Pending", artist, artwork: .None })
+    music.put_album(20, AlbumInfo { title: "Empty", artist, artwork: .None })
+    assert music.set_tracks(20, [])
+    let data = music.encode()
+    assert data.contains("\"tracklists\":[{\"album\":20,\"rows\":[]}]")
+    let restored = Music.decode(data)?
+    assert restored.encode() == data
+    assert restored.tracks(10).is_none()
+    assert restored.occurrences(10).is_none()
+    assert restored.discs(10).is_none()
+    assert restored.disc_tracks(10, .None).is_none()
+    let .Some(tracks) = restored.tracks(20) else { fail NotFound {} }
+    assert tracks.is_empty()
+    let .Some(rows) = restored.occurrences(20) else { fail NotFound {} }
+    assert rows.is_empty()
+    let .Some(discs) = restored.discs(20) else { fail NotFound {} }
+    assert discs.is_empty()
+    let .Some(unnumbered) = restored.disc_tracks(20, .None) else { fail NotFound {} }
+    assert unnumbered.is_empty()
+    assert restored.tracks(99).is_none()
+}
+
+test "music snapshot empty encoding is deterministic" {
+    let data = Music.new().encode()
+    assert data == "{\"version\":1,\"artists\":[],\"albums\":[],\"tracklists\":[]}"
+    let restored = Music.decode(data)?
+    assert restored.encode() == data
+    assert restored.artist_ids().is_empty()
+    assert restored.album_ids().is_empty()
+}
+
+test "music snapshot accepts unresolved references and absent optional numbers" {
+    let data = "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":10,\"title\":\"Unresolved\",\"artist\":99,\"credits\":[{\"name\":\"Linked\",\"artist\":88},{\"name\":\"Guest\"}],\"artwork\":0}],\"tracklists\":[{\"album\":10,\"rows\":[{\"recording\":7},{\"recording\":7,\"disc_number\":0,\"track_number\":0}]}]}"
+    let music = Music.decode(data)?
+    let .Some(album) = music.album(10) else { fail NotFound {} }
+    assert album.artist == Artist { id: 99 }
+    assert album.artwork == .Some(0)
+    assert album.credits.len() == 2
+    assert album.credits[0].artist == .Some(Artist { id: 88 })
+    assert album.credits[1].artist.is_none()
+    assert music.artist(Artist { id: 99 }).is_none()
+    assert music.artist(Artist { id: 88 }).is_none()
+    let .Some(rows) = music.occurrences(10) else { fail NotFound {} }
+    assert rows.len() == 2
+    assert rows[0].recording == Recording { id: 7 }
+    assert rows[0].disc_number.is_none() && rows[0].track_number.is_none()
+    assert rows[1].recording == rows[0].recording
+    assert rows[1].disc_number == .Some(0) && rows[1].track_number == .Some(0)
+    let canonical = music.encode()
+    assert canonical == "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":10,\"title\":\"Unresolved\",\"artist\":99,\"credits\":[{\"name\":\"Linked\",\"artist\":88},{\"name\":\"Guest\",\"artist\":null}],\"artwork\":0}],\"tracklists\":[{\"album\":10,\"rows\":[{\"recording\":7,\"disc_number\":null,\"track_number\":null},{\"recording\":7,\"disc_number\":0,\"track_number\":0}]}]}"
+    assert Music.decode(canonical)?.encode() == canonical
+}
+
+test "music snapshot decoder rejects malformed data, versions and missing fields" {
+    let valid = Music.new().encode()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        "{\"version\":1}",
+        "{\"version\":1,\"artists\":[],\"albums\":[]}",
+        "{\"version\":1,\"artists\":[],\"tracklists\":[]}",
+        "{\"version\":1,\"albums\":[],\"tracklists\":[]}",
+        "{\"artists\":[],\"albums\":[],\"tracklists\":[]}",
+        valid.replace("\"version\":1", "\"version\":0"),
+        valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        "${valid} {}"
+    ] {
+        assert (try Music.decode(bad)).is_err()
+    }
+}
+
+test "music snapshot decoder rejects unknown fields and duplicate keys" {
+    let music = Music.new()
+    let artist = Artist { id: 1 }
+    music.put_artist(artist, ArtistInfo { name: "Artist" })
+    music.put_album(2, AlbumInfo {
+        title: "Album",
+        artist,
+        credits: [ArtistCredit { name: "Credit", artist: .Some(artist) }],
+        artwork: .Some(4)
+    })
+    assert music.set_occurrences(2, [
+        TrackOccurrence { recording: Recording { id: 3 }, disc_number: .Some(1), track_number: .Some(2) }
+    ])
+    let data = music.encode()
+    for bad in [
+        data.replace("{\"id\":1,", "{\"id\":1,\"extra\":1,"),
+        data.replace("{\"id\":2,", "{\"id\":2,\"extra\":1,"),
+        data.replace("{\"name\":\"Credit\"", "{\"name\":\"Credit\",\"extra\":1"),
+        data.replace("{\"album\":2,", "{\"album\":2,\"extra\":1,"),
+        data.replace("{\"recording\":3,", "{\"recording\":3,\"extra\":1,"),
+        data.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        data.replace("{\"id\":1,", "{\"id\":1,\"id\":1,")
+    ] {
+        assert bad != data
+        assert (try Music.decode(bad)).is_err()
+    }
+}
+
+test "music snapshot decoder rejects duplicate IDs and unknown tracklist albums" {
+    let duplicate_artists = "{\"version\":1,\"artists\":[{\"id\":1,\"name\":\"A\"},{\"id\":1,\"name\":\"B\"}],\"albums\":[],\"tracklists\":[]}"
+    let duplicate_albums = "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":99,\"credits\":[]},{\"id\":2,\"title\":\"B\",\"artist\":99,\"credits\":[]}],\"tracklists\":[]}"
+    let duplicate_tracklists = "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":99,\"credits\":[]}],\"tracklists\":[{\"album\":2,\"rows\":[]},{\"album\":2,\"rows\":[]}]}"
+    let unknown_album = "{\"version\":1,\"artists\":[],\"albums\":[],\"tracklists\":[{\"album\":2,\"rows\":[]}]}"
+    for bad in [duplicate_artists, duplicate_albums, duplicate_tracklists, unknown_album] {
+        assert (try Music.decode(bad)).is_err()
+    }
+}
+
+test "music snapshot decoder rejects missing required nested fields" {
+    for bad in [
+        "{\"version\":1,\"artists\":[{\"name\":\"A\"}],\"albums\":[],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"title\":\"A\",\"artist\":1,\"credits\":[]}],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"artist\":1,\"credits\":[]}],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"credits\":[]}],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":1}],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":1,\"credits\":[{\"artist\":null}]}],\"tracklists\":[]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":1,\"credits\":[]}],\"tracklists\":[{\"rows\":[]}]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":1,\"credits\":[]}],\"tracklists\":[{\"album\":2}]}",
+        "{\"version\":1,\"artists\":[],\"albums\":[{\"id\":2,\"title\":\"A\",\"artist\":1,\"credits\":[]}],\"tracklists\":[{\"album\":2,\"rows\":[{}]}]}"
+    ] {
+        assert (try Music.decode(bad)).is_err()
+    }
+}

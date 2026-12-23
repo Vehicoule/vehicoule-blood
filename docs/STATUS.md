@@ -5,7 +5,7 @@
 ## Working baseline
 
 - [Core](../core/) and [application](../app/) cover library actions, source choice, editable queues, shuffle, repeat, seek and progress with simulated backends.
-- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v3 restores history and privacy controls alongside recording metadata. Both v1 and v2 migrate on save. A restart test covers 10,000 mixed items on macOS. Book catalogue JSON v1 passes independent restore tests. Database integration for album and book metadata and Android storage remain open.
+- [Storage](../storage/) restores versioned library and session checkpoints on macOS. Library JSON v1 to v2 migration preserves existing items and adds named bookmarks. Database v4 restores the three catalogues, stream associations and device settings alongside history and recording details. Databases v1 through v3 upgrade on save. The [macOS measurements](../probes/storage/MEASURE.md) cover 10,000 mixed items, restart and a favorite edit. Android storage remains open.
 - [Rendering](../probes/render/) and [web](../probes/web/) stay in place for reproducibility. The Library visual was rejected. No production player or Blood provider integration has been demonstrated.
 - Manual music navigation, bounded LRC parsing, catalogue-checked video playback, track selection and bookmark editing work through Application with synthetic data. Checked playlist edits reject stale revisions across concurrent edits, recreation and session changes. Local file verification rejects retired callbacks and preserves canonical items on relink.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The actual Flutter shell and Android bridge remain open.
@@ -21,8 +21,8 @@
 
 ## Next
 
-1. M3 must persist album, edition and video catalogues, verified stream associations and device preferences. Keep file handles, grants and transient URLs out of durable portable state. Test migration from earlier database versions and interrupted upgrades.
-2. Measure restart, mutation cost and memory on 10,000 mixed items. Publish versioned compatibility fixtures for commands, results, errors and events before the Flutter integration.
+1. Complete storage recovery review and verify the [API v1 proposal](core/api-v1.md) against executable compatibility fixtures.
+2. Evaluate full-checkpoint mutation costs before enabling frequent writes. Keep provider permissions, transport and local media verification in host adapters.
 3. Keep the [journey table](migration/parity.md) current. Actual Flutter lifecycle and asynchronous payload ownership belong to M4. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 
 Use [verification commands](../CONTRIBUTING.md#find-the-relevant-test) and update this handoff when evidence changes.

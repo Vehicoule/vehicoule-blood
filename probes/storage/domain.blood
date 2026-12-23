@@ -30,11 +30,12 @@ priv fn initial_state() -> storage.Restored fails { bsqlite.Error } {
     })
     let history = vehicoule.History.new(8)
     if !history.record(.Track(song), 1) || !history.record(.Video(vehicoule.Cut { id: 7 }), 2) { fail bsqlite.Error.Corrupt }
-    storage.Restored { history: move history, metadata: move metadata, library: move library, sessions: move s }
+    storage.Restored { resources: resource_fixture()?, history: move history, metadata: move metadata, library: move library, sessions: move s }
 }
 
 priv fn change_state(mut state: storage.Restored) fails { bsqlite.Error } {
     if !state.history.clear(3) || !state.history.set_recording(false, 4) { fail bsqlite.Error.Corrupt }
+    state.resources.settings.set_theme(.Zinc)
     state.metadata.put(vehicoule.Recording { id: 8 }, vehicoule.TrackInfo { title: "Updated", artist: "B", artwork: .Some(9) })
     let _ = state.library.save(.Album(77))
     let _ = state.sessions.set_shuffle(false, 0)
@@ -48,6 +49,7 @@ priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsq
     let state = storage.load(path, 2)?
     let expected = initial_state()?
     if committed { change_state(mut expected)? }
+    check_resources(mut state.resources, expected.resources)?
     if state.history.encode() != expected.history.encode() { fail bsqlite.Error.Corrupt }
     if state.history.record(.Album(77), 2) { fail bsqlite.Error.Corrupt }
     if committed && state.history.record(.Album(77), 5) { fail bsqlite.Error.Corrupt }
@@ -64,8 +66,9 @@ priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsq
     if resumed.position_ms != expected_ms { fail bsqlite.Error.Corrupt }
     let _ = state.sessions.position(resumed.load, 5250)
     let application = app.Application.restore(move state.library, move state.sessions, move state.metadata)
-    storage.save(path, application.library_view(), application.sessions_view(), application.metadata_view(), state.history)?
+    storage.save(path, application.library_view(), application.sessions_view(), application.metadata_view(), state.history, state.resources)?
     let updated = storage.load(path, 3)?
+    check_resources(mut updated.resources, expected.resources)?
     if updated.history.encode() != state.history.encode() { fail bsqlite.Error.Corrupt }
     if updated.metadata.encode() != expected.metadata.encode() { fail bsqlite.Error.Corrupt }
     if updated.sessions.music_ms() != 5250 || updated.sessions.active().is_some() { fail bsqlite.Error.Corrupt }
@@ -73,12 +76,17 @@ priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsq
 
 priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let injection = match mode {
+        "music" => "UPDATE vehicoule_state SET music = 'broken'"
+        "books" => "UPDATE vehicoule_state SET books = 'broken'"
+        "video" => "UPDATE vehicoule_state SET video = 'broken'"
+        "streams" => "UPDATE vehicoule_state SET streams = 'broken'"
+        "settings" => "UPDATE vehicoule_state SET settings = 'broken'"
         "future" => "UPDATE vehicoule_state SET version = 99"
         "damaged" => "UPDATE vehicoule_state SET library = 'broken'"
         "history" => "UPDATE vehicoule_state SET history = 'broken'"
         "metadata" => "UPDATE vehicoule_state SET metadata = 'broken'"
         "session" => "UPDATE vehicoule_state SET sessions = 'broken'"
-        "multiple" => "INSERT INTO vehicoule_state SELECT 2,version,library,sessions,metadata,history FROM vehicoule_state"
+        "multiple" => "INSERT INTO vehicoule_state SELECT 2,version,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state"
         "null" => "UPDATE vehicoule_state SET sessions = NULL"
         "text" => "UPDATE vehicoule_state SET version = '1'"
         "real" => "UPDATE vehicoule_state SET version = 1.5"
@@ -90,10 +98,10 @@ priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlit
         defer bsqlite.Database.close(move db)
         // Simulate a foreign schema without the application's column constraints.
         if mode == "multiple" || mode == "null" || mode == "text" {
-            let _ = db.exec("CREATE TABLE staging (id, version, library, sessions, metadata, history)")?
-            let _ = db.exec("INSERT INTO staging SELECT id,version,library,sessions,metadata,history FROM vehicoule_state")?
+            let _ = db.exec("CREATE TABLE staging (id, version, library, sessions, metadata, history, music, books, video, streams, settings)")?
+            let _ = db.exec("INSERT INTO staging SELECT id,version,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state")?
             let _ = db.exec("DROP TABLE vehicoule_state")?
-            let _ = db.exec("CREATE TABLE vehicoule_state (id, version, library, sessions, metadata, history)")?
+            let _ = db.exec("CREATE TABLE vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings)")?
             let _ = db.exec("INSERT INTO vehicoule_state SELECT * FROM staging")?
         }
         let _ = db.exec(injection)?
@@ -103,7 +111,7 @@ priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlit
     let .Err(read_error) = try storage.load(path, 3) else { fail bsqlite.Error.Corrupt }
     if read_error != expected { fail bsqlite.Error.Mismatch }
     let clean = initial_state()?
-    let .Err(write_error) = try storage.save(path, clean.library, clean.sessions, clean.metadata, clean.history) else { fail bsqlite.Error.Corrupt }
+    let .Err(write_error) = try storage.save(path, clean.library, clean.sessions, clean.metadata, clean.history, clean.resources) else { fail bsqlite.Error.Corrupt }
     if write_error != expected { fail bsqlite.Error.Mismatch }
     let after = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
     if before != after { fail bsqlite.Error.Corrupt }
@@ -126,7 +134,7 @@ priv fn migrate_library(path: str) needs { std.sys.Fs } fails { bsqlite.Error } 
     if old.library.bookmarks.len() != 0 { fail bsqlite.Error.Corrupt }
     let place: vehicoule.BookmarkLocation = .Page { layout: vehicoule.Layout { edition, id: 8 }, page: 17 }
     if !old.library.bookmarks.add(vehicoule.BookmarkId { id: 7 }, "Map", place) { fail bsqlite.Error.Corrupt }
-    storage.save(path, old.library, old.sessions, old.metadata, old.history)?
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
 }
 
 priv fn migrate_metadata(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -140,5 +148,5 @@ priv fn migrate_metadata(path: str) needs { std.sys.Fs } fails { bsqlite.Error }
     }
     let old = storage.load(path, 8)?
     if old.history.record(.Album(1), 1) || !old.history.set_recording(false, 2) { fail bsqlite.Error.Corrupt }
-    storage.save(path, old.library, old.sessions, old.metadata, old.history)?
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
 }

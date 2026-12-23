@@ -16,7 +16,7 @@ The tracklist builds a flat recording index and a sorted distinct disc index whe
 
 ## Remaining integration
 
-Database v2 persists recording metadata, including ordered credits, unresolved artists and optional values. Album metadata and occurrence numbers still need durable storage. Exercise provider refresh with absent disc numbers, selective updates and conflicting credits before treating provider metadata as authoritative.
+Database v2 persists recording metadata, including ordered credits, unresolved artists and optional values. Database v4 restores album metadata and occurrence numbers and rebuilds the disc index. Exercise provider refresh with absent disc numbers, selective updates and conflicting credits before treating provider metadata as authoritative.
 
 ## Recording matching
 

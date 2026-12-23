@@ -1,0 +1,75 @@
+namespace storageprobe
+
+priv fn resource_fixture() -> storage.Resources fails { bsqlite.Error } {
+    let r = storage.Resources.new()
+    let artist = vehicoule.Artist { id: 5 }
+    let song = vehicoule.Recording { id: 8 }
+    r.music.put_artist(artist, vehicoule.ArtistInfo { name: "A" })
+    r.music.put_album(12, vehicoule.AlbumInfo { title: "L’été", artist, artwork: .Some(31) })
+    if !r.music.set_occurrences(12, [
+        vehicoule.TrackOccurrence { recording: song, disc_number: .None, track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: song, disc_number: .Some(0), track_number: .Some(2) }
+    ]) { fail bsqlite.Error.Corrupt }
+    let edition = vehicoule.Edition { id: 9 }
+    r.books.put_edition(edition, vehicoule.EditionInfo { work: vehicoule.BookWork { id: 1 }, title: "Vent", language: .Some("fr") })
+    if !r.books.set_chapters(edition, [
+        vehicoule.Chapter { section: 1, title: "Début", byte_len: 64 },
+        vehicoule.Chapter { section: 4, title: "Fin", byte_len: 200 }
+    ]) { fail bsqlite.Error.Corrupt }
+    let film = vehicoule.Film { id: 5 }
+    if !r.video.put_film(film) || !r.video.set_film_cuts(film, [vehicoule.Cut { id: 7 }]) { fail bsqlite.Error.Corrupt }
+    let provider = vehicoule.Provider { id: 2 }
+    r.streams.configure(provider, vehicoule.ProviderAccess { music: true }, true)
+    let stream: vehicoule.Source = .Stream { provider, entry: 3 }
+    r.streams.link(.Track(vehicoule.Recording { id: 4 }), stream) catch { _ => fail bsqlite.Error.Corrupt }
+    let _ = r.streams.reassign(stream, .Track(vehicoule.Recording { id: 4 }), .Track(song)) catch { _ => fail bsqlite.Error.Corrupt }
+    r.streams.link(.Track(song), .Download(1)) catch { _ => fail bsqlite.Error.Corrupt }
+    r.streams.link(.Track(song), .File(2)) catch { _ => fail bsqlite.Error.Corrupt }
+    r.settings.set_disabled(provider, true)
+    r.settings.set_theme(.Graphite)
+    if !r.settings.set_language("fr") || !r.settings.set_region("FR") { fail bsqlite.Error.Corrupt }
+    move r
+}
+
+priv fn check_resources(mut r: storage.Resources, expected: storage.Resources) fails { bsqlite.Error } {
+    if r.music.encode() != expected.music.encode() || r.books.encode() != expected.books.encode() ||
+       r.video.encode() != expected.video.encode() || r.streams.encode_streams() != expected.streams.encode_streams() ||
+       r.settings.encode() != expected.settings.encode() { fail bsqlite.Error.Corrupt }
+    let provider = vehicoule.Provider { id: 2 }
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    if r.streams.resolve(item).is_some() || r.streams.owner(.File(2)).is_some() ||
+       r.streams.owner(.Download(1)).is_some() { fail bsqlite.Error.Corrupt }
+    let access = vehicoule.ProviderAccess { music: true }
+    r.streams.configure(provider, access, r.settings.allows_provider(provider, true))
+    if r.streams.resolve(item).is_some() { fail bsqlite.Error.Corrupt }
+    r.streams.configure(provider, access, true)
+    if r.streams.resolve(item) != .Some(.Stream { provider, entry: 3 }) { fail bsqlite.Error.Corrupt }
+    r.streams.set_enabled(provider, false)
+}
+
+priv fn install_v3(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE legacy (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT, metadata TEXT, history TEXT)")?
+    let _ = db.exec("INSERT INTO legacy SELECT id,3,library,sessions,metadata,history FROM vehicoule_state")?
+    let _ = db.exec("DROP TABLE vehicoule_state")?
+    let _ = db.exec("ALTER TABLE legacy RENAME TO vehicoule_state")?
+}
+
+priv fn interrupt_upgrade(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let _ = tx.exec("DELETE FROM vehicoule_state")?
+        let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN music TEXT")?
+        barrier()?
+    })?
+}
+
+priv fn upgrade_v3(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = storage.load(path, 8)?
+    let expected = initial_state()?
+    if old.history.encode() != expected.history.encode() || old.resources.settings.encode() != vehicoule.DeviceSettings.new().encode() ||
+       old.resources.music.album(12).is_some() { fail bsqlite.Error.Corrupt }
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, resource_fixture()?)?
+}

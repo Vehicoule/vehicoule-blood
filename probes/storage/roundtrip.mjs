@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')
@@ -41,7 +41,12 @@ try {
       await interrupt(binary, phase, db)
       run(phase === 'after' ? 'updated' : 'restore')
     } else run(phase === 'first' ? 'restore' : phase)
-    if (phase === 'large') run('reopen')
+    if (phase === 'v3') {
+      await interrupt(binary, 'interrupted', db)
+      run('upgrade_v3')
+      run('restore')
+    }
+    if (phase === 'large') { run('reopen'); run('mutate'); run('mutated') }
     if (phase === 'upgrade') run('upgraded')
     if (phase === 'migrate') run('migrated')
     console.log(phase + ' library checkpoint passed')

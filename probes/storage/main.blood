@@ -12,7 +12,7 @@ priv fn interrupt_write(path: str, after_commit: bool) needs { std.sys.Fs, std.s
     let state = storage.load(path, 2)?
     change_state(mut state)?
     if after_commit {
-        storage.save(path, state.library, state.sessions, state.metadata, state.history)?
+        storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
         barrier()?
         return
     }
@@ -31,11 +31,16 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
     match mode {
         "save" => {
             let state = initial_state()?
-            storage.save(path, state.library, state.sessions, state.metadata, state.history)?
+            storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
         }
         "restore" | "updated" => check_state(path, mode == "updated")?
+        "mutate" => mutate_large(path)?
+        "mutated" => verify_mutation(path)?
         "large" => save_large(path)?
         "reopen" => restore_large(path)?
+        "v3" => install_v3(path)?
+        "interrupted" => interrupt_upgrade(path)?
+        "upgrade_v3" => upgrade_v3(path)?
         "upgrade" => migrate_metadata(path)?
         "upgraded" => {
             let state = storage.load(path, 9)?
@@ -64,7 +69,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "missing" => {
             if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
         }
-        "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
+        "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

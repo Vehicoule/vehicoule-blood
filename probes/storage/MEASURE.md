@@ -1,0 +1,39 @@
+# Large storage checkpoint benchmark
+
+`measure.mjs` measures the `large`, `reopen` and `mutate` modes from `main.blood` and `scale.blood`. The fixture contains 10,000 mixed items and 2,500 recording metadata rows and is saved as database v4. The extra catalogues are empty in this scale fixture.
+
+## Run
+
+From the repository root:
+
+```sh
+node probes/storage/measure.mjs --runs 5
+```
+
+The script can also be invoked by absolute path from another directory. It requires macOS, Node.js, Blood 0.0.19, and `/usr/bin/time -l`.
+
+- The default is 5 runs; `--runs` accepts 1 through 10. Each run uses a new temporary database.
+- Each iteration measures a no-argument process (expected exit 2), then `large`, then `reopen` in separate fresh processes. The reopen uses the database just written by `large` and verifies every fixture item. A third process loads the database, clears one favorite and saves the full checkpoint. A fourth verifies the edit.
+- The probe is built once with `blood build --release`; the build timeout is 180 seconds. `--timeout-ms` bounds each measured process from 1,000 through 120,000 ms (default 60,000 ms).
+- `elapsedMs`, `userMs`, and `systemMs` come from `/usr/bin/time -l`. `wallMs` is measured by Node and includes the `time` wrapper. `peakRssBytes` is the macOS `maximum resident set size` value in bytes.
+- `elapsedMinusStartupMs` is the approximate difference between the phase and the separate no-argument startup measurement; it is not an independent phase measurement. RSS is reported for the whole measured process and is not subtracted.
+- `dbBytes` is the database file size after save, reopen and mutation. JSON is written to stdout, with diagnostics on stderr. The temporary binary and databases are removed in a `finally` block, including on failure.
+- Timeouts are operational bounds, not performance gates. The script defines no performance target or regression threshold.
+
+## Observations
+
+Five release runs per schema on an Apple M5, macOS 27.3 arm64, 16 GiB RAM, Blood 0.0.19, Node 24.22.3. The v3 measurement used the storage code at 046ba58. The v4 run added the mutation case. Wall time includes process startup and the timing wrapper. The coarse system timer sometimes returned zero for a full reopen. Use the high-resolution wall measurements below.
+
+| Schema | Operation | Median wall ms | Wall range ms | Maximum RSS bytes | File bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| v3 | save | 23.14 | 22.535–40.592 | 13549568 | 806912 |
+| v3 | reopen | 5.72 | 5.183–7.564 | 10993664 | 806912 |
+| v4 | save | 22.34 | 22.176–43.92 | 13975552 | 806912 |
+| v4 | reopen | 5.275 | 4.869–7.377 | 11747328 | 806912 |
+| v4 | mutate | 25.963 | 23.42–31.008 | 18399232 | 806912 |
+
+The mutation case includes a full load, one in-memory change, outgoing and existing state validation and a transactional rewrite. Keep this work off the frame path. These figures do not isolate the cost of the in-memory favorite action.
+
+## Limits
+
+The measurements cover one host with synthetic content. They do not establish an Android performance budget or exercise a full media catalogue. Recheck on target hardware before setting thresholds.
