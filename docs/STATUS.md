@@ -14,7 +14,7 @@ Blood 0.0.20 passed 521 core and application tests without the verdict cache. Th
 - Manual music navigation, bounded LRC parsing, catalogue-checked video playback, track selection and bookmark editing work through Application with synthetic data. Checked playlist edits reject stale revisions across concurrent edits, recreation and session changes. Local file verification rejects retired callbacks and preserves canonical items on relink.
 - The [Dart bridge probe](migration/flutter-bridge.md) passed 100 synchronous sessions and 39 asynchronous commands on macOS. The native wire driver passes ten API fixtures, queued reattachment, cancellation and restart. Both libraries cross-compile for Android arm64 API 28 with 16 KiB segment alignment. The [debug Flutter runners](migration/flutter-shell.md#verified-debug-applications) use the reference PlaybackShell on macOS and the Android 14 emulator. Row and mini-player favorite changes work through API v1. Background resume keeps the favorite on Android. The [lifecycle tests](migration/flutter-bridge.md#lifecycle) cover writes during reconnect and shutdown. The v4 checkpoint restores favorites across cold launches on both platforms.
 - [Books](../core/books.blood) validate bookmark coordinates against known chapter and layout bounds. [History](../core/history.blood) preserves retention, order, opt-out and the last sequence across process restarts.
-- [Search](core/search.md) and [downloads](core/downloads.md) accept controlled host events. A host deadline settles one provider and preserves partial results. Real provider I/O and offline storage remain open.
+- [Search](core/search.md) and [downloads](core/downloads.md) accept controlled host events. A host deadline settles one provider and preserves partial results. Live search and remote downloads remain open.
 - [Journey coverage](migration/parity.md) covers stream correction and undo, audio interruptions and decoder replacement with fresh loads. Application merges progress per cut, edition or layout and protects the active cut. Music pages use indexed disc groups. Lyrics callbacks and attached clients reject stale operations. Real host retries and cross-device transport remain open.
 
 ## M2 exit evidence
@@ -60,6 +60,14 @@ The [v5 measurements](../probes/storage/MEASURE.md#dense-v5-catalogue) include 1
 
 ### In-process signed guests
 
+#### Live lyrics on macOS
+
+Run `sh probes/providers/host.sh live-lyrics` to send a fixed public track, artist and duration to LRCLIB. The command builds from pinned sources with Cargo offline, then explicitly enables the network for the probe. No credentials or library data are used. The live build rejects recorded commands and the default build has no live handler. Android remains offline.
+
+On 2026-12-23 the Blood caller checked provider eligibility at planning and dispatch. The signed LRCLIB guest invoked the native HTTP client with its catalogue allowlist. The host retired the grant and checked the response identity. Blood applied the timed lyrics to the active load and rejected replay after load replacement. The test does not log the URL or lyrics. The host uses its fixed 15-second call deadline and the script bounds the process to 30 seconds. Per-host rate limiting, live cancellation, continuous playback and real media transfers remain untested.
+
+#### Recorded guest calls
+
 Run `sh probes/providers/host.sh` on macOS arm64 with cached Cargo dependencies and both pinned sibling repositories. The [driver](../probes/providers/host.sh) archives both revisions before compiling the [reference host adapter](../probes/providers/host/src/lib.rs). The [Blood caller](../probes/providers/main.blood) checks a disabled provider, then calls the native adapter with an eight-byte buffer and a 1 MiB buffer. Each call creates a fresh runtime with default limits, verifies the signed catalogue at the current time, activates LRCLIB 0.3.0 and replays one recorded GET. The short buffer remains intact. Application accepts the returned timeline on the active load and ignores it on a replacement load.
 
 The same driver activates YTM 0.4.1 for search and resolution. A round-tripped explicit ID binding maps one hit to a known recording. Other hits remain unresolved. Blood requests resolution by the original opaque ID. The adapter checks the response ID and a nonempty list of HTTPS streams, then discards the recorded URLs. Disabling the provider prevents further selection. The [search tests](../app/provider_search_tests.blood) cover stale responses, mixed media, conflicting kinds, malformed output and partial failure. The core and application suite passed 521 tests without cached verdicts.
@@ -76,7 +84,7 @@ The same APK passed [audio recovery](../probes/media/android/AudioCheck.java) on
 
 Run `sh probes/providers/device.sh` on macOS with the Android 36 SDK, build tools 36.0.0, NDK 30.0.16248370, a JDK, the standard Android debug keystore and the Rust arm64 Android target. The [builder](../probes/providers/device.sh) produces `probes/providers/.blood/device/provider.apk`. Install it on an arm64 emulator and launch Vehicoule Provider Check (`org.vehicoule.providercheck`). A worker thread calls the same Blood entry point as the macOS probe through JNI. Nonzero Blood results or runtime traps fail the check. The Android 14 emulator reported PASS for LRCLIB and YTM. The [manifest](../probes/providers/device/AndroidManifest.xml) requests no permissions. The [cross-build](../probes/providers/android.sh) also checks Bionic, the exported adapter entry point and 16 KiB segment alignment.
 
-The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live HTTP, trust state across launches, reuse across Blood calls and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
+The adapter embeds public trust data, the two signed Wasm releases and recorded HTTP responses from the pinned archive. It verifies the catalogue against the current clock on every invocation. Both platforms use controlled queries and grants. Live Android HTTP, trust state across launches, reuse across Blood calls and Flutter playback remain open. The debug APK includes test fixtures and is unsuitable for distribution.
 
 The [macOS release measurement](../probes/providers/MEASURE.md) passed ABI checks and 24 timed processes. Median YTM search took 6.751 ms with recorded HTTP and a fresh runtime. The first library load took 217.221 ms separately. The [Android measurements](../probes/providers/MEASURE.md#android-14-emulator-arm64) cover 18 complete offline runs across three fresh processes.
 
@@ -88,7 +96,7 @@ The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-maco
 
 ## Next
 
-1. Connect the verified local media paths to playback controls and test live provider access. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
+1. Connect the verified local media paths to playback controls and test live search and resolution. D06 still needs reuse across Blood calls, cancellation during computation and real grant enforcement. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 

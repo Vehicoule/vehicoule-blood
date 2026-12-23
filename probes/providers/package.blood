@@ -3,7 +3,7 @@ Package {
     entry: "providerprobe.main"
     deps: [Dep { name: "vehicoule" }, Dep { name: "app" }]
     ffi: Ffi {
-        symbols: ["read_fixture", "vc_provider_check"]
+        symbols: ["live_enabled", "read_fixture", "vc_provider_check"]
         common: Link { c_sources: ["fixture.c"] }
     }
 }

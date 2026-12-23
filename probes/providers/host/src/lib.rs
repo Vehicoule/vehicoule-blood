@@ -1,6 +1,6 @@
-//! Offline signed guest experiment. host.sh builds only from archived sibling pins.
+//! Signed guest experiment. host.sh builds only from archived sibling pins.
 //! Trust materials, verified guests and recorded fixtures are embedded at compile time
-//! via `include_bytes!` from the isolated git archive. No runtime file or network IO.
+//! via `include_bytes!` from the isolated git archive. Network access requires both the live feature and the explicit live command.
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,6 +57,11 @@ pub unsafe extern "C" fn fixture_invoke(
 }
 
 fn run(command: &[u8]) -> Result<Vec<u8>, String> {
+    // A missing mode flag must never turn a live check into a recorded success.
+    #[cfg(feature = "live")]
+    if command != b"live-lyrics" {
+        return Err("live build refuses fixture commands".into());
+    }
     let runtime = PluginRuntime::new(Limits::default());
     let now = time::OffsetDateTime::now_utc();
     let verification = runtime
@@ -73,6 +78,8 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
     );
 
     let (plugin, fixture) = match command {
+        #[cfg(feature = "live")]
+        b"live-lyrics" => ("org.vehicoule.lrclib", "lrclib"),
         b"lyrics" => ("org.vehicoule.lrclib", "lrclib"),
         b"search" | b"BSTsnWoslP4" => ("org.vehicoule.ytm", "ytm"),
         _ => return Err("unrecorded operation".into()),
@@ -91,6 +98,11 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         .activate(index, &entry.id, wasm_bytes)
         .map_err(|e| format!("activate failed: {e}"))?;
     eprintln!("activated: {} {}", manifest.id, manifest.version);
+
+    #[cfg(feature = "live")]
+    if command == b"live-lyrics" {
+        return live_lyrics(&runtime, plugin);
+    }
 
     let fixture_bytes = match fixture {
         "lrclib" => LRCLIB_FIXTURE,
@@ -229,3 +241,54 @@ mod negative;
 mod reuse;
 #[cfg(test)]
 mod test_support;
+
+#[cfg(feature = "live")]
+fn live_lyrics(runtime: &PluginRuntime, plugin: &str) -> Result<Vec<u8>, String> {
+    use vehicoule_plugins_host::HostError;
+    // The blocking FFI caller stays outside Tokio. Only the HTTP driver runs there.
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|_| "HTTP executor unavailable")?;
+    let input = LyricsInput {
+        title: "Bohemian Rhapsody".into(),
+        artists: vec!["Queen".into()],
+        album: None,
+        duration_ms: Some(354_000),
+        isrc: None,
+    };
+    let grant = runtime.grant_for(plugin).ok_or("missing native grant")?;
+    let result: Result<LyricsOutput, _> = runtime.invoke(
+        plugin,
+        "lyrics",
+        &input,
+        vehicoule_egress::CallCancel::new(),
+        executor.handle().clone(),
+    );
+    runtime.deactivate(plugin);
+    if !grant.is_revoked() {
+        return Err("grant remained active".into());
+    }
+    // Never print transport errors, request data, or response text.
+    let output = result.map_err(|error| match error {
+        HostError::Domain(e) => {
+            format!("LRCLIB {:?}, retry after {:?} ms", e.code, e.retry_after_ms)
+        }
+        HostError::Offline(_) => "offline".into(),
+        HostError::Timeout | HostError::UpstreamTimeout(_) => "timeout".into(),
+        HostError::PolicyDenied(_) => "policy denied".into(),
+        HostError::Revoked => "revoked".into(),
+        HostError::Cancelled => "cancelled".into(),
+        _ => "host failure".into(),
+    })?;
+    if output.provider_id.is_empty()
+        || output.instrumental
+        || output.synced_lyrics.is_none()
+        || !output.track_name.eq_ignore_ascii_case(&input.title)
+        || !output.artist_name.eq_ignore_ascii_case(&input.artists[0])
+    {
+        return Err("unexpected live track or missing timed lyrics".into());
+    }
+    serde_json::to_vec(&output).map_err(|_| "serialization failed".into())
+}

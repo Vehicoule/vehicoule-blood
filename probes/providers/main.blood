@@ -1,11 +1,13 @@
 namespace providerprobe
 
 extern service Fixture {
+    fn live_enabled() -> i64 = "live_enabled"
     fn invoke(input: [u8], mut out: [u8]) -> i64 = "read_fixture"
 }
 
 pub fn main() -> u8 {
     provide { Fixture, std.mem.Arena } {
+        let online = Fixture.live_enabled() == 1
         let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
         let song = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 1 }
         let .Some(active) = model.play_music(song) else { return 2 }
@@ -14,13 +16,17 @@ pub fn main() -> u8 {
         let c = app.LyricsCoordinator.new()
         if model.plan_lyrics(mut c, catalog, [provider]) is .Some(.Fetch { .. }) { return 3 }
         catalog.configure(provider, vehicoule.ProviderAccess { lyrics: true }, true)
-        let .Some(.Fetch { request, .. }) = model.plan_lyrics(mut c, catalog, [provider]) else { return 4 }
+        let .Some(plan) = model.plan_lyrics(mut c, catalog, [provider]) else { return 4 }
+        let .Fetch { request, provider: allowed } = model.authorize_lyrics(mut c, catalog, plan) else { return 4 }
+        if allowed != provider { return 4 }
 
-        let short = std.slice.new<u8>(8, 0xCD)
-        if Fixture.invoke("lyrics", mut short) != -2 { return 5 }
-        for byte in short { if byte != 0xCD { return 6 } }
+        if !online {
+            let short = std.slice.new<u8>(8, 0xCD)
+            if Fixture.invoke("lyrics", mut short) != -2 { return 5 }
+            for byte in short { if byte != 0xCD { return 6 } }
+        }
         let out = std.slice.new<u8>(1048576, 0)
-        let n = Fixture.invoke("lyrics", mut out)
+        let n = Fixture.invoke(if online { "live-lyrics" } else { "lyrics" }, mut out)
         if n <= 0 || n.to_u64() > out.len() { return 7 }
         let text = std.bytes.to_str(out[0..n.to_u64()]) catch { std.Malformed { .. } => return 8 }
         let reply = model.receive_provider_lyrics(mut c, request, provider, text) catch { std.json.Bad { .. } => return 9 }
@@ -33,6 +39,7 @@ pub fn main() -> u8 {
         if model.play_music(song).is_none() { return 15 }
         let stale = model.receive_provider_lyrics(mut c, late, provider, text) catch { std.json.Bad { .. } => return 16 }
         if stale != .Ignored || model.lyrics().is_some() { return 17 }
+        if online { return 0 }
         return search_and_resolve(mut out) catch {
             vehicoule.BindConflict.PluginBound { .. } => return 31
             vehicoule.BindConflict.ProviderBound { .. } => return 31

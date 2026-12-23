@@ -19,3 +19,17 @@ int64_t read_fixture(const uint8_t *input, uint64_t len, uint8_t *out, uint64_t 
     }
     return invoke(input, len, out, capacity);
 }
+
+#ifndef __ANDROID__
+#include <stdlib.h>
+#include <string.h>
+#endif
+
+int64_t live_enabled(void) {
+#ifdef __ANDROID__
+    return 0;
+#else
+    const char *mode = getenv("VEHICOULE_PROVIDER_MODE");
+    return mode && strcmp(mode, "live-lyrics") == 0;
+#endif
+}
