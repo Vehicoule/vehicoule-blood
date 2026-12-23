@@ -119,13 +119,14 @@ impl ui.App<MusicAction> for MusicLibrary {
 }
 
 priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicoule.Recording, ink: ui.Color, muted: ui.Color, player: bool) {
-    let .Some(info) = s.model.track_info(track) else { return }
+    let metadata = s.model.track_info(track)
+    let artwork: Option<u64> = if metadata is .Some(info) { info.artwork } else { .None }
     let unavailable = app.availability(s.catalog, .Track(track)) == .Unavailable
     let tint = if unavailable { muted } else { ink }
     let image = v.style(ui.Style { bg: .Some(muted.with_alpha(0.14)), radius: 14.0, clip_children: true })
     v.stack("art", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), style: image }) { v =>
-        let art = if info.artwork == .Some(2) { s.coast } else { s.cover }
-        if info.artwork.is_some() && !art.is_none() {
+        let art = if artwork == .Some(2) { s.coast } else if artwork == .Some(1) { s.cover } else { ui.ImageId { raw: 0 } }
+        if !art.is_none() {
             v.image("cover", ui.Size { w: 52.0, h: 52.0 }, art)
         } else {
             v.col("missing", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
@@ -133,9 +134,17 @@ priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicou
             }
         }
     }
+    v.decorative()
     v.col("meta", ui.Box { w: .Fill, gap: 3.0 }) { v =>
-        v.text_box("title", info.title, .Fill, .Hug, v.style(label(tint, 16.0, ui.FACE_SEMIBOLD)))
-        v.text_box("artist", info.artist, .Fill, .Hug, v.style(label(muted, 14.0, ui.FACE_REGULAR)))
+        let title = v.style(label(tint, 16.0, ui.FACE_SEMIBOLD))
+        let artist = v.style(label(muted, 14.0, ui.FACE_REGULAR))
+        let unknown = if s.french { "Titre inconnu" } else { "Unknown track" }
+        if metadata is .Some(info) {
+            v.text_box("title", if info.title.is_empty() { unknown } else { info.title }, .Fill, .Hug, title)
+            if !info.artist.is_empty() { v.text_box("artist", info.artist, .Fill, .Hug, artist) }
+        } else {
+            v.text_box("title", unknown, .Fill, .Hug, title)
+        }
         if unavailable && !player {
             v.text("status", if s.french { "Indisponible" } else { "Unavailable" }, v.style(label(muted, 12.0, ui.FACE_SEMIBOLD)))
         }

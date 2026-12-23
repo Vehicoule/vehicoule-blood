@@ -54,3 +54,44 @@ test "library rows and player share favorites across input, deletion and view re
     music_click(mut fresh, mut s, mut sh, button)
     assert s.model.active().is_some() && s.model.active() != current
 }
+
+test "missing metadata preserves the player, favorites and focus through a late refresh" {
+    for french in [true, false] {
+        let image = ui.ImageId { raw: 1 }
+        let s = music_fixture(french, french, image, image)?
+        let song = vehicoule.Recording { id: 20 }
+        let lib = vehicoule.Library.new()
+        lib.append(s.playlist, song)
+        s.model = app.Application.new(move lib, vehicoule.Sessions.new(2))
+        let entry = s.model.enqueue(song)
+        let now = s.model.play_music(entry)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<MusicAction>(64, 390.0, 720.0)
+        w.prefer(.Instant)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        let root = ui.key("music")
+        let row = root.child("scroll").child("tracks").child("track-1")
+        let player = root.child("player")
+        for parent in [row, player] {
+            assert w.rect_of(music_fav(parent)).is_some()
+            let title = w.a11y.speak(parent.child("meta").child("title"))
+            assert title.starts_with(if french { "Titre inconnu" } else { "Unknown track" })
+            let note = parent.child("art").child("missing").child("note")
+            assert w.rect_of(note).is_some() && w.a11y.node(note).is_none()
+        }
+        w.input(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} })
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert w.focused() == music_fav(row)
+        w.input(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+        assert s.model.is_favorite(.Track(song))
+        let _ = s.model.set_track_info(song, vehicoule.TrackInfo { title: "Signal", artist: "Ada", artwork: .Some(1) })
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert w.focused() == music_fav(row) && s.model.active() == now
+        for parent in [row, player] {
+            assert w.a11y.speak(parent.child("meta").child("title")).starts_with("Signal")
+            assert w.rect_of(parent.child("art").child("cover")).is_some()
+            assert w.a11y.speak(music_fav(parent)).ends_with("selected")
+        }
+    }
+}
