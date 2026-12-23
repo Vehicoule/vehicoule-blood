@@ -1,4 +1,4 @@
-namespace app
+namespace vehicoule
 
 priv fn empty_provider_refs_snapshot() -> str {
     "{\"version\":1,\"providers\":[],\"media\":[]}"
@@ -18,9 +18,9 @@ priv fn provider_refs_decode_rejected(data: str) -> bool {
 
 test "provider refs snapshot round-trip preserves opaque IDs and both lookup directions" {
     let refs = ProviderRefs.new()
-    let ytm = vehicoule.Provider { id: 8 }
-    let quoted = vehicoule.Provider { id: 9 }
-    let empty = vehicoule.Provider { id: 0 }
+    let ytm = Provider { id: 8 }
+    let quoted = Provider { id: 9 }
+    let empty = Provider { id: 0 }
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_provider(" Quote\" \\ é ", quoted)?
     refs.bind_provider("", empty)?
@@ -54,8 +54,8 @@ test "provider refs snapshot round-trip preserves opaque IDs and both lookup dir
 
 test "provider refs snapshot encoding is deterministic and canonical" {
     let a = ProviderRefs.new()
-    a.bind_provider("z", vehicoule.Provider { id: 2 })?
-    a.bind_provider("a", vehicoule.Provider { id: 1 })?
+    a.bind_provider("z", Provider { id: 2 })?
+    a.bind_provider("a", Provider { id: 1 })?
     a.bind_media("z", "b", 2)?
     a.bind_media("z", "a", 1)?
     a.bind_media("a", "z", 3)?
@@ -64,8 +64,8 @@ test "provider refs snapshot encoding is deterministic and canonical" {
     b.bind_media("a", "z", 3)?
     b.bind_media("z", "a", 1)?
     b.bind_media("z", "b", 2)?
-    b.bind_provider("a", vehicoule.Provider { id: 1 })?
-    b.bind_provider("z", vehicoule.Provider { id: 2 })?
+    b.bind_provider("a", Provider { id: 1 })?
+    b.bind_provider("z", Provider { id: 2 })?
 
     let expected = "{\"version\":1,\"providers\":[{\"plugin\":\"a\",\"provider\":1},{\"plugin\":\"z\",\"provider\":2}],\"media\":[{\"plugin\":\"a\",\"media\":\"z\",\"entry\":3},{\"plugin\":\"z\",\"media\":\"a\",\"entry\":1},{\"plugin\":\"z\",\"media\":\"b\",\"entry\":2}]}"
     assert a.encode()? == expected
@@ -154,7 +154,7 @@ test "provider refs snapshot decoder enforces ID byte and input byte bounds" {
     let at_id_limit = std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES)
     let valid_id = provider_refs_with_providers("{\"plugin\":\"${at_id_limit}\",\"provider\":1}")
     let restored = ProviderRefs.decode(valid_id)?
-    assert restored.plugin_for(vehicoule.Provider { id: 1 }) == .Some(at_id_limit)
+    assert restored.plugin_for(Provider { id: 1 }) == .Some(at_id_limit)
 
     let valid = empty_provider_refs_snapshot()
     let padding = MAX_PROVIDER_REFS_SNAPSHOT_BYTES - valid.len()
@@ -179,13 +179,13 @@ test "provider refs snapshot encoder enforces ID row and output byte bounds" {
     let long_refs = ProviderRefs.new()
     long_refs.bind_provider(
         std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES + 1),
-        vehicoule.Provider { id: 1 }
+        Provider { id: 1 }
     )?
     assert (try long_refs.encode()).is_err()
 
     let too_many = ProviderRefs.new()
     for i in 0..(MAX_PROVIDER_REFS_SNAPSHOT_ROWS + 1) {
-        too_many.bind_provider("p${i}", vehicoule.Provider { id: i })?
+        too_many.bind_provider("p${i}", Provider { id: i })?
     }
     assert (try too_many.encode()).is_err()
 
@@ -195,7 +195,22 @@ test "provider refs snapshot encoder enforces ID row and output byte bounds" {
         let suffix = "${i}"
         let plugin = "${std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES - 20)}${std.text.repeat("0", 20 - suffix.len())}${suffix}"
         assert plugin.len() == MAX_PROVIDER_REF_ID_BYTES
-        too_large.bind_provider(move plugin, vehicoule.Provider { id: i })?
+        too_large.bind_provider(move plugin, Provider { id: i })?
     }
     assert (try too_large.encode()).is_err()
+}
+
+test "provider refs snapshot supports ten thousand entries per family" {
+    let refs = ProviderRefs.new()
+    for i in 0..10000 {
+        refs.bind_provider("plugin-${i}", Provider { id: i })?
+        refs.bind_media("plugin-${i}", "media-${i}", i)?
+    }
+    let data = refs.encode()?
+    assert data.len() <= MAX_PROVIDER_REFS_SNAPSHOT_BYTES
+    let restored = ProviderRefs.decode(data)?
+    assert restored.encode()? == data
+    assert restored.provider_for("plugin-9999") == .Some(Provider { id: 9999 })
+    assert restored.entry_for("plugin-9999", "media-9999") == .Some(9999)
+    assert restored.media_for("plugin-0", 0) == .Some("media-0")
 }

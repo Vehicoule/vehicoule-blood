@@ -34,11 +34,11 @@ pub fn main() -> u8 {
         let stale = model.receive_provider_lyrics(mut c, late, provider, text) catch { std.json.Bad { .. } => return 16 }
         if stale != .Ignored || model.lyrics().is_some() { return 17 }
         return search_and_resolve(mut out) catch {
-            app.BindConflict.PluginBound { .. } => return 31
-            app.BindConflict.ProviderBound { .. } => return 31
-            app.BindConflict.MediaBound { .. } => return 31
-            app.BindConflict.EntryBound { .. } => return 31
-            app.InvalidProviderRefsSnapshot { .. } => return 32
+            vehicoule.BindConflict.PluginBound { .. } => return 31
+            vehicoule.BindConflict.ProviderBound { .. } => return 31
+            vehicoule.BindConflict.MediaBound { .. } => return 31
+            vehicoule.BindConflict.EntryBound { .. } => return 31
+            vehicoule.InvalidProviderRefsSnapshot { .. } => return 32
             vehicoule.UnsupportedStream { .. } => return 33
             vehicoule.SourceConflict { .. } => return 34
             std.Malformed { .. } => return 35
@@ -49,14 +49,14 @@ pub fn main() -> u8 {
 
 // An explicit fixture binding represents a previously identified recording.
 // Other search hits remain available for independent matching.
-priv fn search_and_resolve(mut out: [u8]) -> u8 needs { Fixture } fails { app.BindConflict, app.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
+priv fn search_and_resolve(mut out: [u8]) -> u8 needs { Fixture } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.UnsupportedStream, vehicoule.SourceConflict, std.Malformed, std.json.Bad } {
     let plugin = "org.vehicoule.ytm"
     let ytm = vehicoule.Provider { id: 2 }
     let track: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
-    let original = app.ProviderRefs.new()
+    let original = vehicoule.ProviderRefs.new()
     original.bind_provider(plugin.clone(), ytm)?
     original.bind_media(plugin.clone(), "BSTsnWoslP4", 7)?
-    let refs = app.ProviderRefs.decode(original.encode()?)?
+    let refs = vehicoule.ProviderRefs.decode(original.encode()?)?
     let catalog = vehicoule.Catalog.for_host()
     catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, true)
     catalog.link_stream(track, ytm, 7)?

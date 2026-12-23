@@ -1,9 +1,9 @@
-namespace app
+namespace vehicoule
 
 test "provider refs bind plugin IDs one to one with reverse lookup" {
     let refs = ProviderRefs.new()
-    let ytm = vehicoule.Provider { id: 8 }
-    let other = vehicoule.Provider { id: 9 }
+    let ytm = Provider { id: 8 }
+    let other = Provider { id: 9 }
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     assert refs.provider_for("org.vehicoule.ytm") == .Some(ytm)
@@ -14,8 +14,8 @@ test "provider refs bind plugin IDs one to one with reverse lookup" {
 
 test "provider refs reject conflicting plugin binds without changes" {
     let refs = ProviderRefs.new()
-    let ytm = vehicoule.Provider { id: 8 }
-    let other = vehicoule.Provider { id: 9 }
+    let ytm = Provider { id: 8 }
+    let other = Provider { id: 9 }
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     let .Err(.PluginBound { existing }) = try refs.bind_provider("org.vehicoule.ytm", other) else { fail NotFound {} }
     assert existing == ytm
@@ -77,18 +77,18 @@ test "provider refs never infer identity from string shape" {
     assert refs.entry_for("org.vehicoule.ytm", "007") == .Some(7)
     assert refs.entry_for("org.vehicoule.ytm", "7") == .None
     assert refs.entry_for("org.vehicoule.ytm", "7.0") == .None
-    refs.bind_provider("org.vehicoule.ytm", vehicoule.Provider { id: 7 })?
-    assert refs.provider_for("org.vehicoule.ytm") == .Some(vehicoule.Provider { id: 7 })
+    refs.bind_provider("org.vehicoule.ytm", Provider { id: 7 })?
+    assert refs.provider_for("org.vehicoule.ytm") == .Some(Provider { id: 7 })
     assert refs.provider_for("7") == .None
-    assert refs.plugin_for(vehicoule.Provider { id: 7 }) == .Some("org.vehicoule.ytm")
+    assert refs.plugin_for(Provider { id: 7 }) == .Some("org.vehicoule.ytm")
 }
 
 test "provider refs keep plugin and media bindings independent" {
     let refs = ProviderRefs.new()
     refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
     assert refs.provider_for("org.vehicoule.ytm") == .None
-    refs.bind_provider("org.vehicoule.ytm", vehicoule.Provider { id: 8 })?
+    refs.bind_provider("org.vehicoule.ytm", Provider { id: 8 })?
     assert refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") == .Some(42)
     assert refs.media_for("org.vehicoule.ytm", 42) == .Some("dQw4w9WgXcQ")
-    assert refs.plugin_for(vehicoule.Provider { id: 8 }) == .Some("org.vehicoule.ytm")
+    assert refs.plugin_for(Provider { id: 8 }) == .Some("org.vehicoule.ytm")
 }

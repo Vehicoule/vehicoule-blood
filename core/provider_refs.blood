@@ -1,4 +1,4 @@
-namespace app
+namespace vehicoule
 
 /// Explicit one-to-one bindings between the opaque identities of the pinned
 /// plugin contract and device-local catalog entry IDs. Plugin IDs are the
@@ -13,8 +13,8 @@ namespace app
 /// stay independent. A conflicting bind fails without changing the registry;
 /// rebinding the same pair is a no-op.
 pub struct ProviderRefs {
-    priv plugins: Map<str, vehicoule.Provider>
-    priv providers: Map<vehicoule.Provider, str>
+    priv plugins: Map<str, Provider>
+    priv providers: Map<Provider, str>
     priv media: Map<PluginMedia, u64>
     priv entries: Map<PluginEntry, str>
 }
@@ -39,7 +39,7 @@ priv struct PluginEntry {
 @derive(Eq)
 pub enum BindConflict {
     /// The plugin ID already names another provider entry.
-    PluginBound { existing: vehicoule.Provider }
+    PluginBound { existing: Provider }
     /// The provider entry already names another plugin ID.
     ProviderBound { existing: str }
     /// The plugin-scoped media ID already names another stream entry.
@@ -55,7 +55,7 @@ pub fn ProviderRefs.new() -> ProviderRefs {
 /// Bind an opaque plugin ID to an existing provider entry, in both
 /// directions. The same pair is a no-op; a plugin ID or entry already bound
 /// to a different partner fails with BindConflict and changes nothing.
-pub fn ProviderRefs.bind_provider(mut refs: ProviderRefs, move plugin: str, provider: vehicoule.Provider) fails { BindConflict } {
+pub fn ProviderRefs.bind_provider(mut refs: ProviderRefs, move plugin: str, provider: Provider) fails { BindConflict } {
     if refs.plugins.lookup(plugin) is .Some(existing) {
         if existing != provider { fail .PluginBound { existing } }
         return
@@ -69,12 +69,12 @@ pub fn ProviderRefs.bind_provider(mut refs: ProviderRefs, move plugin: str, prov
 }
 
 /// The provider entry bound to a plugin ID, or .None.
-pub fn ProviderRefs.provider_for(refs: ProviderRefs, plugin: str) -> Option<vehicoule.Provider> {
+pub fn ProviderRefs.provider_for(refs: ProviderRefs, plugin: str) -> Option<Provider> {
     refs.plugins.lookup(plugin)
 }
 
 /// The plugin ID bound to a provider entry, or .None.
-pub fn ProviderRefs.plugin_for(refs: ProviderRefs, provider: vehicoule.Provider) -> Option<str> {
+pub fn ProviderRefs.plugin_for(refs: ProviderRefs, provider: Provider) -> Option<str> {
     refs.providers.lookup(provider)
 }
 

@@ -36,7 +36,7 @@ priv fn ps_items_payload(count: u64) -> str {
 
 test "a bound media ID adapts to its canonical catalog item" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
     let track: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
@@ -55,7 +55,7 @@ test "a bound media ID adapts to its canonical catalog item" {
 
 test "unresolved opaque refs are reported distinctly and never inferred by title" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
     refs.bind_media("org.vehicoule.ytm", "gone456", 43)?
@@ -88,7 +88,7 @@ test "unresolved opaque refs are reported distinctly and never inferred by title
 test "stale and wrong callbacks are ignored before parse" {
     let ytm = ps_provider(8)
     let other = ps_provider(9)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_provider("org.vehicoule.other", other)?
     let catalog = vehicoule.Catalog.new()
@@ -114,7 +114,7 @@ test "stale and wrong callbacks are ignored before parse" {
 
 test "a malformed payload on a current request fails and leaves the provider pending" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     let catalog = vehicoule.Catalog.new()
     let coordinator = SearchCoordinator.new(4)
@@ -133,7 +133,7 @@ test "a malformed payload on a current request fails and leaves the provider pen
 test "partial failures preserve other providers' adapted results" {
     let ytm = ps_provider(8)
     let other = ps_provider(9)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_provider("org.vehicoule.other", other)?
     refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
@@ -165,7 +165,7 @@ test "partial failures preserve other providers' adapted results" {
 
 test "payload and item bounds are enforced" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     let catalog = vehicoule.Catalog.new()
     let coordinator = SearchCoordinator.new(6)
@@ -188,7 +188,7 @@ test "payload and item bounds are enforced" {
 
 test "the coordinator limit and canonical dedup bound adapted items" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_media("org.vehicoule.ytm", "a", 42)?
     refs.bind_media("org.vehicoule.ytm", "b", 43)?
@@ -224,7 +224,7 @@ test "the coordinator limit and canonical dedup bound adapted items" {
 test "media IDs stay scoped to their plugin" {
     let ytm = ps_provider(8)
     let other = ps_provider(9)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     refs.bind_provider("org.vehicoule.other", other)?
     refs.bind_media("org.vehicoule.other", "shared", 7)?
@@ -252,7 +252,7 @@ test "media IDs stay scoped to their plugin" {
 
 test "an empty items array settles the provider with no items" {
     let ytm = ps_provider(8)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("org.vehicoule.ytm", ytm)?
     let catalog = vehicoule.Catalog.new()
     let coordinator = SearchCoordinator.new(9)
@@ -268,7 +268,7 @@ test "an empty items array settles the provider with no items" {
 
 test "a reused opaque id cannot turn an album hit into a track" {
     let provider = ps_provider(1)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("p", provider)?
     refs.bind_media("p", "same", 7)?
     let catalog = vehicoule.Catalog.new()
@@ -283,7 +283,7 @@ test "a reused opaque id cannot turn an album hit into a track" {
 
 test "unbound results respect the planned media filter" {
     let provider = ps_provider(1)
-    let refs = ProviderRefs.new()
+    let refs = vehicoule.ProviderRefs.new()
     refs.bind_provider("p", provider)?
     let caps = SearchCapabilities { search: true, track: true, album: true, video: false, book: false }
     let plan = plan_search([SearchProvider { provider, capabilities: caps, enabled: true, priority: 1 }], .Album)

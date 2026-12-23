@@ -1,9 +1,9 @@
-namespace app
+namespace vehicoule
 
 /// Maximum UTF-8 byte length of a version 1 ProviderRefs snapshot.
-pub const MAX_PROVIDER_REFS_SNAPSHOT_BYTES: u64 = 1048576
-/// Maximum provider and media assignment rows in one snapshot.
-pub const MAX_PROVIDER_REFS_SNAPSHOT_ROWS: u64 = 4096
+pub const MAX_PROVIDER_REFS_SNAPSHOT_BYTES: u64 = 4194304
+/// Maximum provider and media assignment rows in one snapshot, per family.
+pub const MAX_PROVIDER_REFS_SNAPSHOT_ROWS: u64 = 16384
 /// Maximum UTF-8 byte length of one opaque plugin or media ID.
 pub const MAX_PROVIDER_REF_ID_BYTES: u64 = 1024
 
@@ -99,7 +99,7 @@ pub fn ProviderRefs.decode(data: str) -> ProviderRefs fails { InvalidProviderRef
     for row in snap.providers {
         let plugin = row.plugin.clone()
         if !provider_ref_id_valid(plugin) { fail InvalidProviderRefsSnapshot {} }
-        let provider = vehicoule.Provider { id: row.provider }
+        let provider = Provider { id: row.provider }
         // Unlike a repeated public bind, a repeated snapshot row is invalid.
         if refs.provider_for(plugin).is_some() || refs.plugin_for(provider).is_some() {
             fail InvalidProviderRefsSnapshot {}
