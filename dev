@@ -2,6 +2,16 @@
 set -eu
 cd "$(dirname "$0")/tools/dev"
 
+# Nested compiler calls inherit PATH and can otherwise fall back to the
+# user default after the launcher dispatches to the checkout toolchain.
+if [ "$(command -v blood)" = "$HOME/.blood/bin/blood" ]; then
+    version=$(sed -n 's/^ *toolchain: "\([^"]*\)".*/\1/p' package.blood)
+    compiler="$HOME/.blood/toolchains/v$version"
+    if [ -x "$compiler/blood" ]; then
+        export PATH="$compiler:$PATH"
+    fi
+fi
+
 # Keep Wasm tools separate from the compiler used for native tests.
 export WASM_CC="${WASM_CC:-$(command -v clang || echo clang)}"
 export WASM_LD="${WASM_LD:-$(command -v wasm-ld || echo wasm-ld)}"

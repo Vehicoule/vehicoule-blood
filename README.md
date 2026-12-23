@@ -10,7 +10,9 @@ The [Blood core](core/) supports editable queues and reversible shuffle. The [st
 
 ## Development
 
-The verified setup is Apple Silicon with Xcode. Run `nix develop` to load the pinned tools, or install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Node.js 22+ and matching versions of Clang and wasm-ld with WebAssembly support.
+The verified setup is Apple Silicon with Xcode. Run `nix develop` to load the pinned tools, or install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), Node.js 22+ and matching versions of Clang and wasm-ld with WebAssembly support.
+
+With a managed Blood installation, run `blood toolchain install 0.0.20` to install the checkout version alongside an older default. The launcher selects it for nested commands too. The first run rebuilds local compiler caches.
 
 From the repository root, fetch the locked dependencies and run the checks.
 

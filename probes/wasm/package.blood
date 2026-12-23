@@ -1,6 +1,6 @@
 Package {
     name: "probe"
-    toolchain: "0.0.19"
+    toolchain: "0.0.20"
     ffi: .Some { value: Ffi {
         symbols: ["vehicoule_invoke", "input_length"]
         common: Link { c_sources: ["host.c"] }

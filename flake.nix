@@ -7,10 +7,10 @@
       system = "aarch64-darwin";
       pkgs = import nixpkgs { inherit system; };
       llvm = pkgs.llvmPackages_21;
-      version = "0.0.19";
+      version = "0.0.20";
       archive = pkgs.fetchurl {
         url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-macos-arm64.tar.gz";
-        hash = "sha256-fLtV2uWdciTi0fscaiBKTTYBBcJY96ig5GNjfO2SISg=";
+        hash = "sha256-N9yIOi13pTMVJjMdo6/BDteW66rnOcXWduBWFPPNTZI=";
       };
       blood = pkgs.runCommand "blood-${version}" { } ''
         mkdir -p "$out/bin"

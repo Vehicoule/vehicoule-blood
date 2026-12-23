@@ -2,6 +2,10 @@
 
 **M5 active.** M4 passed the controlled favorite journey on macOS and the Android 14 emulator. M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
 
+## Toolchain
+
+Blood 0.0.20 passed 521 core and application tests without the verdict cache. The project skill, Nix archive, standalone manifests and package locks follow the same release. The upgrade changes compiler caches and package pins. The application still reads and writes checkpoint v5. Earlier milestone measurements retain their original compiler version.
+
 ## Working baseline
 
 - [Core](../core/) and [application](../app/) cover library actions, source choice, editable queues, shuffle, repeat, seek and progress with simulated backends.

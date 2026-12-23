@@ -11,7 +11,9 @@ test "reject incompatible tool versions" {
     assert version_problem("node", "v") != ""
     assert version_problem("node", "v20.4.1") != ""
     assert version_problem("node", "v22.0.0") == ""
-    assert version_problem("blood", "blood 0.0.190 (other)") != ""
+    assert version_problem("blood", "blood 0.0.20 (current)") == ""
+    assert version_problem("blood", "blood 0.0.19 (previous)") != ""
+    assert version_problem("blood", "blood 0.0.200 (other)") != ""
 }
 
 test "web runs native and Wasm while the provider only runs in Wasm" {

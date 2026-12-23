@@ -145,7 +145,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 
 ## Vehicoule toolchain
 
-Use the project's [development instructions](../../../README.md#development) and pinned Blood 0.0.19. Run `./dev doctor` at the repository root. The standard store ships with its matching compiler. Consult the checked out package's `blood show` and `blood map --sig` before using unfamiliar APIs.
+Use the project's [development instructions](../../../README.md#development) and pinned Blood 0.0.20. Run `./dev doctor` at the repository root. The standard store ships with its matching compiler. A global skill can follow a different default version. Use the checkout compiler for signatures. Consult the checked out package's `blood show` and `blood map --sig` before using unfamiliar APIs.
 
 ## Where to read next
 
