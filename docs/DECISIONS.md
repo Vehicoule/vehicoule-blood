@@ -46,6 +46,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D44 | Validate the expected stream owner before explicit correction. Keep a single-use receipt for the latest correction per linked source in its originating catalogue. | Undo restores the previous fallback index where possible. Unlinking or a later correction invalidates that receipt. |
 | D45 | Retry only transient playback failures. Carry forward the confirmed position and exclusions, allocate a fresh load and discard pending seeks. Permanent focus loss cancels automatic resume even during an interruption. | Old decoder callbacks cannot advance the queue or move the replacement playhead. Cancellation, revoked access and policy denial stop the request. |
 | D46 | Compare offline progress against a common base per cut, edition or layout. Preserve unilateral clears and rewinds. Surface divergent edits as conflicts. | The furthest position can discard intentional rereading. Transport and conflict UI remain open under D22. |
+| D47 | Save history, retention, opt-out and sequence together in database v3. Upgrade older databases with zero retention. | Upgrading a library must not silently start collecting playback history. A restart must preserve an explicit clear. |
 
 ## Under evaluation
 

@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'migrate', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')
@@ -42,6 +42,7 @@ try {
       run(phase === 'after' ? 'updated' : 'restore')
     } else run(phase === 'first' ? 'restore' : phase)
     if (phase === 'large') run('reopen')
+    if (phase === 'upgrade') run('upgraded')
     if (phase === 'migrate') run('migrated')
     console.log(phase + ' library checkpoint passed')
   }

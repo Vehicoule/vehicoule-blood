@@ -1,0 +1,61 @@
+namespace vehicoule
+
+/// Upper bound on snapshot items, refusing adversarial payload sizes beyond
+/// any legitimate retention capacity.
+pub const MAX_HISTORY_SNAPSHOT_ITEMS: u64 = 65536
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistorySnapshot {
+    version: u64
+    capacity: u64
+    recording: bool
+    last_sequence: u64
+    items: Vec<SnapshotItem>
+}
+
+pub struct InvalidHistorySnapshot {}
+
+/// Serialize the full history state: retention capacity, privacy opt-out,
+/// sequence watermark and items from most to least recently accessed.
+pub fn History.encode(h: History) -> str {
+    let items: Vec<SnapshotItem> = []
+    for item in h.items() {
+        items.push(encode_item(item))
+    }
+    std.json.encode(HistorySnapshot {
+        version: 1,
+        capacity: h.capacity,
+        recording: h.recording,
+        last_sequence: h.last_sequence,
+        items: move items
+    })
+}
+
+/// Restore history from its snapshot. Rejects malformed data, unsupported
+/// versions, duplicate items, unknown kinds, items exceeding capacity or the
+/// snapshot bound, and an exhausted sequence watermark. Item order and the
+/// privacy and sequence controls survive the round-trip, so delayed events
+/// stay rejected after restore.
+pub fn History.decode(data: str) -> History fails { InvalidHistorySnapshot } {
+    // A canonical item needs fewer than 64 bytes, including a full-width ID.
+    if data.len() > MAX_HISTORY_SNAPSHOT_ITEMS * 64 + 256 { fail InvalidHistorySnapshot {} }
+    let snap: HistorySnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidHistorySnapshot {} }
+    if snap.version != 1 { fail InvalidHistorySnapshot {} }
+    if snap.last_sequence == std.u64.MAX { fail InvalidHistorySnapshot {} }
+    if snap.capacity > MAX_HISTORY_SNAPSHOT_ITEMS || snap.items.len() > snap.last_sequence { fail InvalidHistorySnapshot {} }
+    if snap.items.len() > snap.capacity { fail InvalidHistorySnapshot {} }
+
+    let h = History.new(snap.capacity)
+    h.recording = snap.recording
+    h.last_sequence = snap.last_sequence
+
+    // Snapshot lists most recent first; the internal Set keeps oldest first.
+    let n = snap.items.len()
+    for i in 0..n {
+        let s = snap.items[n - 1 - i]
+        let .Some(item) = decode_item(s) else { fail InvalidHistorySnapshot {} }
+        if !h.accesses.insert(item) { fail InvalidHistorySnapshot {} }
+    }
+    move h
+}

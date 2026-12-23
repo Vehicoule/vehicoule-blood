@@ -23,7 +23,7 @@ priv fn save_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             })
         }
     }
-    storage.save(path, library, vehicoule.Sessions.new(1), metadata)?
+    storage.save(path, library, vehicoule.Sessions.new(1), metadata, vehicoule.History.new(0))?
 }
 
 priv fn restore_large(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {

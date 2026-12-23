@@ -11,9 +11,9 @@ pub struct History {
     priv accesses: Set<Item>
 }
 
-/// Recording starts on. `capacity` bounds the stored rows; zero stores none.
+/// Recording starts on. Clamp retention to the durable limit. Zero stores none.
 pub fn History.new(capacity: u64) -> History {
-    History { capacity, recording: true, last_sequence: 0, accesses: Set.new() }
+    History { capacity: std.num.min(capacity, MAX_HISTORY_SNAPSHOT_ITEMS), recording: true, last_sequence: 0, accesses: Set.new() }
 }
 
 /// Store one access. Returns false and stores no row when the sequence is late
@@ -40,7 +40,7 @@ pub fn History.record(mut h: History, item: Item, sequence: u64) -> bool {
 }
 
 priv fn History.advance(mut h: History, sequence: u64) -> bool {
-    if sequence <= h.last_sequence { return false }
+    if sequence == std.u64.MAX || sequence <= h.last_sequence { return false }
     h.last_sequence = sequence
     true
 }
@@ -82,4 +82,10 @@ pub fn History.items(h: History) -> Vec<Item> {
     let items = Vec.with_capacity<Item>(n)
     for i in 0..n { items.push(keys[n - 1 - i]) }
     items
+}
+
+/// Resume host sequencing after a restart. MAX is reserved for exhaustion.
+pub fn History.next_sequence(h: History) -> Option<u64> {
+    if h.last_sequence >= std.u64.MAX - 1 { return .None }
+    .Some(h.last_sequence + 1)
 }
