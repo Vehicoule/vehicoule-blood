@@ -1,13 +1,17 @@
-# Building components in Blood
+# User interface
 
-Start with the [playback button](../probes/web/frame.blood). Run `./dev test web --verbose` to exercise it in native and Wasm builds. This is a behavior test, not a visual specification.
+Make playback or reading the primary action. Show the source and make saving and downloading separate choices. If a stream becomes unavailable, keep the item visible and offer another verified source when available.
 
-1. **Choose a primitive.** Use `ui.View` and inspect `ui.kit` first. A button already handles activation and exposes semantics. Reserve custom drawing for content that needs it.
-2. **Pass state down.** Give the function a stable key, the current state, localized labels and a typed message. Use the queue occurrence as a row key when a track can appear twice. Keep the same key when the label changes.
-3. **Send intent up.** The component emits the supplied message. The probe toggles state locally. In the app, the session owns confirmed playback state and coordinates the mini-player, full player and system controls.
-4. **Separate styling from behavior.** Resolve Zinc and Graphite roles in the current view. Keep style IDs frame-local. Use a shared spacing and type scale. Respect reduced motion and avoid running clocks while idle.
-5. **Share after testing real uses.** Build the first component beside its feature. Compare compact and expanded layouts before moving it into a shared package. Keep album, episode and chapter semantics distinct.
+## Blood components
 
-## First visual review
+The [playback button](../probes/web/frame.blood) shows the interaction pattern. The parent supplies a stable key, localized labels, current state and a typed message. The button emits the message. In the app, the session confirms the resulting state.
 
-Build a development-only gallery as real components emerge. Begin with the playback button, artwork and a media row. Include slow, missing and stale artwork, long translated titles, large text, focus, disabled controls and repeated items. Test touch and keyboard input, then verify TalkBack on Android. Check scrolling and transitions on a real device in both themes. Submit Zinc and Graphite screenshots for approval before the next UI slice. Headless labels do not establish platform accessibility.
+- Start with `ui.View` and `ui.kit`. Share components once their consumers agree on behavior.
+- Key repeated rows by occurrence. Preserve focus when labels or artwork change.
+- Keep styles local to the frame. Respect font scaling and reduced motion. Stop animation clocks at rest.
+
+## Visual review
+
+Verify Zinc (light) and Graphite (dark) in English and French. Include long titles, missing artwork and unavailable sources. Check touch, keyboard focus and TalkBack where applicable.
+
+Run `./dev test web` for headless input and label checks. Inspect scrolling and transitions on a real device. Submit screenshots of both themes for approval before moving to the next UI slice.

@@ -1,25 +1,26 @@
-# Engineering decisions
+# Decisions
 
-Record decisions when they change how another contributor should work. Use **Accepted** for the current direction and **Trial** for a choice awaiting evidence. When a decision changes, mark the old entry superseded and link its replacement. Track progress in the [milestones](PLAN.md#milestones).
+Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a decision changes, link the entry that replaces it.
 
-## 2026-12-23
+## Accepted
 
-| ID | State | Decision and reason | When to revisit |
-| --- | --- | --- | --- |
-| D01 | Accepted | Give music, video and books independent completion criteria on Android and desktop. Share identity and storage while keeping transport, reading and navigation lifetimes separate. | Prove the cross-media journey before fixing the schema. |
-| D02 | Accepted | Pin the Blood 0.0.19 release, standard store, packages, host sources and skill together. The pre-alpha can change between commits. | Test new releases separately. Use a specific development commit when it fixes a reproduced blocker and the probes pass. |
-| D03 | Accepted | Use a Blood CLI behind a POSIX launcher. Keep Nix optional on Apple Silicon and use native platform SDKs. The Xcode SDK works around the Nix SDK header issue. | Recheck clean setup and both probe targets after toolchain changes. |
-| D04 | Accepted | Own the core and UI in Blood. Compose typed, stateless controls on top of Blood primitives. Reserve native code for platform and library integration. | Promote a control to the shared kit when two real consumers agree on its behavior. |
-| D05 | Trial | Start Android with NativeActivity and Vulkan for direct surface access. Keep the media service independent of the activity. | Evaluate SurfaceView if subtitles, compositing, TalkBack, input or lifecycle tests fail. Compare equivalent workloads before claiming a speed advantage. |
-| D06 | Trial | Keep Wasm as the first candidate for independently updated providers. Preserve host-enforced limits, revocation and network policy. | Compare a complete provider, runtime size, conformance and cold start. Guest language and runtime are separate choices. |
-| D07 | Trial | Keep the browser as a portability test while qualifying the native targets. | Validate real artwork, keyboard input, storage, audio and browser network policy before promising a web release. |
-| D08 | Accepted | Maintain one `AGENTS.md` and one `.agents/skills/` directory for all clients. | Point clients without automatic discovery at the shared files. |
-| D09 | Accepted | Exclude every Claude model from project work, regardless of client or provider. DeepSeek through Claude Code is allowed when no task reaches Claude. | Verify routing when changing providers, subagents or fallbacks. |
+| ID | Decision | Reason |
+| --- | --- | --- |
+| D01 | Support music, video and books on Android and desktop. | Each medium needs its own navigation and progress while sharing a library. |
+| D02 | Pin Blood 0.0.19, its standard store, packages, host sources and project skill together. | Pre-alpha APIs change. Test upgrades in isolation. Use a commit pin for a verified blocker. |
+| D03 | Use a Blood CLI with a POSIX launcher, native SDKs and optional Nix tooling. | The native macOS UI test needs Xcode because Blood rejects a header symlink in the Nix SDK. |
+| D04 | Write the core and UI in Blood. Keep OS integrations behind narrow adapters. | Changing a library feature should not require new platform bindings. |
+| D08 | Share one [agent guide](../AGENTS.md) and one [Blood skill](../.agents/skills/blood/SKILL.md). | All clients should see the same instructions. Keep the [upstream examples and license](../.agents/skills/blood/) together. |
+| D09 | Exclude Claude models under the [contribution policy](../CONTRIBUTING.md#model-policy). | The same client can route tasks to different models. |
+| D10 | Prioritize streaming while supporting local files and optional downloads. | A user can start immediately and keep a library across source changes. |
+| D11 | Plan for cross-device sync. Separate saved state from device access now. | A track may be available from different sources on each device. |
 
-## Pending licensing decision
+## Under evaluation
 
-The intended project license should exclude the use of Vehicoule materials with Claude models across clients. The [contribution policy](../CONTRIBUTING.md#model-policy) already applies to project work. It does not impose downstream license terms. Before distribution, choose terms for project-owned material and review their scope, enforceability, dependency compatibility and impact on [F-Droid inclusion](https://f-droid.org/en/docs/Inclusion_Policy/). Preserve upstream license notices.
+| ID | Candidate | Evidence needed |
+| --- | --- | --- |
+| D05 | Android NativeActivity with Vulkan | Test artwork, subtitles, TalkBack, input and lifecycle. Compare SurfaceView if integration fails. The [pinned renderer](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/vulkan_android.c#L1248-L1255) ignores image and icon batches. |
+| D06 | Wasm for independently updated providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
+| D07 | Web client | Verify browser rendering, storage, background audio and provider access under CORS. |
 
-## Other open choices
-
-SQLite, playback engines and book renderers still need comparative tests. Agent providers, API credentials and personal usage budgets are outside the product configuration.
+Storage, playback engines, book renderers and the [sync design](PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.

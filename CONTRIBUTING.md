@@ -1,44 +1,27 @@
 # Contributing to Vehicoule
 
-Vehicoule is a local-first music player, video player and reader. The repository currently has a development CLI and two small, runnable experiments. You can work on all three without an Android device or a media library.
+Follow the [development setup](README.md#development). You can run every current test without an Android device, media files or a provider account.
 
-## Run your first test
+## Find the relevant test
 
-Follow the [toolchain instructions](README.md#development), then run these commands from the repository root.
-
-```sh
-./dev setup
-./dev test web --verbose
-```
-
-The test clicks a play button and checks that both “Play” and “Lire” become “Pause”. Expect two passes, `web.native` and `web.wasm`. Both run without a window. If setup fails, include `./dev doctor` output with your report.
-
-## Find the code
-
-| If you want to change… | Start here | Run while editing |
+| Area | Entry point | Command |
 | --- | --- | --- |
-| Commands, diagnostics or exit codes | [CLI and argument tests](tools/dev/main.blood) | `./dev test dev` |
-| A control, its label or its response to input | [Blood view and click test](probes/web/frame.blood) | `./dev test web` |
-| How a plugin calls the host | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
+| CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
+| UI interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
+| Wasm plugin imports | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
 
-For a small first change, extend the click test to press the button twice. Verify that the second click restores the original label in each language. Use the control's current bounds so the test survives a layout change.
-
-For larger work, check the [current milestone](docs/PLAN.md#milestones) and [engineering decisions](docs/DECISIONS.md). If you want to change a shared interface, describe a user action that the current design cannot handle and the result you expect.
+Try `./dev test web --verbose`. It clicks the button and verifies that “Play” and “Lire” change to “Pause” in native and Wasm builds. Both runs are headless.
 
 ## Report a bug
 
-Give the smallest sequence that reproduces the problem, the expected result and what happened instead. Include the commit, platform and failing command. Use a synthetic fixture if a file is needed. Remove private paths, signed URLs and credentials from logs.
+Include the commit, platform, steps to reproduce, expected behavior and actual result. For build failures, include the command and `./dev doctor` output. Remove private paths, credentials and signed URLs.
 
 ## Submit a change
 
-Keep the patch focused on one observable behavior. For a bug fix, add a test that fails before the fix. For timing bugs, control the order of events so the failure reproduces without sleeps. Write code, documentation and commit messages in English.
+Keep each patch focused on one behavior. For a fix, add a test that reproduces the failure. For a shared interface change, explain which [user journey](docs/PLAN.md#release-criteria) needs it.
 
-Run `./dev check` and `./dev test` before submitting. In the pull request, explain what changed for the user or developer, how you verified it and what remains untested.
-
-- **UI changes** should include English and French labels. For visible app changes, follow the [Zinc and Graphite review guide](docs/UI.md#first-visual-review).
-- **Performance changes** should include before and after measurements on the same device, build mode and workload.
-- **Architecture changes** should update the decision record when they affect how other contributors work.
+Write code, documentation and commits in English. Run `./dev check` and `./dev test`. Describe the result and any gaps in coverage. Include [device captures](docs/UI.md#visual-review) for visual changes and comparable measurements for performance claims.
 
 ## Model policy
 
-Do not use Claude models for any project work, including delegated tasks, reviews and automatic fallbacks. This applies across all clients and providers. Claude Code with DeepSeek is allowed if no project work reaches a Claude model.
+Do not use Claude models for project work, including delegated tasks, reviews and automatic fallbacks. This applies across all clients and providers. Claude Code with DeepSeek is allowed if no project work reaches a Claude model.
