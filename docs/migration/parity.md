@@ -11,7 +11,7 @@ The [audit notes](inventory.md) describe the starting revisions. Recommendations
 | Search across providers | [Search](../core/search.md) handles partial replies, cancellation and stable final ordering. | Connect provider requests, deadlines and pagination. Contract SearchInput has a limit and no cursor. |
 | Edit offline on two devices | Current snapshots represent one writer. | Core must detect stale edits and distinguish independent occurrences before any transport is selected. |
 | Clear history | Progress and saved membership are separate. | Specify retention and verify clear does not remove a library item or resurrect deleted history after sync. |
-| Use Flutter | [Dart smoke test](flutter-bridge.md) passes synchronously. | Bridge must deliver asynchronous changes on the correct thread and discard callbacks after close. |
+| Use Flutter | [Dart smoke test](flutter-bridge.md) passed synchronous buffer and asynchronous owner-thread tests on macOS. | Exercise Flutter on both hosts, variable-size events and reconnect during shutdown. |
 | Replace a provider | Signed Wasm guests exist in the sibling checkout. | Host must exercise version negotiation, capabilities, cancellation, update failure and offline recovery against fixtures. |
 | Restore a large collection | Current checkpoint rewrites full JSON. | Storage must measure restart, memory and mutation cost on 10,000 mixed items and cover upgrades. |
 | Queue after restore | [Near-limit regression](../../core/session_invalid_tests.blood) verifies repeated failures preserve both orders and a decodable snapshot. | Host must issue fresh session IDs and handle QueueExhausted explicitly. |
@@ -19,3 +19,8 @@ The [audit notes](inventory.md) describe the starting revisions. Recommendations
 | Watch an alternate cut | [Media test](../../app/media_tests.blood) exercises explicit resume and independent positions. | Audio and subtitle selections are load-scoped. Add series, seasons, episodes, completion and real decoder control. |
 | Read while listening | Application actions retain passage and fixed-page progress independently across restart. | Named bookmarks survive checkpoint migration. Verify locations against real reflow and fixed-page readers. |
 | Find lyrics | Timed lines and words are searchable by playhead. The application rejects obsolete loads. | Distinguish unavailable from failure across the adapter. Preserve timing, language and stale-load protection. |
+
+| Configure a device | [Settings audit](audit/settings.md) inventories shell preferences. | Adapter must restore per-device settings without exporting grants, credentials or transient URLs. |
+| Reattach a client | [Event audit](audit/events.md) describes direct application changes. | Rebuild current state on attachment and reject commands from a retired client. Exercise dropped notifications and typed errors. |
+| Browse books and episodes | Cut and edition identities survive restart. | Core must keep translated editions and alternate cuts separate while navigating chapters or ordered episodes. |
+| Use a local file | File keys are device-local. | Adapter must revalidate access after a move or grant loss and preserve library identity when relinking verified copies. |

@@ -10,6 +10,7 @@ Follow the [development setup](README.md#development). Automated tests run witho
 | Application actions | [Application](app/) | `./dev test app` |
 | Checkpoint and restart | [Storage](probes/storage/) | `./dev test storage` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
+| Dart interoperability on macOS | [Bridge trials](docs/migration/flutter-bridge.md) | `sh probes/bridge/check.sh`, `sh probes/bridge/async.sh` |
 | Native rendering and input | [macOS and Android](probes/render/README.md) | `./dev test render` |
 | H.264 and subtitles | [Nine-frame fixture](probes/render/README.md#h264-fixture) | `./dev test video`, `./dev build android-video` |
 | Web interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |

@@ -28,3 +28,17 @@ pub fn favorite(handle: u64, recording: u64, value: bool) -> i32 {
 pub fn close_session(handle: u64) -> bool {
     std.hot.try_box_drop<app.Application>(handle)
 }
+
+/// Return required bytes. An undersized caller-owned buffer remains untouched.
+@export("vc_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let result = std.hot.try_with_box<app.Application, str>(handle) { model =>
+        model.library_view().encode()
+    }
+    let .Some(json) = result else { return 0 }
+    let bytes: [u8] = json
+    if out.len() >= bytes.len() {
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+    }
+    bytes.len()
+}
