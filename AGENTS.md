@@ -4,7 +4,7 @@ Speak French with the user. Write code, documentation and commits in English. Re
 
 ## Model selection
 
-Follow the [contribution policy](CONTRIBUTING.md). Do not use any Claude model for project work, including through delegated tasks, reviews, aliases or automatic fallbacks. A client such as Claude Code may run DeepSeek if it keeps project work off Claude models.
+Follow the [contribution policy](CONTRIBUTING.md#model-policy). Do not use any Claude model for project work, including through delegated tasks, reviews, aliases or automatic fallbacks. A client such as Claude Code may run DeepSeek if it keeps project work off Claude models.
 
 ## Verify the API before using it
 

@@ -30,4 +30,4 @@ Use `--json` for one JSON object per step and `--verbose` to include successful 
 
 ## Licensing
 
-The project license is pending. The [model policy](CONTRIBUTING.md) applies to project work. Third-party materials retain their own licenses, including the [Blood skill](.agents/skills/blood/LICENSE).
+The project license is pending. The [model policy](CONTRIBUTING.md#model-policy) applies to project work. Third-party materials retain their own licenses, including the [Blood skill](.agents/skills/blood/LICENSE).

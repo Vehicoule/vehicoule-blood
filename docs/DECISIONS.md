@@ -18,7 +18,7 @@ Record decisions when they change how another contributor should work. Use **Acc
 
 ## Pending licensing decision
 
-The intended project license should exclude the use of Vehicoule materials with Claude models across clients. The [contribution policy](../CONTRIBUTING.md) already applies to project work. It does not impose downstream license terms. Before distribution, choose terms for project-owned material and review their scope, enforceability, dependency compatibility and impact on [F-Droid inclusion](https://f-droid.org/en/docs/Inclusion_Policy/). Preserve upstream license notices.
+The intended project license should exclude the use of Vehicoule materials with Claude models across clients. The [contribution policy](../CONTRIBUTING.md#model-policy) already applies to project work. It does not impose downstream license terms. Before distribution, choose terms for project-owned material and review their scope, enforceability, dependency compatibility and impact on [F-Droid inclusion](https://f-droid.org/en/docs/Inclusion_Policy/). Preserve upstream license notices.
 
 ## Other open choices
 
