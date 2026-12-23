@@ -32,13 +32,11 @@ This exercise bypasses Pigeon platform registration. It does not launch a Runner
 
 ## Scope
 
-- In: `hello` + `attach` initial snapshot, `favorite.set` command/result/event, library
-  revision handoff to the shell reader, reconnect (new generation, `stale_client`), teardown
-  and restart, on macOS then Android.
-- Out (later M4 slices): paged library reads, queue, seek/position, variable-size payload
-  ownership on the real channel, cancellation, reconnect during outstanding work, shutdown
-  races, Android packaging of the loaded library. No binary ABI is frozen; probe exports stay
-  private to probes ([flutter-bridge.md](flutter-bridge.md#what-remains)).
+The sections below describe the original Pigeon proposal. M4 passed through the
+[debug runners](#verified-debug-applications) using Dart FFI. The proposed channel
+registration and platform-specific wiring remain alternatives. The tested shell
+supports a controlled favorite and reattachment. Paged library reads and playback
+commands still need integration. The probe exports remain private.
 
 ## Shell inventory (sibling, read-only)
 
@@ -173,10 +171,6 @@ flutter build apk --debug --target-platform android-arm64 --no-pub
 
 ## Open items
 
-- Variable-size payload ownership, error and cancellation paths, reconnect during outstanding
-  work, and shutdown races on the real channel remain M4 acceptance items
-  ([api-v1.md](../core/api-v1.md#fixture-limits)); this slice proves attach + favorite only.
-- Android packaging (JNI load of the cdylib, debug-only inclusion) and the macOS shell
-  ungating are the two platform tasks this path exposes.
-- When evidence lands, update [STATUS.md](../STATUS.md#next) item 1 and the
-  [parity.md](parity.md) rows "Use Flutter" and "Reattach a client".
+The [journey table](parity.md) tracks reconnect during live playback, production
+media commands and platform permissions. Re-run the packaged acceptance scenarios
+if the transport changes. The current evidence applies only to the debug FFI path.

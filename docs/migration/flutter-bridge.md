@@ -37,4 +37,4 @@ For a debug build supply a fresh output directory, for example `sh probes/bridge
 
 ## What remains
 
-These macOS tests use one caller and the Dart VM. The [debug runners](flutter-shell.md#verified-debug-applications) exercise Flutter on macOS and Android. Verify shutdown with pending work in each packaged application. Keep the queue gate, failure injection and debug handle private to the probe. Do not freeze these exports as the public application ABI.
+These macOS tests use one caller and the Dart VM. The [debug runners](flutter-shell.md#verified-debug-applications) exercise Flutter on macOS and Android. [Packaged acceptance](flutter-shell.md#packaged-acceptance) verified shutdown with a pending favorite on both hosts. Keep the queue gate, failure injection and debug handle private to the probe. Do not freeze these exports as the public application ABI.
