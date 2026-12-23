@@ -1,13 +1,13 @@
 # Vehicoule
 
-Speak French with the user. Write code, documentation and commits in English. [Claude models are excluded](CONTRIBUTING.md#model-policy), including for reviews and fallback routing.
+Speak French with the user. Write code, documentation and commits in English. [Claude models are excluded](CONTRIBUTING.md#model-policy), including for reviews and fallback routing. When delegating to Mistral, select maximum reasoning effort explicitly.
 
 Vehicoule is streaming-first. Keep library identity independent of providers, local files and devices. Check the [roadmap](docs/PLAN.md#milestones) for the current scope.
 
 ## Where to work
 
 - [Core](core/) owns the library, source selection and sessions. Keep I/O in adapters. Run [the scenarios](docs/PLAN.md#m1-scenarios) with `./dev test core`.
-- [Application](app/application.blood) coordinates headless actions and reports changes by item or load. Run `./dev test app`.
+- [Application](app/application.blood) coordinates headless actions and reports changes by item, playlist or load. Run `./dev test app`.
 - [CLI](tools/dev/main.blood) owns commands. [The launcher](dev) selects the toolchain.
 - [Architecture](docs/ARCHITECTURE.md) defines state ownership and provider boundaries. Keep the plugin contract, kernel and trust code in the pinned sibling repository.
 - [UI](docs/UI.md) covers Blood components, localization and visual approval. Keep platform experiments in the [render probe](probes/render/README.md).

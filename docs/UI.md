@@ -4,11 +4,13 @@ Make playback or reading the primary action. Show the source and make saving and
 
 ## Art direction under review
 
-Use the Flutter compact layout as the starting point for the mobile Home study. Keep the media selector, grouped tracks, asymmetric discovery covers and separate circular playback control. Test extending the featured artwork behind the title and fading it into the page. Preserve contrast for the labeled playback action over light, dark and missing artwork.
+Use Material 3 Expressive for controls and implement them in Blood. Start with one compact Music layout in Zinc and Graphite. Use the Material 3 Design Kit pages **App bars**, **Buttons**, **Lists** and **Navigation** to check geometry, typography and states. FigCraft can read the supplied file. Some vector strokes, variable bindings and prototype actions were lost on import. Check those details against the original before implementing them.
 
-Keep Zinc and Graphite controls neutral. Test continuous-curvature (G2) corners against the host renderer. The combined design is still under review.
+Keep the Flutter media selector, grouped tracks, artwork and mini-player above the bottom navigation. Keep Home, Explore and Library available in Music, Video and Books. Switching to Books should preserve the current destination and keep music playing. Use artwork for color and keep the controls legible with missing or bright covers.
 
-Keep Home, Explore and Library available in Music, Video and Books. Test switching media without losing the current destination or interrupting music when opening a book. The selector placement and palette remain open.
+Review the first Library screen with two occurrences of one recording. Mark either as a favorite and check both rows and the mini-player. Remove one occurrence and check that focus can follow the remaining entry and playback continues. The layout still needs visual approval.
+
+Study Home, Library and Player in a single visual direction. Implement Library first. Review compact screens in both themes before adapting navigation to a desktop rail or sidebar. Keep the artwork, track row, mini-player and media selector specific to the app. Add shared buttons, lists, menus and sliders as the screens require them.
 
 ## Shared UI
 

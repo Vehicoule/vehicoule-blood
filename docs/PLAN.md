@@ -13,6 +13,31 @@ Users should be able to search an enabled provider, start watching, listening or
 | M4 · Feature completion | Planned | Meet the release criteria for each medium. Exercise a mixed library of 10,000 items during import and scrolling. |
 | M5 · Distribution | Planned | Verify release builds on Android, macOS, Windows and Linux. Document performance, migration and remaining platform gaps. |
 
+## Delivery sequence
+
+The first usable release target is music on Android. Search an enabled provider, start a stream, save the recording without downloading it, close the process, reopen the library and explicitly resume from the saved position. Exercise the same library actions on macOS. This delivers part of M3 and M4. Both milestones still require video and books.
+
+Work in parallel on domain behavior, shared Blood UI and host experiments. The phases below order integration. See the [migration review](MIGRATION.md) for the behaviors to preserve and the [decision record](DECISIONS.md) for open technology choices.
+
+| Phase | Deliverable | How to verify |
+| --- | --- | --- |
+| 1 · Library data and design | Recording metadata, playlist editing, Material 3 Expressive references and an isolated Blood upgrade trial | Distinguish same-title recordings, move and remove duplicates safely, handle missing covers and compare stock and experimental image rendering. |
+| 2 · Playback state and storage | Editable queue, reversible shuffle, repeat, fake backend, versioned storage and first Blood controls | Reject stale callbacks, restore a duplicate selection paused in a new process and recover from an interrupted write. |
+| 3 · Library on two hosts | One working Blood screen on Android and macOS | Scroll a large collection, recreate the view, change a shared favorite and check keyboard, touch and accessibility. Complete the [visual review](UI.md#visual-review). |
+| 4 · First stream | Real provider, audio backend and local fallback | Run the Android journey above. Revoke a source, resolve a verified copy and keep progress. |
+| 5 · Everyday music | Albums, artists, search, history, lyrics, downloads, background playback and system controls | Run the music release checks with loss of connectivity, audio focus and file access. |
+| 6 · Video | Films, seasons, episodes, cuts, audio tracks and subtitles | Verify continuous playback, audio sync, seeking, surface recreation and separate progress per cut. |
+| 7 · Books | Editions, chapters, volumes and bookmarks | Exercise EPUB reflow, fixed pages and manga spreads. Keep progress separate across translations. |
+| 8 · Sync and distribution | Cross-device resume, performance and release builds | Resolve concurrent edits, keep permissions local and run M5 on all four platforms. |
+
+Model recording, cut and edition identity from the start. Add medium-specific fields when a workflow needs them. Preserve attribution and external identifiers separately from canonical IDs. Keep saved items, favorites, playlist edits, history, bookmarks and progress portable. Device paths, file permissions, caches, temporary stream URLs, download availability and audio devices stay local.
+
+### Phase 1 progress
+
+- In memory, [track metadata](../core/metadata_tests.blood) supports a title, artist credit and optional artwork reference. [Playlist edits](../core/library_tests.blood) support append, removal and moves by occurrence. [Application tests](../app/application_tests.blood) cover repeated commands and unchanged playback.
+- Next, expose playlist creation, renaming and deletion, support batch additions, and join row metadata with device availability. Model albums and artist identities separately from display credits.
+- The [M2 stages](#m2-stages) track the rendering trial and visual review independently.
+
 ## M1 scenarios
 
 Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover sources and devices. [Session tests](../core/sessions_tests.blood) simulate backend events, pagination changes and restart.
@@ -21,6 +46,8 @@ Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover source
 2. **Duplicate queue entries.** Queue the same track twice, skip to the second entry and deliver a late end event for the first. Playback stays on the second entry. Both rows reflect the same favorite.
 3. **Independent progress.** Read while listening. Change the font size, then start an episode. Music pauses. Return to the same passage and explicitly resume the same queue entry. Restart with all three positions intact and playback paused. A different cut or translation keeps separate progress.
 4. **Two devices, one library.** Give two simulated devices the same saved album. Only the phone has a download. The laptop should offer streaming and show no local copy. Run this with fixtures, without a sync service.
+
+See the [migration review](MIGRATION.md) for missing production behavior and follow-up scenarios. M1 restores objects in memory. It does not exercise disk storage or a real player.
 
 ## M2 qualification
 
@@ -36,7 +63,7 @@ The optional Android bridge exposed three localized buttons and chapter text to 
 | --- | --- |
 | M2.0b · Blood upgrade trial | Complete. [Upstream trial](../probes/render/README.md#upstream-trial) confirmed automatic text wrapping. Keep 0.0.19 until a release or a blocking issue warrants a migration. |
 | M2.1 · Application boundary | Complete in memory. [Headless tests](../app/application_tests.blood) recreate playlist rows during playback and [save items independently of favorites](../app/save_tests.blood). |
-| M2.2 · Art direction | In progress. Refine the [immersive direction](UI.md#art-direction-under-review) in Zinc and Graphite on mobile, then desktop. Agree on a direction before building the screen. |
+| M2.2 · Art direction | In progress. Review one [Material 3 Expressive layout](UI.md#art-direction-under-review) in Zinc and Graphite on mobile, then adapt it to desktop. Agree on a direction before building the screen. |
 | M2.3 · Components | Build the [Blood controls](UI.md#blood-components) the first screen needs. Verify input, labels and focus. |
 | M2.4 · Library | Connect the screen to the in-memory core on Android and macOS. Toggle a favorite and verify that every occurrence updates. |
 

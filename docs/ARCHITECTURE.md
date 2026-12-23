@@ -6,11 +6,13 @@ The [Blood core](../core/) runs the [M1 scenarios](PLAN.md#m1-scenarios) in memo
 
 The [workspace](../workspace.blood) contains two packages with no host capabilities. The host moves the library and sessions into one [Application](../app/application.blood) and keeps it across view recreation. Views borrow rows for a read and keep stable IDs across mutations. Use `blood map app --sig` from the root to inspect the API.
 
-Call typed methods and use the returned `Change` to choose what to refresh. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
+Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Only saving adds an item to the saved list. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
 
 ## Library
 
-[Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows. A search result can play before anyone saves it.
+[Library](../core/library.blood) owns saved items, favorites and ordered music playlists. A recording can appear twice in a playlist and share one favorite. Views borrow the current rows and key them by PlaylistEntry. Removing or moving a row returns PlaylistEdited for that playlist. A move resolves both entries before changing order. Passing no destination moves the row to the end. An unknown or already removed entry produces no change. IDs are unique within a library lifetime. Recreating the library from disk will require restoring the allocator as well as the entries. A search result can play before anyone saves it.
+
+[Metadata](../core/metadata.blood) stores display titles, artist credits and optional artwork references by recording. The application lends the same details to each occurrence. Updating a title or receiving a cover does not save the recording or change playback.
 
 Fixtures supply [canonical IDs](../core/identity.blood). Link sources only after establishing equivalence. Titles alone are insufficient.
 

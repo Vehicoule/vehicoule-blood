@@ -18,7 +18,10 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D13 | Issue a new load for each playback attempt and restore paused. | Delayed events from a previous attempt must never advance the queue. |
 | D14 | Keep the [application boundary](ARCHITECTURE.md#application-boundary-m21) independent of the UI toolkit. | Views can be replaced and workflows tested without a renderer. |
 | D15 | Build [controls](UI.md#blood-components) as screens need them. Defer decorative motion. | Input, accessibility and navigation come first. |
-| D16 | Use direct application methods and return changes keyed by item or load. | A view can refresh affected rows or time controls without copying state or subscribing to a global event stream. |
+| D16 | Use direct application methods and return changes keyed by item, playlist or load. | A view can refresh affected rows or time controls without copying state or subscribing to a global event stream. |
+| D17 | Identify playlist occurrences separately from recordings and playback queue entries. | Removing a duplicate must preserve other rows, favorites and the active load. |
+| D18 | Deliver the first complete user journey in music while preserving cut and edition identities. | One stream, save and restart exercises the application, provider and storage boundaries early. |
+| D19 | Use Material 3 Expressive as the control reference for Blood. Reuse the Flutter navigation and layout ideas selectively. | Shared semantics and interaction states let compact and desktop layouts evolve independently. Visual approval remains open. |
 
 ## Under evaluation
 
@@ -27,5 +30,8 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 | D05 | Android NativeActivity with Vulkan | The [probes](../probes/render/README.md) require a Vulkan image pass and a managed accessibility bridge on Blood 0.0.19. Verify TalkBack, lifecycle and frame pacing on hardware before choosing the host. |
 | D06 | Wasm for independently updated providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
 | D07 | Web client | Verify browser rendering, storage, background audio and provider access under CORS. |
+| D20 | SQLite behind a versioned storage adapter | Verify transactions, migrations, indexed search, interrupted writes and a two-process restore on supported hosts. |
+| D21 | Blood audio, Media3, libmpv or dedicated decoders | Compare format support, background controls, time to first audio, CPU and package size with the same workload. |
+| D22 | Cross-device transport and conflict resolution | Preserve offline edits and stable identity without sharing device grants. Decide account policy before choosing a service. |
 
-Storage, playback engines, book renderers and the [sync design](PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.
+Book renderers and the [sync design](PLAN.md#cross-device-sync) remain open. The project license is pending. Review the intended Claude exclusion and its impact on [F-Droid eligibility](https://f-droid.org/en/docs/Inclusion_Policy/) before distribution.
