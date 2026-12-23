@@ -1,0 +1,96 @@
+namespace app
+
+priv fn rejected_file(mut files: LocalFiles, mut catalog: vehicoule.Catalog, token: FileVerification, conflict: bool) -> bool {
+    files.verified(mut catalog, token) catch {
+        StaleVerification {} => return !conflict,
+        vehicoule.SourceConflict { .. } => return conflict,
+    }
+    false
+}
+
+test "a replacement verification retires the previous candidate and can only publish once" {
+    let files = LocalFiles.new(1)
+    let catalog = vehicoule.Catalog.new()
+    let old = files.begin(4, .Album(1))?
+    let current = files.begin(4, .Album(2))?
+    assert rejected_file(mut files, mut catalog, old, false)
+    assert catalog.owner(.File(4)).is_none()
+    files.verified(mut catalog, current)?
+    assert rejected_file(mut files, mut catalog, current, false)
+    assert catalog.owner(.File(4)) == .Some(.Album(2))
+}
+
+test "a delayed verification from an earlier registry cannot publish after restart" {
+    let files = LocalFiles.new(10)
+    let restored = LocalFiles.new(11)
+    let catalog = vehicoule.Catalog.new()
+    let old = files.begin(9, .Album(1))?
+    let fresh = restored.begin(9, .Album(1))?
+    assert rejected_file(mut restored, mut catalog, old, false)
+    restored.verified(mut catalog, fresh)?
+}
+
+test "grant loss invalidates pending checks for that file only" {
+    let files = LocalFiles.new(1)
+    let catalog = vehicoule.Catalog.new()
+    let a = files.begin(1, .Album(1))?
+    let b = files.begin(2, .Album(1))?
+    files.revoke(mut catalog, 1)
+    assert rejected_file(mut files, mut catalog, a, false)
+    files.verified(mut catalog, b)?
+    assert catalog.resolve(.Album(1)) == .Some(.File(2))
+}
+
+test "a conflicting verification cannot steal a link" {
+    let files = LocalFiles.new(1)
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(.Album(1), .File(2))?
+    let token = files.begin(2, .Album(2))?
+    assert rejected_file(mut files, mut catalog, token, true)
+    assert catalog.owner(.File(2)) == .Some(.Album(1))
+    catalog.unlink(.File(2))
+    files.verified(mut catalog, token)?
+    assert catalog.owner(.File(2)) == .Some(.Album(2))
+}
+
+test "relinking a verified book under a new handle retains the saved identity" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let item: vehicoule.Item = .Book(vehicoule.Edition { id: 8 })
+    let files = LocalFiles.new(1)
+    let catalog = vehicoule.Catalog.new()
+    let _ = model.save(item)
+    let _ = model.set_favorite(item, true)
+    let first = files.begin(1, item)?
+    files.verified(mut catalog, first)?
+    let check = files.begin(1, item)?
+    files.remove(mut catalog, 1)
+    assert rejected_file(mut files, mut catalog, check, false)
+    assert catalog.resolve(item).is_none()
+    let next = files.begin(2, item)?
+    files.verified(mut catalog, next)?
+    assert catalog.resolve(item) == .Some(.File(2))
+    assert model.items().len() == 1 && model.items()[0] == item && model.is_favorite(item)
+}
+
+test "a missing video file falls back to the enabled stream at the confirmed position" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let cut = vehicoule.Cut { id: 5 }
+    let item: vehicoule.Item = .Video(cut)
+    let files = LocalFiles.new(1)
+    let catalog = vehicoule.Catalog.new()
+    let retry = PlaybackRetry.new()
+    let token = files.begin(1, item)?
+    files.verified(mut catalog, token)?
+    let provider = vehicoule.Provider { id: 1 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 2 }
+    catalog.link(item, stream)?
+    catalog.set_enabled(provider, true)
+    let .Some(video) = model.play_video(cut) else { fail NotFound {} }
+    let .Some(first) = model.begin_source(mut retry, catalog) else { fail NotFound {} }
+    assert first.source == .File(1)
+    assert model.source_sample(retry, first, .None, 450) == .Position(video.load)
+    files.remove(mut catalog, 1)
+    let .Retry { request, position_ms } = model.source_failed(mut retry, first, .Transient, catalog) else { fail NotFound {} }
+    assert request.source == stream && position_ms == 450
+    assert model.ended(video.load) == .Ignored
+}

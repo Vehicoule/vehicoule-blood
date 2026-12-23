@@ -1,0 +1,52 @@
+namespace app
+
+@derive(Copy, Eq)
+pub struct FileVerification {
+    priv session: u64
+    priv serial: u64
+    priv id: u64
+    priv item: vehicoule.Item
+}
+
+@derive(Copy)
+pub struct StaleVerification {}
+
+@derive(Copy)
+pub struct VerificationExhausted {}
+
+/// One registry per device catalogue. Supply a fresh scope after restart.
+/// The host owns the file handle, identity proof and grant checks.
+pub struct LocalFiles {
+    priv session: u64
+    priv serial: u64
+    priv pending: Map<u64, FileVerification>
+}
+
+pub fn LocalFiles.new(session: u64) -> LocalFiles {
+    LocalFiles { session, serial: 0, pending: Map.new() }
+}
+
+pub fn LocalFiles.begin(mut files: LocalFiles, id: u64, item: vehicoule.Item) -> FileVerification fails { VerificationExhausted } {
+    if files.serial == std.u64.MAX { fail VerificationExhausted {} }
+    files.serial += 1
+    let token = FileVerification { session: files.session, serial: files.serial, id, item }
+    files.pending.insert(id, token)
+    token
+}
+
+/// A conflict preserves the current owner. The host can resolve it and retry
+/// only while the same verification is still pending.
+pub fn LocalFiles.verified(mut files: LocalFiles, mut catalog: vehicoule.Catalog, token: FileVerification) fails { StaleVerification, vehicoule.SourceConflict } {
+    if files.pending.lookup(token.id) != .Some(token) { fail StaleVerification {} }
+    catalog.link(token.item, .File(token.id))?
+    let _ = files.pending.remove(token.id)
+}
+
+pub fn LocalFiles.revoke(mut files: LocalFiles, mut catalog: vehicoule.Catalog, id: u64) {
+    let _ = files.pending.remove(id)
+    catalog.unlink(.File(id))
+}
+
+pub fn LocalFiles.remove(mut files: LocalFiles, mut catalog: vehicoule.Catalog, id: u64) {
+    files.revoke(mut catalog, id)
+}

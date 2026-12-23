@@ -2,8 +2,8 @@ namespace app
 
 /// Outcome of a validated playlist edit. Unlike Change, a failure stays
 /// distinguishable from a no-op, so command and error fixtures can tell a
-/// missing playlist, a missing occurrence, an invalid name and an exhausted
-/// entry serial space apart.
+/// missing playlist, a missing occurrence, an invalid name, an exhausted
+/// entry serial space and a stale revision apart.
 @derive(Copy, Eq)
 pub enum PlaylistEdit {
     Success
@@ -12,6 +12,19 @@ pub enum PlaylistEdit {
     MissingOccurrence
     InvalidName
     Capacity
+    Stale
+}
+
+/// Current revision token for one playlist, or None when it does not exist.
+/// Clients hold this token across async gaps and pass it back to a checked
+/// edit; any intervening mutation to the same playlist invalidates it.
+pub fn Application.playlist_revision(app: Application, playlist: vehicoule.Playlist) -> Option<vehicoule.PlaylistRevision> {
+    app.library.revision(playlist, app.sessions)
+}
+
+/// True when the caller's revision still matches the playlist's current one.
+priv fn revision_matches(app: Application, playlist: vehicoule.Playlist, revision: vehicoule.PlaylistRevision) -> bool {
+    app.playlist_revision(playlist) == .Some(revision)
 }
 
 /// Remove one occurrence. A stale or foreign entry is a missing occurrence,
@@ -52,4 +65,29 @@ pub fn Application.set_playlist_name(mut app: Application, playlist: vehicoule.P
 pub fn Application.append_track(mut app: Application, playlist: vehicoule.Playlist, track: vehicoule.Recording) -> PlaylistEdit {
     if app.library.tracks(playlist).is_none() { return .MissingPlaylist }
     if app.library.append(playlist, track) { .Success } else { .Capacity }
+}
+
+/// Checked remove: refuses with Stale and no mutation when the caller's
+/// revision no longer matches the playlist's current revision.
+pub fn Application.remove_occurrence_checked(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry, revision: vehicoule.PlaylistRevision) -> PlaylistEdit {
+    if !revision_matches(app, playlist, revision) { return .Stale }
+    app.remove_occurrence(playlist, entry)
+}
+
+/// Checked move: refuses with Stale and no mutation on revision mismatch.
+pub fn Application.move_occurrence_checked(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry, before: Option<vehicoule.PlaylistEntry>, revision: vehicoule.PlaylistRevision) -> PlaylistEdit {
+    if !revision_matches(app, playlist, revision) { return .Stale }
+    app.move_occurrence(playlist, entry, before)
+}
+
+/// Checked rename: refuses with Stale and no mutation on revision mismatch.
+pub fn Application.set_playlist_name_checked(mut app: Application, playlist: vehicoule.Playlist, move name: str, revision: vehicoule.PlaylistRevision) -> PlaylistEdit {
+    if !revision_matches(app, playlist, revision) { return .Stale }
+    app.set_playlist_name(playlist, move name)
+}
+
+/// Checked append: refuses with Stale and no mutation on revision mismatch.
+pub fn Application.append_track_checked(mut app: Application, playlist: vehicoule.Playlist, track: vehicoule.Recording, revision: vehicoule.PlaylistRevision) -> PlaylistEdit {
+    if !revision_matches(app, playlist, revision) { return .Stale }
+    app.append_track(playlist, track)
 }

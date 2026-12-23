@@ -47,6 +47,8 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D45 | Retry only transient playback failures. Carry forward the confirmed position and exclusions, allocate a fresh load and discard pending seeks. Permanent focus loss cancels automatic resume even during an interruption. | Old decoder callbacks cannot advance the queue or move the replacement playhead. Cancellation, revoked access and policy denial stop the request. |
 | D46 | Compare offline progress against a common base per cut, edition or layout. Preserve unilateral clears and rewinds. Surface divergent edits as conflicts. | The furthest position can discard intentional rereading. Transport and conflict UI remain open under D22. |
 | D47 | Save history, retention, opt-out and sequence together in database v3. Upgrade older databases with zero retention. | Upgrading a library must not silently start collecting playback history. A restart must preserve an explicit clear. |
+| D48 | Scope playlist revisions to the host session and playlist. Require the displayed revision on edits from asynchronous clients. | Restored playlists start at revision zero. Another playlist or host must never accept that token. Revisions stay outside the portable snapshot. |
+| D49 | Bind file verification to a fresh registry scope, file ID, item and attempt. Removal and revocation invalidate pending checks. | A late result must not restore a lost grant. The host still verifies file identity and access before linking or opening. |
 
 ## Under evaluation
 

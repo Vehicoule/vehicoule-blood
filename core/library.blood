@@ -7,6 +7,15 @@ pub struct Playlist { pub id: u64 }
 @derive(Copy, Eq, Hash)
 pub struct PlaylistEntry { priv serial: u64 }
 
+/// Opaque per-playlist revision token, scoped to one host session.
+/// Never persisted; a fresh session mints unrelated tokens.
+@derive(Copy, Eq, Hash)
+pub struct PlaylistRevision {
+    priv session: u64
+    priv playlist: Playlist
+    priv token: u64
+}
+
 @derive(Copy, Eq)
 pub struct PlaylistRow {
     pub entry: PlaylistEntry
@@ -16,31 +25,52 @@ pub struct PlaylistRow {
 pub struct Library {
     pub bookmarks: Bookmarks
     priv serial: u64
+    priv revision_serial: u64
     priv saved: Set<Item>
     priv favorites: Set<Item>
     priv playlists: Map<Playlist, Vec<PlaylistRow>>
     priv playlist_names: Map<Playlist, str>
+    priv revisions: Map<Playlist, u64>
 }
 
 pub fn Library.new() -> Library {
-    Library { bookmarks: Bookmarks.new(), serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new(), playlist_names: Map.new() }
+    Library { bookmarks: Bookmarks.new(), serial: 0, revision_serial: 0, saved: Set.new(), favorites: Set.new(), playlists: Map.new(), playlist_names: Map.new(), revisions: Map.new() }
+}
+
+/// Mint a fresh revision token for one playlist. Token 0 is reserved as the
+/// implicit initial revision for playlists restored from a snapshot, so the
+/// counter pre-increments and never stores zero.
+priv fn Library.bump_revision(mut lib: Library, playlist: Playlist) {
+    lib.revision_serial += 1
+    lib.revisions.insert(playlist, lib.revision_serial)
+}
+
+/// Current revision for an existing playlist. Playlists restored from a
+/// snapshot carry the implicit initial token 0 until their first mutation.
+pub fn Library.revision(lib: Library, playlist: Playlist, sessions: Sessions) -> Option<PlaylistRevision> {
+    if !lib.playlists.contains(playlist) { return .None }
+    .Some(PlaylistRevision { session: sessions.state.session, playlist, token: lib.revisions.lookup(playlist) ?? 0 })
 }
 
 pub fn Library.create_playlist(mut lib: Library, playlist: Playlist, move name: str) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
     let trimmed = name.trim()
     if trimmed.is_empty() || lib.playlists.contains(playlist) { return false }
     lib.playlists.insert(playlist, Vec.new())
     lib.playlist_names.insert(playlist, move trimmed)
+    lib.bump_revision(playlist)
     true
 }
 
 pub fn Library.rename_playlist(mut lib: Library, playlist: Playlist, move name: str) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
     let trimmed = name.trim()
     if trimmed.is_empty() || !lib.playlists.contains(playlist) { return false }
     if lib.playlist_names.get_view(playlist) is .Some(current) {
         if current == trimmed { return false }
     }
     lib.playlist_names.insert(playlist, move trimmed)
+    lib.bump_revision(playlist)
     true
 }
 
@@ -48,6 +78,7 @@ pub fn Library.delete_playlist(mut lib: Library, playlist: Playlist) -> bool {
     if !lib.playlists.contains(playlist) { return false }
     let _ = lib.playlists.shift_remove(playlist)
     let _ = lib.playlist_names.shift_remove(playlist)
+    let _ = lib.revisions.shift_remove(playlist)
     true
 }
 
@@ -73,7 +104,7 @@ pub fn Library.set_favorite(mut lib: Library, item: Item, favorite: bool) {
 
 pub fn Library.is_favorite(lib: Library, item: Item) -> bool { lib.favorites.contains(item) }
 
-pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) -> bool {
+priv fn Library.append_row(mut lib: Library, playlist: Playlist, track: Recording) -> bool {
     if lib.serial >= std.u64.MAX - 1 { return false }
     lib.serial += 1
     let entry = PlaylistEntry { serial: lib.serial }
@@ -81,10 +112,19 @@ pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) ->
     true
 }
 
+pub fn Library.append(mut lib: Library, playlist: Playlist, track: Recording) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
+    if !lib.append_row(playlist, track) { return false }
+    lib.bump_revision(playlist)
+    true
+}
+
 pub fn Library.append_many(mut lib: Library, playlist: Playlist, tracks: [Recording]) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
     if tracks.is_empty() || !lib.playlists.contains(playlist) { return false }
     if tracks.len() >= std.u64.MAX - lib.serial { return false }
-    for i in 0..tracks.len() { let _ = lib.append(playlist, tracks[i]) }
+    for i in 0..tracks.len() { let _ = lib.append_row(playlist, tracks[i]) }
+    lib.bump_revision(playlist)
     true
 }
 
@@ -95,9 +135,11 @@ pub fn Library.tracks(lib: Library, playlist: Playlist) -> Option<[PlaylistRow]>
 
 /// A stale action cannot remove a new occurrence of the same recording.
 pub fn Library.remove_entry(mut lib: Library, playlist: Playlist, entry: PlaylistEntry) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
     let .Some(i) = lib.playlists.index_of_opt(playlist) else { return false }
     let removed = false
     lib.playlists.with_value_mut(i) { rows => removed = remove_row(mut rows, entry) }
+    if removed { lib.bump_revision(playlist) }
     removed
 }
 
@@ -109,9 +151,11 @@ priv fn remove_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry) -> bool {
 
 /// Move one occurrence before another, or to the end when before is None.
 pub fn Library.move_entry(mut lib: Library, playlist: Playlist, entry: PlaylistEntry, before: Option<PlaylistEntry>) -> bool {
+    if lib.revision_serial == std.u64.MAX { return false }
     let .Some(i) = lib.playlists.index_of_opt(playlist) else { return false }
     let changed = false
     lib.playlists.with_value_mut(i) { rows => changed = move_row(mut rows, entry, before) }
+    if changed { lib.bump_revision(playlist) }
     changed
 }
 

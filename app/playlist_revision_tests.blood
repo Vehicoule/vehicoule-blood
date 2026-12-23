@@ -1,0 +1,69 @@
+namespace app
+
+test "two editors cannot overwrite a rename or reorder stale duplicate occurrences" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let track = vehicoule.Recording { id: 1 }
+    let _ = model.create_playlist(p, "Mix")
+    let .Some(created) = model.playlist_revision(p) else { fail NotFound {} }
+    assert model.append_many(p, [track, track]) == .PlaylistEdited(p)
+    assert model.append_track_checked(p, track, created) == .Stale
+    let .Some(shared) = model.playlist_revision(p) else { fail NotFound {} }
+    let a = edit_entry(model, p, 0)?
+    let b = edit_entry(model, p, 1)?
+    assert model.move_occurrence_checked(p, b, .Some(a), shared) == .Success
+    assert model.remove_occurrence_checked(p, a, shared) == .Stale
+    assert model.set_playlist_name_checked(p, "Stale", shared) == .Stale
+    let .Some(moved) = model.playlist_revision(p) else { fail NotFound {} }
+    assert model.set_playlist_name_checked(p, "New", moved) == .Success
+    assert model.move_occurrence_checked(p, a, .Some(b), moved) == .Stale
+    assert edit_entry(model, p, 0)? == b && edit_entry(model, p, 1)? == a
+    let .Some(renamed) = model.playlist_revision(p) else { fail NotFound {} }
+    assert model.remove_occurrence_checked(p, a, renamed) == .Success
+    assert model.append_track_checked(p, track, renamed) == .Stale
+}
+
+test "restored initial revisions are bound to the playlist and the session" {
+    let library = vehicoule.Library.new()
+    let a = vehicoule.Playlist { id: 1 }
+    let b = vehicoule.Playlist { id: 2 }
+    assert library.create_playlist(a, "A") && library.create_playlist(b, "B")
+    let snapshot = library.encode()
+    let first = Application.new(vehicoule.Library.decode(snapshot)?, vehicoule.Sessions.new(10))
+    let second = Application.new(vehicoule.Library.decode(snapshot)?, vehicoule.Sessions.new(11))
+    let .Some(token) = first.playlist_revision(a) else { fail NotFound {} }
+    assert first.set_playlist_name_checked(b, "Wrong", token) == .Stale
+    assert second.set_playlist_name_checked(a, "Wrong", token) == .Stale
+    assert first.library_view().encode() == snapshot && second.library_view().encode() == snapshot
+}
+
+test "deletion and recreation never revive an old revision" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(3))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = model.create_playlist(p, "A")
+    let .Some(token) = model.playlist_revision(p) else { fail NotFound {} }
+    let _ = model.delete_playlist(p)
+    assert model.playlist_revision(p).is_none()
+    let _ = model.create_playlist(p, "A")
+    assert model.set_playlist_name_checked(p, "B", token) == .Stale
+}
+
+test "foreign edits and no-ops preserve revisions while legacy appends invalidate them" {
+    let lib = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 1 }
+    let song = vehicoule.Recording { id: 1 }
+    let sessions = vehicoule.Sessions.new(5)
+    assert lib.append(p, song)
+    let .Some(old) = lib.revision(p, sessions) else { fail NotFound {} }
+    assert lib.append(p, song)
+    let model = Application.new(move lib, move sessions)
+    assert model.playlist_revision(p) != .Some(old)
+    let .Some(current) = model.playlist_revision(p) else { fail NotFound {} }
+    let _ = model.create_playlist(vehicoule.Playlist { id: 2 }, "Other")
+    assert model.append_many(p, []) == .None
+    let a = edit_entry(model, p, 0)?
+    assert model.move_occurrence_checked(p, a, .Some(a), current) == .Unchanged
+    assert model.set_playlist_name_checked(p, " ", current) == .InvalidName
+    assert model.append_track_checked(p, song, current) == .Success
+    assert model.append_track_checked(p, song, current) == .Stale
+}
