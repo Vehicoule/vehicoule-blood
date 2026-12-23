@@ -17,4 +17,6 @@ See [status](STATUS.md) for the current handoff and [decisions](DECISIONS.md) fo
 | M8 · Blood client | Exercise the M6 journeys in compact and desktop layouts. Verify accessibility, lifecycle and visual approval before retiring Flutter. |
 | M9 · Distribution | Validate upgrades, performance budgets and release artifacts on Android, macOS, Windows and Linux. Record remaining platform limits. |
 
+**Pause after M6.** Present an emulator demo, performance results, remaining feature gaps and technical debt. Wait for user approval before starting M7.
+
 Keep I/O in adapters. Define provider capabilities and failure semantics during M1–M2 so real providers can be integrated later. Preserve public behavior through versioned compatibility tests. Reopen decisions when integration exposes a missing requirement.
