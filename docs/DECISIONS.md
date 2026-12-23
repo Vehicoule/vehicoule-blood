@@ -21,7 +21,7 @@ Recorded 2026-12-23. [Milestones](PLAN.md#milestones) track delivery. When a dec
 
 | ID | Candidate | Evidence needed |
 | --- | --- | --- |
-| D05 | Android NativeActivity with Vulkan | Test artwork, subtitles, TalkBack, input and lifecycle. Compare SurfaceView if integration fails. The [pinned renderer](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/vulkan_android.c#L1248-L1255) ignores image and icon batches. |
+| D05 | Android NativeActivity with Vulkan | The [probes](../probes/render/README.md) require a Vulkan image pass and a managed accessibility bridge on Blood 0.0.19. Verify TalkBack, lifecycle and frame pacing on hardware before choosing the host. |
 | D06 | Wasm for independently updated providers | Run a complete provider against the [host requirements](ARCHITECTURE.md#providers). Measure startup, memory and package size. |
 | D07 | Web client | Verify browser rendering, storage, background audio and provider access under CORS. |
 

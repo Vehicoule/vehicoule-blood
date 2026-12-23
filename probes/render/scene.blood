@@ -73,9 +73,20 @@ priv fn draw_sample(s: Sample, mut v: ui.View<Msg>) {
             v.text("brand", "VEHICOULE", small)
             v.spacer("gap", .Fill, .Fixed(1.0))
             v.button_box("language", if s.french { "EN" } else { "FR" }, .Fixed(44.0), .Fixed(44.0), plain, .Language)
+            v.describe(0, if s.french { "Passer en anglais" } else { "Switch to French" })
             v.button_box("size", if s.large { "A−" } else { "A+" }, .Fixed(44.0), .Fixed(44.0), plain, .Scale)
+            v.describe(0, if s.french {
+                if s.large { "Réduire le texte" } else { "Agrandir le texte" }
+            } else {
+                if s.large { "Decrease text size" } else { "Increase text size" }
+            })
             v.button_box("switch", if s.light { "Graphite" } else { "Zinc" }, .Fixed(100.0), .Fixed(44.0),
                 v.style(pill), .Switch)
+            v.describe(0, if s.french {
+                if s.light { "Activer le thème Graphite" } else { "Activer le thème Zinc" }
+            } else {
+                if s.light { "Use Graphite theme" } else { "Use Zinc theme" }
+            })
         }
         v.row("album", ui.Box { gap: 14.0, align: .Center }) { v =>
             v.stack("art", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0), style: image }) { v =>

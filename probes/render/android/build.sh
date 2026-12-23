@@ -40,6 +40,7 @@ BASE="$PWD/.blood/android"
 export PROBE_VIDEO=0
 case "${1:-}" in
     "") OUT="$BASE" ;;
+    --access) OUT="$BASE/access" ;;
     --textures) OUT="$BASE/texture" ;;
     --video)
         OUT="$BASE/video"
@@ -62,6 +63,12 @@ done
 if [ -n "${1:-}" ]; then
     export UI_ANDROID_PKG
     GLSLC="$NDK/shader-tools/darwin-x86_64/glslc" sh android/texture/prepare.sh
+fi
+MANIFEST=android/AndroidManifest.xml
+if [ "${1:-}" = --access ]; then
+    export BT PLATFORM_DIR JAVA_HOME
+    sh android/access/prepare.sh
+    MANIFEST="$OUT/AndroidManifest.xml"
 fi
 # The compiler cache does not include the extra NDK objects linked by android/cc.
 rm -f "$SO"
@@ -89,10 +96,13 @@ UNSIGNED="$OUT/rendercheck-unsigned.apk"; ALIGNED="$OUT/rendercheck-aligned.apk"
 # Remove only known outputs; every packaging stage must create a fresh nonempty file.
 rm -f "$UNSIGNED" "$ALIGNED" "$APK"
 "$BT/aapt2" link -o "$UNSIGNED" -I "$PLATFORM_DIR/android.jar" \
-    --manifest android/AndroidManifest.xml --min-sdk-version 28 --target-sdk-version 36 \
+    --manifest "$MANIFEST" --min-sdk-version 28 --target-sdk-version 36 \
     --version-code 1 --version-name 1.0
 [ -s "$UNSIGNED" ] || fail "aapt2 produced no fresh unsigned APK"
 (cd "$OUT" && zip -X -0 "$UNSIGNED" lib/arm64-v8a/libprobe.so)
+if [ "${1:-}" = --access ]; then
+    (cd "$OUT" && zip -X -0 "$UNSIGNED" classes.dex)
+fi
 if [ "$PROBE_VIDEO" = 1 ]; then
     (cd "$OUT" && zip -X -0 "$UNSIGNED" assets/sea.mp4)
 fi

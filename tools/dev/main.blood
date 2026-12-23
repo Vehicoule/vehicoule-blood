@@ -11,6 +11,7 @@ Usage: ./dev <command> [target] [--json] [--verbose]
   test video                        Decode the H.264 fixture and check Metal pixels
   build android                     Package the ARM64 rendering probe
   build android-textures            Try the experimental Vulkan image pass
+  build android-access              Expose Blood controls to Android accessibility
   build android-video               Decode the local H.264 fixture into Vulkan
   --json                            Emit one JSON result per step
   --verbose                         Include successful command output
@@ -38,7 +39,7 @@ priv fn parse(args: Vec<str>) -> Option<Request> {
         else if arg == "--verbose" { r.verbose = true }
         else if r.action == "" && actions.contains(arg) {
             r.action = arg.clone()
-        } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures" || arg == "android-video") {
+        } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures" || arg == "android-video" || arg == "android-access") {
             r.target = arg.clone()
         } else if r.action == "test" && r.target == "" && arg == "video" {
             r.target = arg.clone()
@@ -70,7 +71,9 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
         return steps
     }
     if r.action == "build" {
-        if r.target == "android-video" {
+        if r.target == "android-access" {
+            steps.push(step("render.access", "../../probes/render", "sh", ["android/build.sh", "--access"]))
+        } else if r.target == "android-video" {
             steps.push(step("render.video", "../../probes/render", "sh", ["android/build.sh", "--video"]))
         } else if r.target == "android-textures" {
             steps.push(step("render.textures", "../../probes/render", "sh", ["android/build.sh", "--textures"]))
@@ -279,6 +282,8 @@ test "render tests require no Android SDK and packaging is explicit" {
         let variant = plan(experiment)
         assert variant.len() == 1 && variant[0].name == "render.textures"
         assert variant[0].cmd.args[1] == "--textures"
+        let .Some(access) = parse(["build", "android-access"]) else { fail NotFound {} }
+        assert plan(access)[0].cmd.args[1] == "--access"
         let .Some(video) = parse(["build", "android-video"]) else { fail NotFound {} }
         let clip = plan(video)
         assert clip.len() == 1 && clip[0].name == "render.video"

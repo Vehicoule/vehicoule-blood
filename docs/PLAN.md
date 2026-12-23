@@ -28,7 +28,7 @@ The [render probe](../probes/render/README.md) shares one Blood scene between ma
 
 Offscreen Metal passed pixel checks for repeated uploads and a nine-frame H.264 fixture decoded by FFmpeg. On the Android 14 emulator, stock Blood 0.0.19 skipped images. The optional Vulkan pass displayed artwork and MediaCodec frames with two subtitle cues. Theme, language and text size survived backgrounding. These probes preload the clip. Continuous playback and audio synchronization remain open.
 
-Before choosing the Android host, verify artwork, surface recreation, font scaling, TalkBack and touch on hardware. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
+The optional Android bridge exposed three localized buttons and chapter text to the emulator. A test accessibility click changed the language. Verify TalkBack, system font scaling, surface recreation and touch on hardware before choosing the Android host. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
 ## Release criteria
 

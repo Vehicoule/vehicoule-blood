@@ -16,7 +16,7 @@ Run `./dev build android` for the ARM64 debug APK at `probes/render/.blood/andro
 
 On the Android 14 emulator, switch languages, enlarge the text and change themes. Check that the paragraph reflows and that a cancelled touch never activates a control. Rotate the device and check the same three settings after recreation.
 
-Blood 0.0.19 draws rounded rectangles and single-line text via Vulkan. Its [renderer](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/vulkan_android.c#L1248-L1255) skips image and icon batches. Expect empty media areas on the stock path. The probe draws the heart as text and measures individual lines for the chapter. The [accessibility callback](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/native_activity.c#L1171-L1191) discards the semantic tree. TalkBack support and production system insets remain open.
+Blood 0.0.19 draws rounded rectangles and single-line text via Vulkan. Its [renderer](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/vulkan_android.c#L1248-L1255) skips image and icon batches. Expect empty media areas on the stock path. The probe draws the heart as text and measures individual lines for the chapter. The [accessibility callback](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/android/host/native_activity.c#L1171-L1191) discards the semantic tree. Production system insets remain open.
 
 ### Optional Vulkan textures
 
@@ -34,3 +34,9 @@ Both commands require FFmpeg with libx264. The [fixture](fixture.sh) produces ni
 - `./dev build android-video` packages the MP4 in `probes/render/.blood/android/video/rendercheck.apk`. MediaCodec decodes to an image reader. Check logcat for `VehicouleProbe: verified nine decoded frames`, then change themes in both directions. Missing video or a `VehicouleDecode` error means the check failed. There is no synthetic fallback.
 
 The Android probe predecodes this fixed clip during renderer creation and checks timestamps, plane bounds and disc positions before drawing. Its polling deadline cannot interrupt blocking codec calls. Production playback still needs off-thread decoding, bounded frame ownership, cancellation, audio synchronization and device measurements.
+
+### Android accessibility
+
+Run `./dev build android-access` for `probes/render/.blood/android/access/rendercheck.apk`. This variant combines the synthetic Vulkan sequence with a [NativeActivity subclass](android/access/ProbeActivity.java). Blood owns layout, drawing and actions. The [JNI bridge](android/access/bridge.h) copies the visible semantic records and their UTF-8 text into transparent Android views. A press returns through a generation-checked activity token and Blood node ID.
+
+On Android 14, inspect the three buttons, title, chapter and subtitle in the accessibility tree. Activate the language, size and theme controls. Check that the labels and bounds follow the scene after backgrounding. The probe covers labels and buttons only. TalkBack traversal, focus announcements, scroll actions, system font scaling and allocation costs still need device tests.
