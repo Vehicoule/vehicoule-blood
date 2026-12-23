@@ -60,9 +60,11 @@ Run `sh probes/providers/host.sh` on macOS arm64 with cached Cargo dependencies 
 
 The same driver activates YTM 0.4.1 for search and resolution. A round-tripped explicit ID binding maps one hit to a known recording. Other hits remain unresolved. Blood requests resolution by the original opaque ID. The adapter checks the response ID and a nonempty list of HTTPS streams, then discards the recorded URLs. Disabling the provider prevents further selection. The [search tests](../app/provider_search_tests.blood) cover stale responses, mixed media, conflicting kinds, malformed output and partial failure. The core and application suite passed 521 tests without cached verdicts.
 
-### Android offline reading
+### Android offline media
 
 Build with `sh probes/media/android.sh` using the Android SDK, NDK and debug keystore listed below. Install `probes/media/.blood/device/media.apk` and launch `org.vehicoule.mediacheck`. On the Android 14 arm64 emulator, [BookCheck](../probes/media/android/BookCheck.java) saved the UTF-8 byte offset and PDF page through [Blood](../probes/media/android.blood) before deleting the original files. New sessions restored the coordinates from separate SQLite v5 databases. StaticLayout recovered the passage at two widths and PdfRenderer reproduced the original page pixels from the copy. The test uses generated files and reopens the databases within one process. It does not exercise a remote book provider or the Flutter reader.
+
+The same APK passed [audio recovery](../probes/media/android/AudioCheck.java) on two launches. MediaExtractor and MediaCodec decoded a two-second stereo WAV at 44.1 kHz. After deleting the original, a new Blood session restored 800 ms from SQLite. The copy started at frame 35,280 and every remaining sample matched the generated signal within two PCM units. The probe checks decoding without sending sound to an output device.
 
 ### Android provider check
 
