@@ -12,19 +12,30 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     let primary = "$dir/primary.wav"
     let backup = "$dir/copy.wav"
     let books = "$dir/books"
+    let books_copy = "$dir/books_copy"
     let edition = vehicoule.Edition { id: 8 }
+    let book_item: vehicoule.Item = .Book(edition)
     let layout = vehicoule.Layout { edition, id: 1 }
     if restore {
         let .Ok(state) = try storage.load(path, 2) else { return 10 }
         let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
         if model.active().is_some() { return 11 }
+        if !model.is_favorite(book_item) || model.items().len() != 1 || model.items()[0] != book_item { return 40 }
+        let catalog = vehicoule.Catalog.for_host()
+        if catalog.resolve(book_item).is_some() { return 41 }
         let .Some(entry) = model.selected() else { return 12 }
         let .Some(resumed) = model.play_music(entry) else { return 13 }
         if resumed.position_ms != 1300 || Media.render(backup, resumed.position_ms, 700) != 2000 { return 14 }
         let .Some(anchor) = model.passage(edition) else { return 15 }
         let .Some(page) = model.page(layout) else { return 16 }
-        if anchor.section != 0 || Media.read_book(books, 0, anchor.offset) != 0 { return 17 }
-        if page != 1 || Media.read_book(books, 1, page) != 0 { return 18 }
+        if anchor.section != 0 || Media.read_book(books, 0, anchor.offset) >= 0 { return 42 }
+        if Media.read_book(books, 1, page) >= 0 { return 43 }
+        let files = app.LocalFiles.new(2)
+        let .Ok(book_reverify) = try files.begin(4, book_item) else { return 44 }
+        if Media.read_book(books_copy, 0, anchor.offset) != 0 { return 17 }
+        if page != 1 || Media.read_book(books_copy, 1, page) != 0 { return 18 }
+        files.verified(mut catalog, book_reverify) catch { app.StaleVerification {} => return 45, vehicoule.SourceConflict { .. } => return 45 }
+        if catalog.resolve(book_item) != .Some(.File(4)) { return 46 }
         return 0
     }
 
@@ -34,6 +45,8 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     let song = vehicoule.Recording { id: 3 }
     let .Ok(entry) = try model.enqueue(song) else { return 22 }
     let .Some(current) = model.play_music(entry) else { return 23 }
+    let _ = model.save(book_item)
+    let _ = model.set_favorite(book_item, true)
     let catalog = vehicoule.Catalog.for_host()
     let files = app.LocalFiles.new(1)
     for id in 1u64..3u64 {
@@ -47,10 +60,35 @@ priv fn local_media(dir: str, restore: bool) -> u8 needs { Media, std.sys.Fs } {
     if first.source != .File(1) { return 28 }
     let ms = Media.render(primary, 0, 800)
     if ms != 800 || model.source_sample(retry, first, .None, ms.to_u64()) != .Position(current.load) { return 29 }
+
     let offset = Media.create_book(books)
     if offset < 0 { return 30 }
+    if !(try std.sys.Fs.copy_file("$books/book.txt", "$books_copy/book.txt")).is_ok() { return 50 }
+    if !(try std.sys.Fs.copy_file("$books/book.pdf", "$books_copy/book.pdf")).is_ok() { return 51 }
+    let .Ok(book_primary) = try files.begin(3, book_item) else { return 52 }
+    if Media.read_book(books, 0, offset.to_u64()) != 0 || Media.read_book(books, 1, 1) != 0 { return 53 }
+    files.verified(mut catalog, book_primary) catch { app.StaleVerification {} => return 54, vehicoule.SourceConflict { .. } => return 54 }
+    if catalog.resolve(book_item) != .Some(.File(3)) { return 55 }
     let _ = model.mark_passage(edition, vehicoule.Passage { section: 0, offset: offset.to_u64() })
     let _ = model.mark_page(layout, 1)
+
+    std.sys.Fs.rename("$books/book.txt", "$dir/retired-book.txt") catch { std.sys.IoError { .. } => return 56 }
+    std.sys.Fs.rename("$books/book.pdf", "$dir/retired-book.pdf") catch { std.sys.IoError { .. } => return 57 }
+    if Media.read_book(books, 0, offset.to_u64()) >= 0 || Media.read_book(books, 1, 1) >= 0 { return 58 }
+    let .Ok(stale_book) = try files.begin(3, book_item) else { return 59 }
+    files.remove(mut catalog, 3)
+    let stale_refused = false
+    files.verified(mut catalog, stale_book) catch {
+        app.StaleVerification {} => { stale_refused = true }
+        vehicoule.SourceConflict { .. } => return 60
+    }
+    if !stale_refused || catalog.resolve(book_item).is_some() { return 60 }
+    if !model.is_favorite(book_item) || model.items().len() != 1 || model.items()[0] != book_item { return 61 }
+    let .Ok(book_relink) = try files.begin(4, book_item) else { return 62 }
+    if Media.read_book(books_copy, 0, offset.to_u64()) != 0 || Media.read_book(books_copy, 1, 1) != 0 { return 63 }
+    files.verified(mut catalog, book_relink) catch { app.StaleVerification {} => return 64, vehicoule.SourceConflict { .. } => return 64 }
+    if catalog.resolve(book_item) != .Some(.File(4)) { return 65 }
+
     std.sys.Fs.rename(primary, "$dir/retired.wav") catch { std.sys.IoError { .. } => return 31 }
     if Media.render(primary, 800, 500) != -3 { return 32 }
     files.remove(mut catalog, 1)

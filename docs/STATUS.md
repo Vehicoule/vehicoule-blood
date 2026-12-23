@@ -54,8 +54,8 @@ The [v5 measurements](../probes/storage/MEASURE.md#dense-v5-catalogue) include 1
 
 ### Local media and Blood checkpoints on macOS 27
 
-- Run `sh probes/media/local.sh`. The [Blood driver](../probes/media/local.blood) verifies both WAV copies, loses the primary path at 800 ms and resumes on the secondary with a new load. A late sample from the first decoder is rejected. A fresh process reopens SQLite and renders the remaining 700 ms from the 1300 ms checkpoint. CoreText and PDFKit check the restored UTF-8 offset and page against generated multilingual content.
-- Run `sh probes/media/video.sh`. The [ProRes probe](../probes/media/video.swift) checks pixels and timestamps for 90 frames and seeks to frame 45. It loses the primary path while reading, then sends the decoded position to Blood. A fresh Blood process restores the same cut at 2667 ms, distinct from another cut at 400 ms. AVFoundation resumes the backup at frame 80. The probe uses a known constant frame rate when a decoded sample has no duration.
+- Run `sh probes/media/local.sh`. The [Blood driver](../probes/media/local.blood) verifies both WAV copies, loses the primary path at 800 ms and resumes on the secondary with a new load. A late sample from the first decoder is rejected. For books, the same driver saves and favorites the edition, verifies generated `book.txt` and `book.pdf` through `app.LocalFiles`, retires the original files, rejects a stale verification on the removed handle while preserving saved and favorite state, and relinks a verified backup copy under a fresh handle. A fresh process reopens SQLite, confirms expired file handles are absent until re-verified, renders the remaining 700 ms from the 1300 ms checkpoint and verifies the restored UTF-8 offset and PDF page against the relinked copy with CoreText and PDFKit.
+- Run `sh probes/media/video.sh`. The [ProRes probe](../probes/media/video.swift) checks pixels and timestamps for 90 frames and seeks to frame 45. It loses the primary path while reading, then hands the decoded position to [Blood](../probes/media/main.blood), which verifies local source resolution through `app.LocalFiles`, falls back from the removed primary to the backup handle on a new load, rejects a late sample from the retired load and saves to SQLite. A fresh Blood process confirms saved and favorite state, re-verifies the backup handle into a fresh catalog and restores the same cut at 2667 ms, distinct from another cut at 400 ms. AVFoundation resumes the backup at frame 80. The probe uses a known constant frame rate when a decoded sample has no duration.
 - These checks exercise generated local files. They use offline rendering and controlled file selection, without hardware audio, display, remote streams or platform permission prompts.
 
 ### In-process signed guests
@@ -104,7 +104,7 @@ The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-maco
 
 ## Next
 
-1. Exercise local discovery and source resolution for video and books. Connect decoder callbacks to real-time playback controls and platform interruptions. D06 still needs cancellation during pure Wasm computation, wall-clock deadlines without HTTP and persisted trust across Blood launches. Keep the trust code, contract and kernel in the sibling.
+1. Connect decoder callbacks to real-time playback controls, audible/visible output and platform interruptions, and verify user-selected file permission revocation and relink on platform adapters. D06 still needs cancellation during pure Wasm computation, wall-clock deadlines without HTTP and persisted trust across Blood launches. Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
 3. Keep the rendering and web probes frozen until M7.
 
