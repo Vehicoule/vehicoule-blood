@@ -4,6 +4,7 @@ priv struct Activity {
     surface: ui.android.Surface<Msg>
     sample: Sample
     motion: Motion
+    library: Option<LibraryHost> = .None
 }
 
 // The pinned host has no texture upload path. Submit nonzero image IDs to
@@ -45,10 +46,23 @@ pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64,
     let .Claimed(pair) = std.hot.try_box_lease<Activity>(handle, std.hot.box_key<Activity>()) else { return 0 }
     let (lease, state) = move pair
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now }
+    if state.library is .Some(_) {
+        let request = route_library_event(mut state, .Some(ev), handle)
+        std.hot.box_restore(move lease, move state)
+        return request
+    }
     let light = state.sample.light
     let french = state.sample.french
     let large = state.sample.large
     ui.android.route(mut state.surface.inner.window, mut state.sample, ev)
+    if state.sample.library_requested {
+        state.sample.library_requested = false
+        if enter_library(mut state) {
+            let request = route_library_event(mut state, .None, handle)
+            std.hot.box_restore(move lease, move state)
+            return request
+        }
+    }
     let index = state.motion.index
     if light != state.sample.light { state.motion.start = now; state.motion.origin = index }
     let playing = advance(mut state.motion, state.sample.light, now, reduced || kind == ui.engine.EV_BLUR)

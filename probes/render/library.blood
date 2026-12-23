@@ -1,9 +1,11 @@
 namespace rendercheck
 
 @derive(Copy, Eq)
-priv enum MusicAction { Favorite(vehicoule.Recording), Transport }
+priv enum MusicAction { Favorite(vehicoule.Recording), Transport, Diagnostics }
 
 priv struct MusicLibrary {
+    android: bool = false
+    diagnostics: bool = false
     model: app.Application
     catalog: vehicoule.Catalog
     playlist: vehicoule.Playlist
@@ -48,6 +50,7 @@ impl ui.App<MusicAction> for MusicLibrary {
                 let selected = s.model.is_favorite(item)
                 let _ = s.model.set_favorite(item, !selected)
             }
+            .Diagnostics => s.diagnostics = true
             .Transport => {
                 if s.model.active() is .Some(now) { let _ = s.model.pause(now.load) }
                 else if s.model.selected() is .Some(entry) { let _ = s.model.play_music(entry) }
@@ -64,7 +67,7 @@ impl ui.App<MusicAction> for MusicLibrary {
         let accent = if s.light { rgb(14,86,81) } else { rgb(157,226,214) }
         let minor = v.style(label(muted, 14.0, ui.FACE_REGULAR))
         let strong = v.style(label(ink, 17.0, ui.FACE_SEMIBOLD))
-        let shell = v.style(ui.Style { bg: .Some(paper), pad: ui.Insets.all(16.0) })
+        let shell = v.style(ui.Style { bg: .Some(paper), pad: if s.android { ui.Insets { top: 36.0, bottom: 32.0, left: 12.0, right: 12.0 } } else { ui.Insets.all(16.0) } })
         let chip = v.style(ui.Style { bg: .Some(soft), radius: 24.0, pad: ui.Insets.xy(16.0, 10.0) })
         let row_style = v.style(ui.Style { bg: .Some(card), radius: 14.0, pad: ui.Insets.xy(12.0, 10.0) })
         let player = v.style(ui.Style { bg: .Some(soft), radius: 26.0, pad: ui.Insets.xy(12.0, 10.0) })
@@ -72,8 +75,13 @@ impl ui.App<MusicAction> for MusicLibrary {
             v.row("header", ui.Box { h: .Fixed(56.0), align: .Center }) { v =>
                 v.text("title", if s.french { "Bibliothèque" } else { "Library" }, v.style(label(ink, 30.0, ui.FACE_BOLD)))
                 v.spacer("space", .Fill, .Fixed(1.0))
-                v.row("medium", ui.Box { style: chip, w: .Hug }) { v =>
-                    v.text("name", if s.french { "Musique" } else { "Music" }, v.style(label(accent, 15.0, ui.FACE_SEMIBOLD)))
+                if s.android {
+                    v.button_box("diagnostics", if s.french { "Retour" } else { "Back" }, .Fixed(84.0), .Fixed(48.0),
+                        v.style(ui.Style { bg: .Some(soft), color: .Some(accent), radius: 24.0, pad: ui.Insets.xy(0.0, 14.0), text_align: .Some(.Center), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }), .Diagnostics)
+                } else {
+                    v.row("medium", ui.Box { style: chip, w: .Hug }) { v =>
+                        v.text("name", if s.french { "Musique" } else { "Music" }, v.style(label(accent, 15.0, ui.FACE_SEMIBOLD)))
+                    }
                 }
             }
             v.row("section", ui.Box { align: .Center }) { v =>
@@ -149,8 +157,8 @@ priv fn music_track(s: MusicLibrary, mut v: ui.View<MusicAction>, track: vehicou
             v.text("status", if s.french { "Indisponible" } else { "Unavailable" }, v.style(label(muted, 12.0, ui.FACE_SEMIBOLD)))
         }
     }
-    let labels = if s.french { FavoriteLabels { add: "Ajouter aux favoris", remove: "Retirer des favoris" } }
-        else { FavoriteLabels { add: "Add to favorites", remove: "Remove from favorites" } }
+    let labels = if s.french { FavoriteLabels { text_icon: s.android, add: "Ajouter aux favoris", remove: "Retirer des favoris" } }
+        else { FavoriteLabels { text_icon: s.android, add: "Add to favorites", remove: "Remove from favorites" } }
     favorite_toggle(mut v, "fav", s.model.is_favorite(.Track(track)), labels, if s.light { .Light } else { .Dark }, MusicAction.Favorite(track))
 }
 

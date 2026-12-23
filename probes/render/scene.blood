@@ -1,7 +1,7 @@
 namespace rendercheck
 
 @derive(Copy, Eq)
-priv enum Msg { Switch, Language, Scale }
+priv enum Msg { Switch, Language, Scale, Library }
 
 priv struct Sample {
     light: bool
@@ -10,6 +10,7 @@ priv struct Sample {
     frame: ui.ImageId
     large: bool = false
     android: bool = false
+    library_requested: bool = false
     second_cue: bool = false
     lines: Vec<str> = []
 }
@@ -46,6 +47,7 @@ impl ui.App<Msg> for Sample {
         match msg {
             .Switch => s.light = !s.light
             .Language => s.french = !s.french
+            .Library => s.library_requested = true
             .Scale => s.large = !s.large
         }
     }
@@ -87,6 +89,9 @@ priv fn draw_sample(s: Sample, mut v: ui.View<Msg>) {
             } else {
                 if s.light { "Use Graphite theme" } else { "Use Zinc theme" }
             })
+        }
+        if s.android {
+            v.button_box("library", if s.french { "Bibliothèque" } else { "Library" }, .Fill, .Fixed(48.0), v.style(pill), .Library)
         }
         v.row("album", ui.Box { gap: 14.0, align: .Center }) { v =>
             v.stack("art", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0), style: image }) { v =>
