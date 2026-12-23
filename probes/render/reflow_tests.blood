@@ -1,0 +1,41 @@
+namespace rendercheck
+
+priv fn wrap_all(text: str, cols: u64) -> Vec<ui.tokens.TextLine> {
+    let lines: Vec<ui.tokens.TextLine> = Vec.new()
+    let at: u64 = 0u64
+    while at <= text.len() {
+        lines.push(ui.tokens.next_wrapped_line(text, cols, mut at))
+    }
+    lines
+}
+
+test "reflow keeps an accented French word whole at a fixed UTF-8 byte offset" {
+    let text: str = "À la tombée du jour, la lumière du phare glissait sur les vagues."
+    let word: str = "lumière"
+    let wlen: u64 = word.len()
+    let off: u64 = text.find(word) ?? 0u64
+    assert off > 0u64 && text[off..off + wlen] == word
+
+    let narrow: Vec<ui.tokens.TextLine> = wrap_all(text, 7u64)
+    let wide: Vec<ui.tokens.TextLine> = wrap_all(text, 200u64)
+    assert wide.len() == 1u64 && narrow.len() > wide.len()
+
+    // Reject unstable line iteration: a second pass reproduces every line exactly.
+    let again: Vec<ui.tokens.TextLine> = wrap_all(text, 7u64)
+    assert again.len() == narrow.len()
+    for i in 0..narrow.len() {
+        assert again[i] == narrow[i]
+    }
+
+    // Differing pagination, same word: the offset lands in exactly one line, whole.
+    for pag in [narrow, wide] {
+        let hits: u64 = 0u64
+        for line in pag {
+            if off >= line.start && off < line.end {
+                hits += 1u64
+                assert line.end >= off + wlen
+            }
+        }
+        assert hits == 1u64
+    }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "rendercheck"
+    toolchain: "0.0.19"
+    entry: "rendercheck.main"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["blood_android_*"] } }
+}

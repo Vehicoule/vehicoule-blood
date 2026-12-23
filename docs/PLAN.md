@@ -8,7 +8,7 @@ Users should be able to search an enabled provider, start watching, listening or
 | --- | --- | --- |
 | M0 · Developer tools | Complete on Apple Silicon | Clean setup, checks and tests pass inside and outside the Nix shell. |
 | M1 · Library and sessions | Complete in memory | Pass the [scenarios below](#m1-scenarios) with deterministic fixtures and simulated restarts. |
-| M2 · Rendering and input | Next | Verify artwork, video with subtitles and reflowable text on Android and macOS. Complete [visual review](UI.md#visual-review). |
+| M2 · Rendering and input | In progress | Verify artwork, video with subtitles and reflowable text on Android and macOS. Complete [visual review](UI.md#visual-review). |
 | M3 · Streaming and local playback | Planned | Open a remote item in each medium, switch to an available local copy and resume after restart. Test real providers, decoders and readers. |
 | M4 · Feature completion | Planned | Meet the release criteria for each medium. Exercise a mixed library of 10,000 items during import and scrolling. |
 | M5 · Distribution | Planned | Verify release builds on Android, macOS, Windows and Linux. Document performance, migration and remaining platform gaps. |
@@ -21,6 +21,12 @@ Run `./dev test core`. [Catalog tests](../core/catalog_tests.blood) cover source
 2. **Duplicate queue entries.** Queue the same track twice, skip to the second entry and deliver a late end event for the first. Playback stays on the second entry. Both rows reflect the same favorite.
 3. **Independent progress.** Read while listening. Change the font size, then start an episode. Music pauses. Return to the same passage and explicitly resume the same queue entry. Restart with all three positions intact and playback paused. A different cut or translation keeps separate progress.
 4. **Two devices, one library.** Give two simulated devices the same saved album. Only the phone has a download. The laptop should offer streaming and show no local copy. Run this with fixtures, without a sync service.
+
+## M2 qualification
+
+The [render probe](../probes/render/README.md) shares one Blood scene between macOS and Android. Verify the pinned renderer first. Record any adapter or renderer changes separately. Synthetic frames exercise composition. Playback with a decoder and timed subtitles still needs verification.
+
+Before choosing the Android host, verify artwork, surface recreation, font scaling, TalkBack and touch on hardware. Review [Zinc and Graphite](UI.md#visual-review) before moving to the next UI slice.
 
 ## Release criteria
 

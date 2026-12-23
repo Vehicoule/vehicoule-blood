@@ -1,0 +1,52 @@
+namespace rendercheck
+
+priv fn capture(light: bool, french: bool, path: str) -> u8 needs { ui.WindowHost } {
+    let theme: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let sh = ui.Window.open(368.0, 620.0, "Vehicoule", theme, .Headless {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if !sh.has_cap(ui.CAP_EXTERNAL_TEX) { return 3 }
+    let rgba = cover_rgba()
+    let cover = sh.upload_image(rgba.view_of(), 144, 144)
+    if cover.is_none() { return 4 }
+    defer sh.release_image(cover)
+    let slot = ui.ExternalSlot { raw: 1 }
+    defer sh.clear_external(slot)
+    let app = Sample { light, french, cover, frame: ui.ImageId.external(slot) }
+    let scene = ui.Scene.open<Msg>(48, 368.0, 620.0)
+    for late in [false, true] {
+        let pixels = sea_bgra(late)
+        if !sh.upload_external(slot, pixels.view_of(), 320, 180, .Bgra8) { return 5 }
+        if late { scene.pending = .Paint }
+        let kind = scene.step_host(app, mut sh)
+        if kind is .Idle { return 6 }
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        let status = verify_pixels(sh, scene, late, light)
+        if status != 0 { return status }
+    }
+    if !sh.screenshot(path) { return 7 }
+    // A real host layout should allocate more vertical space for larger type.
+    let passage = ui.key("probe").child("passage")
+    let .Some(before) = scene.rect_of(passage) else { return 8 }
+    app.large = true
+    scene.invalidate()
+    let kind = scene.step_host(app, mut sh)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let .Some(after) = scene.rect_of(passage) else { return 8 }
+    if after.h <= before.h || after.y + after.h > 620.0 { return 9 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        for light in [false, true] {
+            for french in [false, true] {
+                let theme = if light { "zinc" } else { "graphite" }
+                let locale = if french { "fr" } else { "en" }
+                let status = capture(light, french, ".blood/$theme-$locale.png")
+                if status != 0 { return status }
+            }
+        }
+        0
+    }
+}

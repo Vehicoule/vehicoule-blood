@@ -1,6 +1,6 @@
 # Contributing to Vehicoule
 
-Follow the [development setup](README.md#development). You can run every current test without an Android device, media files or a provider account.
+Follow the [development setup](README.md#development). Automated tests run without an Android device, media files or a provider account. The macOS render check needs Metal.
 
 ## Find the relevant test
 
@@ -8,7 +8,8 @@ Follow the [development setup](README.md#development). You can run every current
 | --- | --- | --- |
 | Library, sources and sessions | [Scenarios](docs/PLAN.md#m1-scenarios) | `./dev test core` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
-| UI interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
+| Native rendering and input | [macOS and Android](probes/render/README.md) | `./dev test render` |
+| Web interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
 | Wasm plugin imports | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
 
 Try `./dev test web --verbose`. It clicks the button and verifies that “Play” and “Lire” change to “Pause” in native and Wasm builds. Both runs are headless.

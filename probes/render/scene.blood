@@ -1,0 +1,115 @@
+namespace rendercheck
+
+@derive(Copy, Eq)
+priv enum Msg { Switch, Language, Scale }
+
+priv struct Sample {
+    light: bool
+    french: bool
+    cover: ui.ImageId
+    frame: ui.ImageId
+    large: bool = false
+    android: bool = false
+    lines: Vec<str> = []
+}
+
+priv fn chapter(french: bool) -> str {
+    if french {
+        "À la tombée du jour, la lumière du phare glissait sur les vagues. Depuis la jetée, on distinguait encore les îles."
+    } else {
+        "At dusk, the beam from the lighthouse swept across the waves. From the pier you could still make out the islands."
+    }
+}
+
+priv fn points(s: Sample) -> f32 { if s.large { 22.0 } else { 17.0 } }
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+priv fn label(color: ui.Color, pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font { size_pt: pt, face } }
+}
+
+impl ui.App<Msg> for Sample {
+    fn draw(s: Sample, mut v: ui.View<Msg>) {
+        if s.android {
+            // Reserve contrast for the light system icons on the API 34 test device.
+            v.stack("edge", ui.Box { h: .Fill }) { v =>
+                v.scroll("viewport", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if s.light { rgb(246, 245, 240) } else { rgb(24, 25, 28) }) }) }) { v => draw_sample(s, mut v) }
+                let bar = v.style(ui.Style { bg: .Some(rgb(24, 25, 28)) })
+                v.rect("status", ui.Box { style: bar, h: .Fixed(32.0) })
+            }
+        } else { draw_sample(s, mut v) }
+    }
+
+    fn on(mut s: Sample, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Switch => s.light = !s.light
+            .Language => s.french = !s.french
+            .Scale => s.large = !s.large
+        }
+    }
+}
+
+priv fn draw_sample(s: Sample, mut v: ui.View<Msg>) {
+    let paper = if s.light { rgb(246, 245, 240) } else { rgb(24, 25, 28) }
+    let ink = if s.light { rgb(30, 30, 33) } else { rgb(248, 246, 238) }
+    let subtle = if s.light { rgb(91, 94, 98) } else { rgb(180, 184, 190) }
+    let accent = if s.light { rgb(175, 55, 27) } else { rgb(255, 145, 105) }
+    let white = rgb(255, 255, 255)
+    let padding = ui.Insets { left: 24.0, right: 24.0, top: if s.android { 48.0 } else { 24.0 }, bottom: 24.0 }
+    let root = v.style(ui.Style { bg: .Some(paper), pad: padding })
+    let pill = ui.Style {
+        bg: .Some(ink), color: .Some(paper), radius: 22.0, pad: ui.Insets.xy(0.0, 13.0),
+        font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, align: .Center }, text_align: .Some(.Center)
+    }
+    let plain = v.style(ui.Style { bg: .Some(paper), color: .Some(ink), ..pill })
+    let small = v.style(label(accent, 12.0, ui.FACE_BOLD))
+    let title = v.style(label(ink, 23.0, ui.FACE_BOLD))
+    let minor = v.style(label(subtle, 14.0, ui.FACE_REGULAR))
+    let image = v.style(ui.Style { bg: .Some(rgb(49, 51, 56)), radius: 10.0, clip_children: true })
+    v.col("probe", ui.Box { style: root, h: if s.android { .Hug } else { .Fill }, gap: 16.0 }) { v =>
+        v.row("bar", ui.Box { align: .Center }) { v =>
+            v.text("brand", "VEHICOULE", small)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            v.button_box("language", if s.french { "EN" } else { "FR" }, .Fixed(44.0), .Fixed(44.0), plain, .Language)
+            v.button_box("size", if s.large { "A−" } else { "A+" }, .Fixed(44.0), .Fixed(44.0), plain, .Scale)
+            v.button_box("switch", if s.light { "Graphite" } else { "Zinc" }, .Fixed(100.0), .Fixed(44.0),
+                v.style(pill), .Switch)
+        }
+        v.row("album", ui.Box { gap: 14.0, align: .Center }) { v =>
+            v.stack("art", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0), style: image }) { v =>
+                v.image("cover", ui.Size { w: 72.0, h: 72.0 }, s.cover)
+            }
+            v.col("meta", ui.Box { gap: 4.0 }) { v =>
+                v.text("track", "Solstice", title)
+                v.text("artist", "Nora Vale", minor)
+            }
+            if s.android {
+                v.text("favorite", "♥", v.style(label(accent, 24.0, ui.FACE_REGULAR)))
+            } else {
+                v.system_symbol("favorite", "heart.fill", 28.0, 20.0, 2u8, .Color(accent))
+            }
+        }
+        let width = ui.nonneg_f32(v.width() - 48.0)
+        let height = width * 0.5625
+        v.stack("film", ui.Box { style: image, w: .Fixed(width), h: .Fixed(height) }) { v =>
+            v.image("frame", ui.Size { w: width, h: height }, s.frame)
+            v.col("overlay", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(14.0) }) { v =>
+                v.text("subtitle", if s.french { "La mer est calme." } else { "The sea is calm." },
+                    v.style(label(white, 16.0, ui.FACE_SEMIBOLD)))
+            }
+        }
+        v.text("section", if s.french { "CHAPITRE  01" } else { "CHAPTER  01" }, small)
+        v.text("title", if s.french { "Le dernier phare" } else { "The last lighthouse" }, title)
+        let body = v.style(label(ink, points(s), ui.FACE_REGULAR))
+        if s.lines.is_empty() {
+            v.text_box("passage", chapter(s.french), .Fill, .Hug, body)
+        } else {
+            v.col("passage", ui.Box { gap: 3.0 }) { v =>
+                for i in 0..s.lines.len() {
+                    v.text("line-$i", s.lines[i], body)
+                }
+            }
+        }
+    }
+}
