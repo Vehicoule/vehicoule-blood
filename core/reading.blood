@@ -32,3 +32,6 @@ pub fn Reading.mark_page(mut r: Reading, layout: Layout, page: u64) {
 }
 
 pub fn Reading.page(r: Reading, layout: Layout) -> Option<u64> { r.pages.lookup(layout) }
+
+pub fn Reading.editions(r: Reading) -> [Edition] { r.passages.keys_view() }
+pub fn Reading.layouts(r: Reading) -> [Layout] { r.pages.keys_view() }

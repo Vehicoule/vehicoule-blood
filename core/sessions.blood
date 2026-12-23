@@ -1,10 +1,10 @@
 namespace vehicoule
 
-// The queue is append-only. A slot identifies an occurrence, even for duplicates.
-@derive(Copy, Eq)
+// The serial identifies one occurrence for the lifetime of this session.
+@derive(Copy, Eq, Hash)
 pub struct Entry {
     priv session: u64
-    priv slot: u64
+    priv serial: u64
 }
 
 @derive(Copy, Eq)
@@ -35,7 +35,7 @@ pub enum EndResult {
 
 priv struct Transport {
     priv session: u64
-    priv queue: Vec<Recording>
+    priv queue: Queue
     priv selected: Option<Entry>
     priv music_ms: u64
     priv videos: Map<Cut, u64>
@@ -56,7 +56,7 @@ pub struct Sessions {
 /// Supply a fresh ID when replacing a session that can still receive events.
 pub fn Sessions.new(session: u64) -> Sessions {
     let state = Transport {
-        session, queue: [], selected: .None, music_ms: 0, videos: Map.new(), serial: 0
+        session, queue: Queue.new(), selected: .None, music_ms: 0, videos: Map.new(), serial: 0
     }
     Sessions { state: move state, reading: Reading.new(), active: .None }
 }
@@ -71,14 +71,11 @@ pub fn Sessions.checkpoint(move s: Sessions) -> Checkpoint {
 }
 
 pub fn Sessions.enqueue(mut s: Sessions, track: Recording) -> Entry {
-    let entry = Entry { session: s.state.session, slot: s.state.queue.len() }
-    s.state.queue.push(track)
-    entry
+    s.state.queue.append(s.state.session, track)
 }
 
 pub fn Sessions.track(s: Sessions, entry: Entry) -> Option<Recording> {
-    if entry.session != s.state.session { return .None }
-    s.state.queue.get_cloned(entry.slot)
+    s.state.queue.tracks.lookup(entry)
 }
 
 /// The selected music entry remains available while video is playing.
@@ -152,7 +149,7 @@ pub fn Sessions.ended(mut s: Sessions, load: Load) -> EndResult {
     match playing {
         .Music(entry) => {
             s.state.music_ms = 0
-            let next = Entry { session: s.state.session, slot: entry.slot + 1 }
+            let .Some(next) = s.state.queue.next(entry) else { return .Stopped }
             let .Some(playback) = s.play_music(next) else { return .Stopped }
             .Advanced(playback)
         }
@@ -161,4 +158,222 @@ pub fn Sessions.ended(mut s: Sessions, load: Load) -> EndResult {
             .Stopped
         }
     }
+}
+
+@derive(Copy, Eq)
+pub enum Repeat { Off, One, All }
+
+priv struct Queue {
+    priv serial: u64
+    priv tracks: Map<Entry, Recording>
+    priv order: Vec<Entry>
+    priv original: Vec<Entry>
+    priv shuffled: bool
+    priv repeat: Repeat
+}
+
+priv fn Queue.new() -> Queue {
+    Queue { serial: 0, tracks: Map.new(), order: [], original: [], shuffled: false, repeat: .Off }
+}
+
+priv fn Queue.append(mut q: Queue, session: u64, track: Recording) -> Entry {
+    q.serial += 1
+    let entry = Entry { session, serial: q.serial }
+    q.tracks.insert(entry, track)
+    q.order.push(entry)
+    if q.shuffled { q.original.push(entry) }
+    entry
+}
+
+pub fn Sessions.queue(s: Sessions) -> [Entry] { s.state.queue.order.view_of() }
+pub fn Sessions.shuffled(s: Sessions) -> bool { s.state.queue.shuffled }
+pub fn Sessions.repeat(s: Sessions) -> Repeat { s.state.queue.repeat }
+
+pub fn Sessions.set_repeat(mut s: Sessions, mode: Repeat) -> bool {
+    if mode == s.repeat() { return false }
+    s.state.queue.repeat = mode
+    true
+}
+
+priv fn index_of_entry(order: [Entry], entry: Entry) -> Option<u64> {
+    for i in 0..order.len() {
+        if order[i] == entry { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Queue.next(q: Queue, entry: Entry) -> Option<Entry> {
+    if q.repeat == .One { return .Some(entry) }
+    let .Some(i) = index_of_entry(q.order, entry) else { return .None }
+    if i + 1 < q.order.len() { return .Some(q.order[i + 1]) }
+    if q.repeat == .All { return .Some(q.order[0]) }
+    .None
+}
+
+/// Shuffled moves affect playback order only. Adds and removals affect both orders.
+pub fn Sessions.set_shuffle(mut s: Sessions, enabled: bool, seed: u64) -> bool {
+    if enabled == s.shuffled() { return false }
+    let selected = s.selected()
+    s.state.queue.shuffle(enabled, seed, selected)
+    true
+}
+
+priv fn Queue.shuffle(mut q: Queue, enabled: bool, seed: u64, selected: Option<Entry>) {
+    q.shuffled = enabled
+    if !enabled {
+        q.order = std.mem.take(mut q.original)
+        return
+    }
+    q.original = q.order.clone()
+    let start = 0u64
+    if selected is .Some(entry) {
+        if index_of_entry(q.order, entry) is .Some(i) {
+            q.order.swap(0, i)
+            start = 1
+        }
+    }
+    let rng = std.rand.seeded(seed)
+    let n = q.order.len()
+    while n > start + 1 {
+        n -= 1
+        q.order.swap(n, start + rng.below(n + 1 - start))
+    }
+}
+
+pub fn Sessions.move_entry(mut s: Sessions, entry: Entry, before: Option<Entry>) -> bool {
+    let .Some(from) = index_of_entry(s.queue(), entry) else { return false }
+    let to = s.queue().len()
+    if before is .Some(target) {
+        let .Some(i) = index_of_entry(s.queue(), target) else { return false }
+        to = i
+    }
+    if from < to { to -= 1 }
+    if from == to { return false }
+    while from != to {
+        let next = if from < to { from + 1 } else { from - 1 }
+        s.state.queue.order.swap(from, next)
+        from = next
+    }
+    true
+}
+
+pub fn Sessions.remove_entry(mut s: Sessions, entry: Entry) -> bool {
+    if s.state.queue.tracks.remove(entry).is_none() { return false }
+    s.state.queue.order.retain { e => e != entry }
+    if s.shuffled() { s.state.queue.original.retain { e => e != entry } }
+    if s.selected() == .Some(entry) {
+        if s.active is .Some(.Music(_)) { s.pause() }
+        s.state.selected = .None
+        s.state.music_ms = 0
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct SavedTrack { serial: u64, recording: u64 }
+@derive(std.Json)
+priv struct SavedVideo { cut: u64, ms: u64 }
+@derive(std.Json)
+priv struct SavedPassage { edition: u64, section: u64, offset: u64 }
+@derive(std.Json)
+priv struct SavedPage { edition: u64, layout: u64, page: u64 }
+
+@derive(std.Json)
+priv struct SessionData {
+    version: u64
+    last_entry: u64
+    tracks: Vec<SavedTrack>
+    shuffled: bool
+    original: Vec<u64>
+    repeat: str
+    selected: u64
+    music_ms: u64
+    videos: Vec<SavedVideo>
+    passages: Vec<SavedPassage>
+    pages: Vec<SavedPage>
+}
+
+pub struct InvalidSession {}
+
+/// Persist queue order and progress. Live backend handles stay in this process.
+pub fn Sessions.encode(s: Sessions) -> str {
+    let tracks: Vec<SavedTrack> = []
+    for entry in s.queue() {
+        let .Some(track) = s.track(entry) else { continue }
+        tracks.push(SavedTrack { serial: entry.serial, recording: track.id })
+    }
+    let original: Vec<u64> = []
+    for entry in s.state.queue.original { original.push(entry.serial) }
+    let videos: Vec<SavedVideo> = []
+    for cut in s.state.videos.keys_view() {
+        videos.push(SavedVideo { cut: cut.id, ms: s.video_ms(cut) ?? 0 })
+    }
+    let passages: Vec<SavedPassage> = []
+    for edition in s.reading.editions() {
+        let .Some(p) = s.reading.passage(edition) else { continue }
+        passages.push(SavedPassage { edition: edition.id, section: p.section, offset: p.offset })
+    }
+    let pages: Vec<SavedPage> = []
+    for layout in s.reading.layouts() {
+        pages.push(SavedPage { edition: layout.edition.id, layout: layout.id, page: s.reading.page(layout) ?? 0 })
+    }
+    let repeat = match s.repeat() { .Off => "off", .One => "one", .All => "all" }
+    let selected = if s.selected() is .Some(entry) { entry.serial } else { 0 }
+    std.json.encode(SessionData {
+        version: 1, last_entry: s.state.queue.serial, tracks: move tracks,
+        shuffled: s.shuffled(), original: move original, repeat: move repeat,
+        selected, music_ms: s.music_ms(), videos: move videos, passages: move passages, pages: move pages
+    })
+}
+
+/// Use a fresh session ID so callbacks and UI actions from the old host expire.
+pub fn Sessions.decode(data: str, session: u64) -> Sessions fails { InvalidSession } {
+    let saved: SessionData = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidSession {} }
+    if saved.version != 1 || saved.last_entry == std.u64.MAX { fail InvalidSession {} }
+    let s = Sessions.new(session)
+    s.state.queue.serial = saved.last_entry
+    for row in saved.tracks {
+        let entry = Entry { session, serial: row.serial }
+        if row.serial == 0 || row.serial > saved.last_entry || s.track(entry).is_some() { fail InvalidSession {} }
+        s.state.queue.tracks.insert(entry, Recording { id: row.recording })
+        s.state.queue.order.push(entry)
+    }
+    if saved.shuffled {
+        if saved.original.len() != saved.tracks.len() { fail InvalidSession {} }
+        let seen: Set<Entry> = Set.new()
+        for serial in saved.original {
+            let entry = Entry { session, serial }
+            if s.track(entry).is_none() || !seen.insert(entry) { fail InvalidSession {} }
+            s.state.queue.original.push(entry)
+        }
+        s.state.queue.shuffled = true
+    } else if !saved.original.is_empty() { fail InvalidSession {} }
+    s.state.queue.repeat = match saved.repeat {
+        "off" => .Off
+        "one" => .One
+        "all" => .All
+        _ => fail InvalidSession {}
+    }
+    if saved.selected != 0 {
+        let entry = Entry { session, serial: saved.selected }
+        if s.track(entry).is_none() { fail InvalidSession {} }
+        s.state.selected = .Some(entry)
+        s.state.music_ms = saved.music_ms
+    } else if saved.music_ms != 0 { fail InvalidSession {} }
+    for video in saved.videos {
+        let cut = Cut { id: video.cut }
+        if s.video_ms(cut).is_some() { fail InvalidSession {} }
+        s.state.videos.insert(cut, video.ms)
+    }
+    for p in saved.passages {
+        let edition = Edition { id: p.edition }
+        if s.reading.passage(edition).is_some() { fail InvalidSession {} }
+        s.reading.mark_passage(edition, Passage { section: p.section, offset: p.offset })
+    }
+    for p in saved.pages {
+        let layout = Layout { edition: Edition { id: p.edition }, id: p.layout }
+        if s.reading.page(layout).is_some() { fail InvalidSession {} }
+        s.reading.mark_page(layout, p.page)
+    }
+    move s
 }

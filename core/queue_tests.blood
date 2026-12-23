@@ -1,0 +1,484 @@
+namespace vehicoule
+
+// Tests for the editable queue on Sessions: queue(), move_entry(), remove_entry(),
+// set_shuffle()/shuffled() and set_repeat()/repeat(). Entries are stable occurrence
+// identities: moves and removals never retarget them.
+
+// Copy the effective order into an owned vector so the session can be edited next.
+priv fn order(s: Sessions) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in s.queue() { out.push(e) }
+    out
+}
+
+priv fn expect_order(s: Sessions, expected: [Entry]) {
+    let actual = s.queue()
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual[i] == expected[i] }
+}
+
+priv fn index_of(entries: [Entry], entry: Entry) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i] == entry { return .Some(i) }
+    }
+    .None
+}
+
+/// True when every entry of `part` appears in `whole` in the same relative order.
+priv fn is_subsequence(part: [Entry], whole: [Entry]) -> bool {
+    let matched = 0u64
+    for e in whole {
+        if matched < part.len() && part[matched] == e { matched += 1 }
+    }
+    matched == part.len()
+}
+
+test "queue lists occurrences in order and edits resolve stable identities" {
+    let s = Sessions.new(1)
+    let other = Sessions.new(2)
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    assert s.queue().is_empty()
+    assert !s.shuffled()
+    assert s.repeat() == .Off
+    let first = s.enqueue(a)
+    let second = s.enqueue(b)
+    let third = s.enqueue(a)
+    assert first != second && second != third && first != third
+    expect_order(s, [first, second, third])
+    assert s.track(first) == .Some(a)
+    assert s.track(third) == .Some(a)
+
+    // Foreign entries and no-op moves are rejected.
+    let foreign = other.enqueue(a)
+    assert !s.remove_entry(foreign)
+    assert !s.move_entry(foreign, .None)
+    assert !s.move_entry(first, .Some(foreign))
+    assert !s.move_entry(first, .Some(first))
+    assert !s.move_entry(first, .Some(second))
+    assert !s.move_entry(third, .None)
+    expect_order(s, [first, second, third])
+
+    // A move places the entry immediately before the target, or at the end.
+    assert s.move_entry(third, .Some(first))
+    expect_order(s, [third, first, second])
+    assert s.move_entry(third, .None)
+    expect_order(s, [first, second, third])
+    assert s.move_entry(first, .None)
+    expect_order(s, [second, third, first])
+
+    // Removal drops exactly one occurrence, even for duplicate recordings.
+    assert s.remove_entry(third)
+    assert !s.remove_entry(third)
+    assert s.track(third).is_none()
+    assert !s.move_entry(third, .None)
+    expect_order(s, [second, first])
+    assert s.track(first) == .Some(a)
+    assert s.remove_entry(second)
+    assert s.remove_entry(first)
+    assert s.queue().is_empty()
+}
+
+test "removing the selected entry clears selection and progress but keeps video" {
+    let s = Sessions.new(1)
+    let first = s.enqueue(Recording { id: 1 })
+    let second = s.enqueue(Recording { id: 2 })
+    let third = s.enqueue(Recording { id: 3 })
+
+    // Removing an unselected entry preserves selection, progress and the load.
+    let .Some(playing) = s.play_music(second) else { fail NotFound {} }
+    assert s.position(playing.load, 5_000)
+    assert s.remove_entry(first)
+    expect_order(s, [second, third])
+    assert s.selected() == .Some(second)
+    assert s.music_ms() == 5_000
+    let .Some(current) = s.active() else { fail NotFound {} }
+    assert current.load == playing.load
+    assert current.playing == .Music(second)
+    assert current.position_ms == 5_000
+
+    // The current load still advances, now to the new next entry.
+    let .Advanced(next) = s.ended(playing.load) else { fail NotFound {} }
+    assert next.playing == .Music(third)
+    assert next.position_ms == 0
+    assert next.load != playing.load
+    assert !s.position(playing.load, 900)
+    assert s.ended(playing.load) == .Ignored
+
+    // Removing the selected entry pauses music and clears selection and progress.
+    let .Some(now) = s.play_music(third) else { fail NotFound {} }
+    assert s.position(now.load, 7_000)
+    assert s.remove_entry(third)
+    assert s.selected().is_none()
+    assert s.music_ms() == 0
+    assert s.active().is_none()
+    assert !s.position(now.load, 100)
+    assert s.ended(now.load) == .Ignored
+    expect_order(s, [second])
+    assert s.track(third).is_none()
+
+    // Removing the selected entry keeps an active video and its progress.
+    let .Some(back) = s.play_music(second) else { fail NotFound {} }
+    assert s.position(back.load, 3_000)
+    let cut = Cut { id: 9 }
+    let video = s.play_video(cut)
+    assert s.position(video.load, 61_000)
+    assert !s.position(back.load, 100)
+    assert s.remove_entry(second)
+    assert s.selected().is_none()
+    assert s.music_ms() == 0
+    let .Some(still) = s.active() else { fail NotFound {} }
+    assert still.load == video.load
+    assert still.playing == .Video(cut)
+    assert still.position_ms == 61_000
+    assert s.video_ms(cut) == .Some(61_000)
+    assert s.position(video.load, 62_000)
+    assert s.ended(video.load) == .Stopped
+    assert s.video_ms(cut).is_none()
+    assert s.queue().is_empty()
+}
+
+test "duplicate recordings keep independent occurrences across edits" {
+    let s = Sessions.new(1)
+    let song = Recording { id: 7 }
+    let first = s.enqueue(song)
+    let second = s.enqueue(song)
+    let third = s.enqueue(song)
+    assert first != second && second != third && first != third
+    expect_order(s, [first, second, third])
+
+    let .Some(playing) = s.play_music(second) else { fail NotFound {} }
+    assert s.position(playing.load, 12_500)
+
+    // Removing one duplicate never retargets the selected occurrence.
+    assert s.remove_entry(first)
+    assert s.play_music(first).is_none()
+    expect_order(s, [second, third])
+    assert s.selected() == .Some(second)
+    let .Some(current) = s.active() else { fail NotFound {} }
+    assert current.load == playing.load && current.position_ms == 12_500
+    assert s.remove_entry(third)
+    expect_order(s, [second])
+    assert s.selected() == .Some(second)
+    assert s.track(second) == .Some(song)
+    assert s.track(third).is_none()
+    let .Some(still) = s.active() else { fail NotFound {} }
+    assert still.load == playing.load && still.position_ms == 12_500
+
+    // The last occurrence stops with repeat off; the load then retires.
+    assert s.ended(playing.load) == .Stopped
+    assert s.active().is_none()
+    assert !s.position(playing.load, 10)
+    assert s.ended(playing.load) == .Ignored
+
+    // Removing the selected duplicate clears the selection.
+    assert s.remove_entry(second)
+    assert s.selected().is_none()
+    assert s.queue().is_empty()
+    assert s.track(second).is_none()
+}
+
+test "shuffle is deterministic, keeps the selection first and reverses" {
+    let s = Sessions.new(1)
+    let t = Sessions.new(1)
+    let entries: Vec<Entry> = []
+    for i in 0..8 {
+        let track = Recording { id: i }
+        entries.push(s.enqueue(track))
+        let _ = t.enqueue(track)
+    }
+    expect_order(s, entries.view_of())
+    expect_order(t, entries.view_of())
+    assert !s.set_shuffle(false, 0)
+    assert s.set_shuffle(true, 42)
+    assert s.shuffled()
+    assert t.set_shuffle(true, 42)
+
+    // The same seed and queue produce the same effective order on both sessions.
+    let shuffled_s = order(s)
+    let shuffled_t = order(t)
+    assert shuffled_s.len() == 8
+    for i in 0..8 { assert shuffled_s[i] == shuffled_t[i] }
+    for e in entries.view_of() { assert index_of(shuffled_s.view_of(), e).is_some() }
+
+    // Disabling restores the canonical order; the same seed reproduces the shuffle.
+    assert s.set_shuffle(false, 0)
+    assert !s.shuffled()
+    expect_order(s, entries.view_of())
+    assert s.set_shuffle(true, 42)
+    let again = order(s)
+    for i in 0..8 { assert again[i] == shuffled_s[i] }
+    assert s.set_shuffle(false, 0)
+
+    // Enabling shuffle keeps the selected entry first without interrupting playback.
+    let selected = entries[3]
+    let .Some(playing) = s.play_music(selected) else { fail NotFound {} }
+    assert s.set_shuffle(true, 7)
+    let effective = order(s)
+    assert effective.len() == 8
+    assert effective[0] == selected
+    for e in entries.view_of() { assert index_of(effective.view_of(), e).is_some() }
+    assert s.selected() == .Some(selected)
+    assert s.active() == .Some(playing)
+    assert s.set_shuffle(false, 0)
+    expect_order(s, entries.view_of())
+}
+
+test "moves while shuffled affect only the effective order" {
+    let s = Sessions.new(1)
+    let entries: Vec<Entry> = []
+    for i in 0..6 { entries.push(s.enqueue(Recording { id: i })) }
+    assert s.set_shuffle(true, 99)
+    let effective = order(s)
+    assert effective.len() == 6
+
+    // Moving within the effective order leaves the canonical order untouched.
+    let moving = effective[5]
+    let target = effective[0]
+    assert s.move_entry(moving, .Some(target))
+    let moved = order(s)
+    assert moved.len() == 6
+    assert moved[0] == moving
+    assert moved[1] == target
+    let rest: Vec<Entry> = []
+    for i in 1..5 { rest.push(effective[i]) }
+    assert is_subsequence(rest.view_of(), moved.view_of())
+    assert s.move_entry(moved[0], .None)
+    let tail = order(s)
+    assert tail.len() == 6
+    assert tail[5] == moving
+
+    // Disabling shuffle restores the canonical order exactly.
+    assert s.set_shuffle(false, 0)
+    expect_order(s, entries.view_of())
+
+    // Moves while not shuffled edit the canonical order.
+    assert s.move_entry(entries[5], .Some(entries[0]))
+    expect_order(s, [entries[5], entries[0], entries[1], entries[2], entries[3], entries[4]])
+}
+
+test "appends and removals while shuffled update both orders" {
+    let s = Sessions.new(1)
+    let entries: Vec<Entry> = []
+    for i in 0..4 { entries.push(s.enqueue(Recording { id: i })) }
+    assert s.set_shuffle(true, 3)
+    let extra = s.enqueue(Recording { id: 99 })
+    let appended = order(s)
+    assert appended.len() == 5
+    assert appended[4] == extra
+    assert s.set_shuffle(false, 0)
+    expect_order(s, [entries[0], entries[1], entries[2], entries[3], extra])
+
+    // Removal while shuffled drops the entry from the effective and canonical orders.
+    assert s.set_shuffle(true, 3)
+    let before = order(s)
+    let victim = before[1]
+    assert s.remove_entry(victim)
+    let after = order(s)
+    assert after.len() == 4
+    assert index_of(after.view_of(), victim).is_none()
+    assert s.set_shuffle(false, 0)
+    let canonical = order(s)
+    assert canonical.len() == 4
+    assert index_of(canonical.view_of(), victim).is_none()
+    for e in [entries[0], entries[1], entries[2], entries[3], extra] {
+        if e != victim { assert index_of(canonical.view_of(), e).is_some() }
+    }
+}
+
+test "ended advances to the next entry in the current effective order" {
+    let s = Sessions.new(1)
+    let entries: Vec<Entry> = []
+    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })) }
+    assert s.set_shuffle(true, 5)
+    let shuffled = order(s)
+    let start = shuffled[2]
+    let .Some(playing) = s.play_music(start) else { fail NotFound {} }
+    let current = order(s)
+    let .Some(idx) = index_of(current.view_of(), start) else { fail NotFound {} }
+    assert idx + 1 < current.len()
+    let expected = current[idx + 1]
+    let .Advanced(next) = s.ended(playing.load) else { fail NotFound {} }
+    assert next.playing == .Music(expected)
+    assert next.load != playing.load
+    assert !s.position(playing.load, 10)
+    assert s.ended(playing.load) == .Ignored
+}
+
+test "repeat wraps with fresh loads and retires stale callbacks" {
+    let s = Sessions.new(1)
+    let a = s.enqueue(Recording { id: 1 })
+    let b = s.enqueue(Recording { id: 2 })
+    let c = s.enqueue(Recording { id: 3 })
+    assert s.repeat() == .Off
+    assert !s.set_repeat(.Off)
+    assert s.set_repeat(.All)
+    assert s.repeat() == .All
+    assert !s.set_repeat(.All)
+    assert s.set_repeat(.One)
+    assert s.repeat() == .One
+    assert s.set_repeat(.Off)
+
+    // Off: advancing issues a fresh load and the last entry stops.
+    let .Some(first) = s.play_music(a) else { fail NotFound {} }
+    let .Advanced(second) = s.ended(first.load) else { fail NotFound {} }
+    assert second.playing == .Music(b)
+    assert second.position_ms == 0
+    assert second.load != first.load
+    assert !s.position(first.load, 10)
+    assert s.ended(first.load) == .Ignored
+    let .Advanced(third) = s.ended(second.load) else { fail NotFound {} }
+    assert third.playing == .Music(c)
+    assert s.ended(third.load) == .Stopped
+    assert s.active().is_none()
+    assert s.ended(third.load) == .Ignored
+
+    // One: the same entry replays from the start with a fresh load.
+    assert s.set_repeat(.One)
+    let .Some(again) = s.play_music(b) else { fail NotFound {} }
+    assert s.position(again.load, 4_000)
+    let .Advanced(replay) = s.ended(again.load) else { fail NotFound {} }
+    assert replay.playing == .Music(b)
+    assert replay.position_ms == 0
+    assert replay.load != again.load
+    assert !s.position(again.load, 20)
+    assert s.ended(again.load) == .Ignored
+
+    // All: the last entry wraps to the first.
+    assert s.set_repeat(.All)
+    let .Some(last) = s.play_music(c) else { fail NotFound {} }
+    let .Advanced(wrapped) = s.ended(last.load) else { fail NotFound {} }
+    assert wrapped.playing == .Music(a)
+    assert wrapped.position_ms == 0
+    assert wrapped.load != last.load
+    let .Advanced(forward) = s.ended(wrapped.load) else { fail NotFound {} }
+    assert forward.playing == .Music(b)
+}
+
+test "repeat all walks the effective order and wraps while shuffled" {
+    let s = Sessions.new(1)
+    let entries: Vec<Entry> = []
+    for i in 0..5 { entries.push(s.enqueue(Recording { id: i })) }
+    let selected = entries[2]
+    let .Some(playing) = s.play_music(selected) else { fail NotFound {} }
+    assert s.set_repeat(.All)
+    assert s.set_shuffle(true, 31)
+    let effective = order(s)
+    assert effective.len() == 5
+    assert effective[0] == selected
+
+    // Each end advances one step in the effective order and wraps to the first.
+    let load = playing.load
+    for step in 1..=5 {
+        let .Advanced(next) = s.ended(load) else { fail NotFound {} }
+        assert next.playing == .Music(effective[step % 5])
+        assert next.position_ms == 0
+        assert next.load != load
+        load = next.load
+    }
+}
+
+test "checkpoint preserves the queue, shuffle, repeat and selection" {
+    let s = Sessions.new(1)
+    let song = Recording { id: 4 }
+    let first = s.enqueue(song)
+    let second = s.enqueue(Recording { id: 5 })
+    let third = s.enqueue(song)
+    let .Some(playing) = s.play_music(third) else { fail NotFound {} }
+    assert s.position(playing.load, 8_000)
+    assert s.set_shuffle(true, 77)
+    assert s.set_repeat(.All)
+    let effective = order(s)
+    assert effective[0] == third
+
+    let restored = Sessions.restore(Sessions.checkpoint(move s))
+    assert restored.active().is_none()
+    assert restored.shuffled()
+    assert restored.repeat() == .All
+    assert restored.selected() == .Some(third)
+    assert restored.music_ms() == 8_000
+    let after = order(restored)
+    assert after.len() == 3
+    for i in 0..3 { assert after[i] == effective[i] }
+    assert restored.track(first) == .Some(song)
+    assert restored.track(third) == .Some(song)
+
+    // Loads from before the checkpoint cannot drive the restored session.
+    assert !restored.position(playing.load, 9_000)
+    assert restored.ended(playing.load) == .Ignored
+
+    // Disabling shuffle on the restored session restores the canonical order.
+    assert restored.set_shuffle(false, 0)
+    expect_order(restored, [first, second, third])
+
+    // Resuming the preserved selection keeps its progress on a fresh load.
+    let .Some(resumed) = restored.play_music(third) else { fail NotFound {} }
+    assert resumed.position_ms == 8_000
+    assert resumed.load != playing.load
+}
+
+test "queue edits preserve every other occurrence in order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let s = Sessions.new(1)
+    let expected: Vec<Entry> = []
+    let tracks: Vec<Recording> = []
+    for _ in 0..40 {
+        let action = rng.below(3)
+        if action == 0 && !expected.is_empty() {
+            // Move one occurrence before another, or to the end.
+            let source = rng.below(expected.len())
+            let target = rng.below(expected.len() + 1)
+            let moving = expected[source]
+            let before: Option<Entry> = .None
+            let moved: Vec<Entry> = []
+            let moved_tracks: Vec<Recording> = []
+            for i in 0..expected.len() {
+                if i == target {
+                    before = .Some(expected[i])
+                    moved.push(moving)
+                    moved_tracks.push(tracks[source])
+                }
+                if i != source {
+                    moved.push(expected[i])
+                    moved_tracks.push(tracks[i])
+                }
+            }
+            if target == expected.len() {
+                moved.push(moving)
+                moved_tracks.push(tracks[source])
+            }
+            let changed = source != target && source + 1 != target
+            assert s.move_entry(moving, before) == changed
+            expected = moved
+            tracks = moved_tracks
+        } else if action == 1 && !expected.is_empty() {
+            // Remove one occurrence; a repeat removal and lookups fail.
+            let victim = expected[rng.below(expected.len())]
+            assert s.remove_entry(victim)
+            assert !s.remove_entry(victim)
+            assert s.track(victim).is_none()
+            let kept: Vec<Entry> = []
+            let kept_tracks: Vec<Recording> = []
+            for i in 0..expected.len() {
+                if expected[i] != victim {
+                    kept.push(expected[i])
+                    kept_tracks.push(tracks[i])
+                }
+            }
+            expected = kept
+            tracks = kept_tracks
+        } else {
+            // Append a new occurrence, duplicating recordings on purpose.
+            let track = Recording { id: rng.below(4) }
+            let entry = s.enqueue(track)
+            expected.push(entry)
+            tracks.push(track)
+        }
+        let actual = order(s)
+        assert actual.len() == expected.len()
+        for i in 0..actual.len() {
+            assert actual[i] == expected[i]
+            assert s.track(expected[i]) == .Some(tracks[i])
+        }
+    }
+}

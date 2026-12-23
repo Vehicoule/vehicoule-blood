@@ -1,0 +1,50 @@
+namespace vehicoule
+
+test "a persisted session restores all media paused with fresh callback identities" {
+    let s = Sessions.new(7)
+    let song = Recording { id: 8 }
+    let first = s.enqueue(song)
+    let second = s.enqueue(song)
+    let third = s.enqueue(Recording { id: 9 })
+    let .Some(music) = s.play_music(second) else { fail NotFound {} }
+    assert s.position(music.load, 4321)
+    assert s.set_shuffle(true, 57)
+    assert s.remove_entry(third)
+    assert s.set_repeat(.All)
+    let cut = Cut { id: 4 }
+    let video = s.play_video(cut)
+    assert s.position(video.load, 789)
+    let layout = Layout { edition: Edition { id: 9 }, id: 123 }
+    let point = Passage { section: 4, offset: 52 }
+    s.reading.mark_page(layout, 18)
+    s.reading.mark_passage(layout.edition, point)
+    let data = s.encode()
+    let fresh = Sessions.decode(data, 8)?
+    assert fresh.encode() == data
+    assert fresh.active().is_none() && fresh.selected() == .Some(fresh.queue()[0])
+    assert fresh.track(first).is_none() && fresh.track(second).is_none()
+    assert fresh.shuffled() && fresh.repeat() == .All
+    assert fresh.video_ms(cut) == .Some(789)
+    assert fresh.reading.page(layout) == .Some(18)
+    assert fresh.reading.passage(layout.edition) == .Some(point)
+    assert fresh.set_shuffle(false, 0)
+    let selected = fresh.queue()[1]
+    assert fresh.selected() == .Some(selected)
+    let .Some(current) = fresh.play_music(selected) else { fail NotFound {} }
+    assert current.position_ms == 4321
+    assert fresh.ended(music.load) == .Ignored
+    assert !fresh.position(video.load, 999)
+    assert fresh.active() == .Some(current)
+}
+
+test "session decoder rejects invalid version, selection and permutation" {
+    let s = Sessions.new(1)
+    let a = s.enqueue(Recording { id: 5 })
+    let _ = s.enqueue(Recording { id: 6 })
+    let _ = s.play_music(a)
+    let _ = s.set_shuffle(true, 1)
+    let data = s.encode()
+    for bad in ["{}", data.replace("\"version\":1", "\"version\":2"), data.replace("\"selected\":1", "\"selected\":99"), data.replace("[1,2]", "[2,2]")] {
+        assert (try Sessions.decode(bad, 4)).is_err()
+    }
+}

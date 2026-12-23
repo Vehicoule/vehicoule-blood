@@ -1,0 +1,51 @@
+namespace app
+
+pub fn Application.queue(app: Application) -> [vehicoule.Entry] from { app } {
+    app.sessions.queue()
+}
+
+pub fn Application.queued_track(app: Application, entry: vehicoule.Entry) -> Option<vehicoule.Recording> {
+    app.sessions.track(entry)
+}
+
+pub fn Application.enqueue(mut app: Application, track: vehicoule.Recording) -> vehicoule.Entry {
+    app.sessions.enqueue(track)
+}
+
+pub fn Application.move_queued(mut app: Application, entry: vehicoule.Entry, before: Option<vehicoule.Entry>) -> bool {
+    app.sessions.move_entry(entry, before)
+}
+
+pub fn Application.remove_queued(mut app: Application, entry: vehicoule.Entry) -> bool {
+    app.sessions.remove_entry(entry)
+}
+
+pub fn Application.set_repeat(mut app: Application, mode: vehicoule.Repeat) -> bool {
+    app.sessions.set_repeat(mode)
+}
+
+pub fn Application.repeat(app: Application) -> vehicoule.Repeat { app.sessions.repeat() }
+
+pub fn Application.set_shuffle(mut app: Application, enabled: bool, seed: u64) -> bool {
+    app.sessions.set_shuffle(enabled, seed)
+}
+
+pub fn Application.shuffled(app: Application) -> bool { app.sessions.shuffled() }
+
+pub fn Application.selected(app: Application) -> Option<vehicoule.Entry> { app.sessions.selected() }
+
+pub fn Application.play_music(mut app: Application, entry: vehicoule.Entry) -> Option<vehicoule.Playback> {
+    app.sessions.play_music(entry)
+}
+
+/// Reject a stop or backend error referring to a superseded load.
+pub fn Application.pause(mut app: Application, load: vehicoule.Load) -> bool {
+    let .Some(current) = app.active() else { return false }
+    if current.load != load { return false }
+    app.sessions.pause()
+    true
+}
+
+pub fn Application.ended(mut app: Application, load: vehicoule.Load) -> vehicoule.EndResult {
+    app.sessions.ended(load)
+}
