@@ -1,0 +1,4 @@
+namespace providerprobe
+
+@export("vc_provider_check")
+pub fn android_check() -> u8 { main() }

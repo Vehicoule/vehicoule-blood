@@ -1,7 +1,9 @@
 #!/bin/sh
 # macOS only. Cross-build the reference host adapter from the host.sh archives.
+# Usage: android.sh [output.so] — without an argument the .so stays in the temp dir.
 set -eu
 fail() { echo "error: $*" >&2; exit 1; }
+output_so=${1:-}
 [ "$(uname -s)" = Darwin ] || fail "this probe requires the macOS NDK toolchain"
 for tool in cargo rustc git tar; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
@@ -66,5 +68,10 @@ grep -Eq '[[:space:]]T[[:space:]]fixture_invoke$' "$out/symbols.txt" ||
 "$readelf" -lW "$so" > "$out/loads.txt"
 awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }' \
     "$out/loads.txt" || fail "LOAD segments are not aligned to 16 KiB"
+
+if [ -n "$output_so" ]; then
+    cp "$so" "$output_so"
+    echo "copied $so to $output_so"
+fi
 
 echo "PASS Android arm64 API 28 reference host adapter cross-build; static ELF checks only"

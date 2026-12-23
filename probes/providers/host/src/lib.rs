@@ -1,13 +1,36 @@
 //! Offline signed guest experiment. host.sh builds only from archived sibling pins.
+//! Trust materials, verified guests and recorded fixtures are embedded at compile time
+//! via `include_bytes!` from the isolated git archive. No runtime file or network IO.
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use vehicoule_contract::{
     LyricsInput, LyricsOutput, ResolveInput, ResolveOutput, SearchInput, SearchOutput,
 };
 use vehicoule_egress::{EgressError, EgressRequest, EgressResponse};
 use vehicoule_plugins_host::{HttpTransport, Limits, PluginRuntime};
+
+// Public trust materials only: Ed25519 public keys, never private key material.
+static TRUST_ANCHOR: &[u8] =
+    include_bytes!("../../../../../vehicoule-plugins/catalog/trust-anchor.json");
+static KEYS: &[u8] = include_bytes!("../../../../../vehicoule-plugins/catalog/keys.json");
+static INDEX: &[u8] = include_bytes!("../../../../../vehicoule-plugins/catalog/index.json");
+
+// Only the guests listed in the signed index at the pinned revision.
+static LRCLIB_WASM: &[u8] = include_bytes!(
+    "../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.lrclib-0.3.0.wasm"
+);
+static YTM_WASM: &[u8] = include_bytes!(
+    "../../../../../vehicoule-plugins/catalog/dist/org.vehicoule.ytm-0.4.1.wasm"
+);
+
+// Recorded HTTP fixtures for offline replay.
+static LRCLIB_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../vehicoule-plugins/conformance/fixtures/lrclib/recorded.json"
+);
+static YTM_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../vehicoule-plugins/conformance/fixtures/ytm/recorded.json"
+);
 
 /// # Safety
 /// Caller supplies a readable command of len bytes and owns a writable buffer of at least capacity bytes for this call.
@@ -38,16 +61,10 @@ pub unsafe extern "C" fn fixture_invoke(
 }
 
 fn run(command: &[u8]) -> Result<Vec<u8>, String> {
-    let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../vehicoule-plugins");
-    let catalog_dir = plugins_dir.join("catalog");
-    let anchor_bytes = read(&catalog_dir.join("trust-anchor.json"))?;
-    let keys_bytes = read(&catalog_dir.join("keys.json"))?;
-    let index_bytes = read(&catalog_dir.join("index.json"))?;
-
     let runtime = PluginRuntime::new(Limits::default());
     let now = time::OffsetDateTime::now_utc();
     let verification = runtime
-        .verify_catalog(&anchor_bytes, &[&keys_bytes], &index_bytes, now)
+        .verify_catalog(TRUST_ANCHOR, &[KEYS], INDEX, now)
         .map_err(|e| format!("catalog verification failed: {e}"))?;
 
     let index = &verification.index;
@@ -69,14 +86,22 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         .iter()
         .find(|p| p.id == plugin)
         .ok_or("fixture guest absent from catalogue")?;
-    let wasm_bytes = read(&catalog_dir.join(&entry.url))?;
+    let wasm_bytes = match entry.id.as_str() {
+        "org.vehicoule.lrclib" => LRCLIB_WASM,
+        "org.vehicoule.ytm" => YTM_WASM,
+        _ => return Err("no embedded guest for catalogue entry".into()),
+    };
     let manifest = runtime
-        .activate(index, &entry.id, &wasm_bytes)
+        .activate(index, &entry.id, wasm_bytes)
         .map_err(|e| format!("activate failed: {e}"))?;
     eprintln!("activated: {} {}", manifest.id, manifest.version);
 
-    let path = plugins_dir.join(format!("conformance/fixtures/{fixture}/recorded.json"));
-    let transport = Arc::new(FixtureTransport::from_recorded(&path, plugin)?);
+    let fixture_bytes = match fixture {
+        "lrclib" => LRCLIB_FIXTURE,
+        "ytm" => YTM_FIXTURE,
+        _ => return Err("no embedded fixture".into()),
+    };
+    let transport = Arc::new(FixtureTransport::from_embedded(fixture_bytes, plugin)?);
     if command == b"search" {
         let input = SearchInput {
             query: "Queen Bohemian Rhapsody".into(),
@@ -140,10 +165,6 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&output).map_err(|e| e.to_string())
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
-}
-
 #[derive(Deserialize)]
 struct FixtureExchange {
     method: String,
@@ -164,8 +185,8 @@ struct FixtureTransport {
 }
 
 impl FixtureTransport {
-    fn from_recorded(path: &Path, plugin: &str) -> Result<Self, String> {
-        let data: Self = serde_json::from_slice(&read(path)?).map_err(|e| e.to_string())?;
+    fn from_embedded(bytes: &[u8], plugin: &str) -> Result<Self, String> {
+        let data: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if data.plugin != plugin {
             return Err("wrong plugin fixture".into());
         }
