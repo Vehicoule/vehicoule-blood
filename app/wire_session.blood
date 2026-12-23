@@ -27,6 +27,14 @@ priv fn wire_domain_item(item: WireItem) -> vehicoule.Item {
     }
 }
 
+/// Find the queue occurrence matching a wire entry identity.
+priv fn wire_find_entry(queue: [vehicoule.Entry], session: u64, serial: u64) -> Option<vehicoule.Entry> {
+    for entry in queue {
+        if entry.session == session && entry.serial == serial { return .Some(entry) }
+    }
+    .None
+}
+
 /// Return the reply first, followed by any immediate change notification.
 pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     let s = w.model.sessions.session_id()
@@ -66,6 +74,73 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
         if w.model.set_favorite(item, args.value) == .None { return [reply_noop(id, s)] }
         w.seq += 1
         return [wire_favorite_changed(id, s, item), reply_favorite_event(s, w.seq, item)]
+    }
+    if cmd.op is .SaveSet(args) {
+        let item = wire_domain_item(args.item)
+        let change = if args.value { w.model.save(item) } else { w.model.unsave(item) }
+        if change == .None { return [reply_noop(id, s)] }
+        let saved = change is .Saved(_)
+        w.seq += 1
+        return [wire_save_changed(id, s, item, saved), wire_save_event(s, w.seq, item, saved)]
+    }
+    if cmd.op is .PlaybackPlay(args) {
+        let target: vehicoule.Entry = if args.entry is .Some(wire_entry) {
+            let .Some(entry) = wire_find_entry(w.model.queue(), wire_entry.session, wire_entry.serial) else {
+                return [wire_refused(id, s, .StaleLoad)]
+            }
+            entry
+        } else {
+            let .Some(entry) = w.model.selected() else { return [wire_refused(id, s, .StaleLoad)] }
+            entry
+        }
+        let .Some(playback) = w.model.play_music(target) else { return [wire_refused(id, s, .StaleLoad)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let serial = playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, serial, playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, serial, playback.position_ms)
+        ]
+    }
+    if cmd.op is .PlaybackPause(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        if !w.model.pause(p.load) { return [wire_refused(id, s, .StaleLoad)] }
+        w.seq += 1
+        return [
+            wire_playback_changed(id, s, .None, s, serial, 0),
+            wire_playback_event(s, w.seq, .None, s, serial, 0)
+        ]
+    }
+    if cmd.op is .PlaybackNext(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(next_playback) = w.model.next(p.load) else { return [reply_noop(id, s)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let new_serial = next_playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, new_serial, next_playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, new_serial, next_playback.position_ms)
+        ]
+    }
+    if cmd.op is .PlaybackPrevious(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(next_playback) = w.model.previous(p.load) else { return [reply_noop(id, s)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let new_serial = next_playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, new_serial, next_playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, new_serial, next_playback.position_ms)
+        ]
     }
     let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
     let serial = p.load.serial_number()

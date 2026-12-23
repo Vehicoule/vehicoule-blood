@@ -61,3 +61,38 @@ test "wire attachment reads the current playback and favorite on reconnect" {
     assert current.contains("\"playing\":{\"kind\":\"track\",\"id\":\"42\"},\"favorite\":true")
     assert reply_favorite_event(6, 1, .Track(track)).contains("\"seq\":\"1\",\"change\":{\"kind\":\"favorite\"")
 }
+
+test "save changed and event match API v1 for saved and unsaved" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert wire_save_changed(7, 6, item, true) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"saved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}}"
+    assert wire_save_changed(8, 6, item, false) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"unsaved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}}"
+    assert wire_save_event(6, 1, item, true) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"saved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}}"
+    assert wire_save_event(6, 2, item, false) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"unsaved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}}"
+}
+
+test "save changed covers all item kinds with canonical u64 strings" {
+    assert wire_save_changed(0, 0, .Album(0), true).contains("\"item\":{\"kind\":\"album\",\"id\":\"0\"}")
+    assert wire_save_changed(1, 2, .Video(vehicoule.Cut { id: 3 }), true).contains("\"item\":{\"kind\":\"video\",\"id\":\"3\"}")
+    assert wire_save_changed(1, 2, .Book(vehicoule.Edition { id: 4 }), false).contains("\"kind\":\"unsaved\",\"item\":{\"kind\":\"book\",\"id\":\"4\"}")
+    assert wire_save_changed(std.u64.MAX, std.u64.MAX, .Track(vehicoule.Recording { id: std.u64.MAX }), true).contains("\"id\":\"18446744073709551615\"")
+}
+
+test "playback changed result and event match API v1 with active load" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    let playing: Option<vehicoule.Item> = .Some(item)
+    assert wire_playback_changed(7, 6, playing, 6, 1, 0) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playback\",\"playing\":{\"kind\":\"track\",\"id\":\"42\"},\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"position_ms\":\"0\"}}}"
+    assert wire_playback_event(6, 1, playing, 6, 1, 0) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"playback\",\"playing\":{\"kind\":\"track\",\"id\":\"42\"},\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"position_ms\":\"0\"}}}"
+}
+
+test "playback changed with null playing and active matches pause shape" {
+    let none: Option<vehicoule.Item> = .None
+    assert wire_playback_changed(9, 6, none, 6, 12, 0) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}}"
+    assert wire_playback_event(6, 5, none, 6, 12, 0) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"5\",\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}}"
+}
+
+test "playback changed covers position and max u64 values" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    let playing: Option<vehicoule.Item> = .Some(item)
+    assert wire_playback_changed(1, 2, playing, 6, 12, 95000).contains("\"position_ms\":\"95000\"")
+    assert wire_playback_changed(std.u64.MAX, std.u64.MAX, playing, std.u64.MAX, std.u64.MAX, std.u64.MAX).contains("\"position_ms\":\"18446744073709551615\"")
+}

@@ -124,3 +124,95 @@ test "wire command enforces the byte bound before decoding" {
     assert WireCommand.decode(at_limit)?.op == .Hello
     assert wire_error("${valid}${std.text.repeat(" ", padding + 1)}", WireDecodeError.TooLarge)
 }
+
+priv fn wire_save() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}"
+}
+
+priv fn wire_playback_play_empty() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"playback.play\",\"args\":{}}"
+}
+
+priv fn wire_playback_play_entry() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"playback.play\",\"args\":{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}}"
+}
+
+priv fn wire_playback_load_cmd(op: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"${op}\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"}}}"
+}
+
+test "wire command decodes save.set into typed item and value" {
+    let command = WireCommand.decode(wire_save())?
+    assert command.client == .Some(WireClient { session: 6, generation: 3 })
+    let .SaveSet { args } = command.op else { fail NotFound {} }
+    assert args.item == WireItem.Track { id: 42 }
+    assert args.value
+
+    let unsave = WireCommand.decode(wire_save().replace("\"value\":true", "\"value\":false"))?
+    let .SaveSet { args: unsave_args } = unsave.op else { fail NotFound {} }
+    assert !unsave_args.value
+
+    for kind in ["album", "video", "book"] {
+        let expected: WireItem = match kind {
+            "album" => .Album { id: 42 }
+            "video" => .Video { id: 42 }
+            "book" => .Book { id: 42 }
+            _ => fail NotFound {}
+        }
+        let data = wire_save().replace("\"kind\":\"track\"", "\"kind\":\"${kind}\"")
+        let decoded = WireCommand.decode(data)?
+        let .SaveSet { args: decoded_args } = decoded.op else { fail NotFound {} }
+        assert decoded_args.item == expected
+    }
+}
+
+test "wire command decodes playback.play with and without entry" {
+    let empty = WireCommand.decode(wire_playback_play_empty())?
+    let .PlaybackPlay { args: empty_args } = empty.op else { fail NotFound {} }
+    assert empty_args.entry.is_none()
+
+    let with_entry = WireCommand.decode(wire_playback_play_entry())?
+    let .PlaybackPlay { args: entry_args } = with_entry.op else { fail NotFound {} }
+    assert entry_args.entry == .Some(WireLoad { session: 6, serial: 1 })
+}
+
+test "wire command decodes playback.pause next and previous with load" {
+    for op in ["playback.pause", "playback.next", "playback.previous"] {
+        let command = WireCommand.decode(wire_playback_load_cmd(op))?
+        assert command.client == .Some(WireClient { session: 6, generation: 3 })
+        match command.op {
+            .PlaybackPause { args } => assert args.load == WireLoad { session: 6, serial: 12 }
+            .PlaybackNext { args } => assert args.load == WireLoad { session: 6, serial: 12 }
+            .PlaybackPrevious { args } => assert args.load == WireLoad { session: 6, serial: 12 }
+            _ => fail NotFound {}
+        }
+    }
+}
+
+test "wire command rejects malformed save.set and playback args" {
+    // save.set: missing value, wrong type, unknown field, duplicate field
+    assert wire_error(wire_save().replace(",\"value\":true", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_save().replace("\"value\":true", "\"value\":1"), WireDecodeError.Malformed)
+    assert wire_error(wire_save().replace("\"value\":true", "\"value\":true,\"extra\":0"), WireDecodeError.UnknownField)
+    assert wire_error(wire_save().replace("\"value\":true", "\"value\":true,\"value\":false"), WireDecodeError.DuplicateField)
+    assert wire_error(wire_save().replace("\"kind\":\"track\"", "\"kind\":\"podcast\""), WireDecodeError.Malformed)
+
+    // playback.play: unknown field in args, malformed entry
+    assert wire_error(wire_playback_play_empty().replace("\"args\":{}", "\"args\":{\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_playback_play_entry().replace("\"entry\":{\"session\":\"6\",\"serial\":\"1\"}", "\"entry\":{\"session\":\"6\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_playback_play_entry().replace("\"serial\":\"1\"", "\"serial\":\"1\",\"serial\":\"2\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_playback_play_entry().replace("\"serial\":\"1\"", "\"serial\":\"01\""), WireDecodeError.Malformed)
+
+    // playback.pause/next/previous: missing load, unknown field
+    assert wire_error(wire_playback_load_cmd("playback.pause").replace("\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"}}", "\"args\":{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_playback_load_cmd("playback.next").replace("\"serial\":\"12\"", "\"serial\":\"12\",\"extra\":0"), WireDecodeError.UnknownField)
+    assert wire_error(wire_playback_load_cmd("playback.previous").replace("\"load\":{\"session\":\"6\",\"serial\":\"12\"}", "\"load\":{\"session\":\"6\",\"serial\":\"18446744073709551616\"}"), WireDecodeError.Overflow)
+}
+
+test "wire command rejects unknown ops and missing client for new operations" {
+    assert wire_error(wire_save().replace("\"op\":\"save.set\"", "\"op\":\"save.toggle\""), WireDecodeError.UnknownOp)
+    assert wire_error(wire_playback_play_empty().replace("\"op\":\"playback.play\"", "\"op\":\"playback.stop\""), WireDecodeError.UnknownOp)
+    assert wire_error(wire_save().replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_playback_play_empty().replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_playback_load_cmd("playback.pause").replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+}

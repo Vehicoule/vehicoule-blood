@@ -34,9 +34,28 @@ priv struct ReplyLoad {
 }
 
 @derive(std.Json)
+priv struct ReplyActive {
+    load: ReplyLoad
+    position_ms: str
+}
+
+@derive(std.Json)
 priv struct ReplyFavoriteChange {
     kind: str
     item: ReplyItem
+}
+
+@derive(std.Json)
+priv struct ReplySaveChange {
+    kind: str
+    item: ReplyItem
+}
+
+@derive(std.Json)
+priv struct ReplyPlaybackChange {
+    kind: str
+    playing: Option<ReplyItem>
+    active: Option<ReplyActive>
 }
 
 @derive(std.Json)
@@ -124,6 +143,44 @@ priv struct ReplyPositionResult {
     session: str
     status: str
     change: ReplyPositionChange
+}
+
+@derive(std.Json)
+priv struct ReplySaveResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplySaveChange
+}
+
+@derive(std.Json)
+priv struct ReplySaveEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplySaveChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaybackResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPlaybackChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaybackEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPlaybackChange
 }
 
 priv fn reply_u64(value: u64) -> str {
@@ -280,12 +337,6 @@ priv struct ReplyClient {
 }
 
 @derive(std.Json)
-priv struct ReplyActive {
-    load: ReplyLoad
-    position_ms: str
-}
-
-@derive(std.Json)
 priv struct ReplySnapshot {
     client: ReplyClient
     active: Option<ReplyActive>
@@ -340,5 +391,54 @@ priv fn reply_favorite_event(session: u64, seq: u64, item: vehicoule.Item) -> st
     std.json.encode(ReplyFavoriteEvent {
         v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
         change: ReplyFavoriteChange { kind: "favorite", item: reply_item(item) }
+    })
+}
+
+priv fn reply_save_change(item: vehicoule.Item, saved: bool) -> ReplySaveChange {
+    let kind = if saved { "saved" } else { "unsaved" }
+    ReplySaveChange { kind, item: reply_item(item) }
+}
+
+priv fn reply_playback_change(playing: Option<vehicoule.Item>, load_session: u64, load_serial: u64, position_ms: u64) -> ReplyPlaybackChange {
+    let wire_playing: Option<ReplyItem> = match playing {
+        .Some(item) => .Some(reply_item(item))
+        .None => .None
+    }
+    let wire_active: Option<ReplyActive> = match playing {
+        .Some(_) => .Some(ReplyActive {
+            load: reply_load(load_session, load_serial),
+            position_ms: reply_u64(position_ms)
+        })
+        .None => .None
+    }
+    ReplyPlaybackChange { kind: "playback", playing: wire_playing, active: wire_active }
+}
+
+pub fn wire_save_changed(id: u64, session: u64, item: vehicoule.Item, saved: bool) -> str {
+    std.json.encode(ReplySaveResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: reply_save_change(item, saved)
+    })
+}
+
+pub fn wire_save_event(session: u64, seq: u64, item: vehicoule.Item, saved: bool) -> str {
+    std.json.encode(ReplySaveEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_save_change(item, saved)
+    })
+}
+
+pub fn wire_playback_changed(id: u64, session: u64, playing: Option<vehicoule.Item>, load_session: u64, load_serial: u64, position_ms: u64) -> str {
+    std.json.encode(ReplyPlaybackResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playback_change(playing, load_session, load_serial, position_ms)
+    })
+}
+
+pub fn wire_playback_event(session: u64, seq: u64, playing: Option<vehicoule.Item>, load_session: u64, load_serial: u64, position_ms: u64) -> str {
+    std.json.encode(ReplyPlaybackEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playback_change(playing, load_session, load_serial, position_ms)
     })
 }
