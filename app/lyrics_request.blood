@@ -166,3 +166,23 @@ pub fn Application.receive_lyrics_text(mut app: Application, mut coordinator: Ly
     let _ = coordinator.cancel(request)
     .Applied { load: request.load }
 }
+
+/// Only dispatch the returned provider while its device grant remains valid.
+pub fn Application.plan_lyrics(app: Application, mut coordinator: LyricsCoordinator, catalog: vehicoule.Catalog, providers: [vehicoule.Provider]) -> Option<LyricsReply> {
+    let eligible: Vec<vehicoule.Provider> = []
+    for provider in providers {
+        if catalog.can_fetch_lyrics(provider) { eligible.push(provider) }
+    }
+    app.begin_lyrics(mut coordinator, eligible.view_of())
+}
+
+/// Skip a provider disabled after planning, before the next dispatch.
+pub fn Application.authorize_lyrics(app: Application, mut c: LyricsCoordinator, catalog: vehicoule.Catalog, reply: LyricsReply) -> LyricsReply {
+    let next = reply
+    loop {
+        let .Fetch { request, provider } = next else { return next }
+        if !app.accept_lyrics(mut c, request, provider) { return .Ignored }
+        if catalog.can_fetch_lyrics(provider) { return next }
+        next = c.unavailable(request, provider)
+    }
+}

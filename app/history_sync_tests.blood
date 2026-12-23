@@ -1,0 +1,33 @@
+namespace app
+
+test "a clear and opt-out reject old observations through restart and reactivation" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let edition = vehicoule.Edition { id: 8 }
+    let item: vehicoule.Item = .Book(edition)
+    let phone = vehicoule.History.new(5)
+    assert model.record_reading(mut phone, edition, 1)
+    let laptop = vehicoule.History.decode(phone.encode())?
+    let .Some(base) = phone.next_sequence() else { fail NotFound {} }
+    assert sync_history(mut phone, base, 3, .Clear) == .Applied
+    assert history_recording(mut phone, false, 4) == .Applied
+    assert !model.record_reading(mut phone, edition, 2)
+    assert model.record_reading(mut laptop, edition, 2)
+    let restored = vehicoule.History.decode(phone.encode())?
+    assert sync_history(mut restored, base, 5, .Access(item)) == .Suppressed
+    assert history_recording(mut restored, true, 6) == .Applied
+    assert sync_history(mut restored, base, 7, .Access(item)) == .Conflict
+    assert sync_history(mut laptop, base, 3, .Clear) == .Conflict
+    assert restored.len() == 0 && laptop.recording()
+}
+
+test "explicit history edits use local ordering and never import a remote watermark" {
+    let local = vehicoule.History.new(2)
+    assert sync_history(mut local, 1, 50, .Access(.Album(2))) == .Applied
+    assert sync_history(mut local, 51, 51, .Access(.Album(3))) == .Applied
+    assert sync_history(mut local, 52, 52, .Remove(.Album(2))) == .Applied
+    assert sync_history(mut local, 53, 53, .Remove(.Album(2))) == .Unchanged
+    assert local.contains(.Album(3)) && !local.contains(.Album(2))
+    assert sync_history(mut local, 54, 53, .Clear) == .Stale
+    assert sync_history(mut local, 54, 54, .Clear) == .Applied
+    assert local.len() == 0
+}

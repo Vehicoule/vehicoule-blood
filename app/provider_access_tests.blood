@@ -1,0 +1,45 @@
+namespace app
+
+test "a stream needs a declared medium and a current grant even after relinking" {
+    let device = vehicoule.Catalog.for_host()
+    let provider = vehicoule.Provider { id: 8 }
+    let item: vehicoule.Item = .Video(vehicoule.Cut { id: 2 })
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    device.set_enabled(provider, true)
+    assert !device.can_resolve(provider, item)
+    device.configure(provider, vehicoule.ProviderAccess { music: true }, true)
+    let refused = false
+    device.link_stream(item, provider, 7) catch {
+        vehicoule.UnsupportedStream {} => { refused = true },
+        _ => ?,
+    }
+    assert refused && device.owner(stream).is_none()
+    device.configure(provider, vehicoule.ProviderAccess { video: true }, true)
+    device.link_stream(item, provider, 7)?
+    assert device.resolve(item) == .Some(stream)
+    device.configure(provider, vehicoule.ProviderAccess {}, true)
+    assert device.resolve(item).is_none() && device.owner(stream) == .Some(item)
+    device.set_enabled(provider, false)
+    device.set_enabled(provider, true)
+    assert device.resolve(item).is_none()
+}
+
+test "lyrics planning skips unsupported providers and checks grants again before fallback" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let song = model.enqueue(vehicoule.Recording { id: 5 })?
+    let .Some(active) = model.play_music(song) else { fail NotFound {} }
+    let device = vehicoule.Catalog.for_host()
+    let c = LyricsCoordinator.new()
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let d = vehicoule.Provider { id: 3 }
+    device.configure(a, vehicoule.ProviderAccess { music: true }, true)
+    device.configure(b, vehicoule.ProviderAccess { lyrics: true }, true)
+    device.configure(d, vehicoule.ProviderAccess { lyrics: true }, true)
+    let .Some(.Fetch { request, provider }) = model.plan_lyrics(mut c, device, [a, b, d]) else { fail NotFound {} }
+    assert provider == b
+    device.set_enabled(d, false)
+    let next = model.lyrics_failed(mut c, request, b, .Unavailable)
+    assert model.authorize_lyrics(mut c, device, next) == .Ended { load: active.load, failure: .Unavailable }
+    assert model.authorize_lyrics(mut c, device, next) == .Ignored
+}

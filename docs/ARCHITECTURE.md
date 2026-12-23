@@ -62,12 +62,21 @@ Only a missing path (`NotFound`) is a first launch. A newer database version (`U
 
 The adapter currently rewrites the whole checkpoint, so keep it off the frame path and avoid saving every playback tick.
 
-On restart, supply a fresh session ID. Queue occurrence serials, selection, progress, original order, effective order and repeat survive. The new session starts paused. Load IDs expire. Resolve sources again with the device catalog. Track details and artwork are not part of this checkpoint. The host must supply them separately.
+On restart, supply a fresh session ID. Queue occurrence serials, selection, progress, original order, effective order and repeat survive. The new session starts paused. Load IDs expire. Resolve sources again with the device catalog. Recording details include artwork identities. The host restores artwork bytes separately.
 
 ## Providers
 
 Use the [pinned plugin contract and conformance suite](https://github.com/Vehicoule/vehicoule-plugins/tree/5e7bdd44eca1660825f5667f61e96e9dc7473852). The sibling repository owns the contract, kernel and trust implementation.
 
+Create the provider catalogue with `Catalog.for_host()`. Supply the verified effective permissions with `configure`, admit resolved streams with `link_stream` and recheck at resolution. `Catalog.new()` supports pre-authorized local fixtures. Use `plan_lyrics` and `authorize_lyrics` immediately before dispatching each fetch, including fallbacks.
+
 Only contact enabled providers. The host verifies signatures, prevents rollback, enforces revocation and checks each request and redirect. Players receive opaque, revocable handles. Media bytes, downloads and artwork stay in the host. Use established TLS and signature libraries in production. [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) marks its implementations as unaudited.
 
 For Wasm, validate imports and resource limits before execution. Enforce memory, fuel and time budgets. The [import probe](../probes/wasm/check.mjs) checks a single Extism callback. Full conformance requires the real host, including malformed output, cancellation and timeout cases.
+
+
+## Offline edits
+
+Use [membership actions](../app/library_sync.blood) with the same canonical item and a common base. The adapter owns base revisions and delivery deduplication. Reconcile saved state separately from favorites. No device handle crosses this boundary.
+
+[History actions](../app/history.blood) consume explicit operations. Store the receiver's next sequence with each agreed base. Assign a fresh local sequence on delivery. Suppression while recording is disabled discards an incoming access. On conflict, retain the original base and require reconciliation. Never automatically retry a conflicting access against a newer base. Exchange neither local retention settings nor recording preferences. Do not infer removals from missing rows. Network transport, operation IDs and durable base tracking remain open.

@@ -45,12 +45,22 @@ pub struct Catalog {
     priv owners: Map<Source, Item>
     priv sources: Map<Item, Vec<Source>>
     priv enabled: Set<Provider>
+    priv access: Map<Provider, ProviderAccess> = Map.new()
+    priv require_declaration: bool = false
     priv last_receipt: u64 = 0
     priv receipts: Map<Source, Reassignment>
 }
 
 pub fn Catalog.new() -> Catalog {
     Catalog { owners: Map.new(), sources: Map.new(), enabled: Set.new(), receipts: Map.new() }
+}
+
+/// Provider hosts require explicit access for every stream. Catalog.new()
+/// remains available for trusted, pre-authorized deterministic fixtures.
+pub fn Catalog.for_host() -> Catalog {
+    let c = Catalog.new()
+    c.require_declaration = true
+    move c
 }
 
 /// The caller must establish equivalence before linking a source.
@@ -73,6 +83,8 @@ pub fn Catalog.unlink(mut c: Catalog, source: Source) {
     if !sources.is_empty() { c.sources.insert(item, move sources) }
 }
 
+/// Enablement never expands an existing declaration. The frozen fixtures
+/// use set_enabled alone for pre-authorized local test streams.
 pub fn Catalog.set_enabled(mut c: Catalog, provider: Provider, enabled: bool) {
     if enabled { let _ = c.enabled.insert(provider) }
     else { let _ = c.enabled.remove(provider) }
@@ -155,11 +167,54 @@ pub fn Catalog.resolve_excluding(c: Catalog, item: Item, excluded: [Source]) -> 
         if skip { continue }
         match source {
             .Download(_) => return .Some(source)
-            .Stream { provider, entry: _ } if !c.enabled.contains(provider) => continue
+            .Stream { provider, entry: _ } if !c.can_resolve(provider, item) => continue
             .Stream { .. } | .File(_) => {
                 if first.is_none() { first = .Some(source) }
             }
         }
     }
     first
+}
+
+/// Effective permissions after host verification. Missing capabilities deny access.
+@derive(Copy, Eq)
+pub struct ProviderAccess {
+    pub music: bool = false
+    pub video: bool = false
+    pub books: bool = false
+    pub lyrics: bool = false
+}
+
+pub fn Catalog.configure(mut c: Catalog, provider: Provider, access: ProviderAccess, enabled: bool) {
+    c.access.insert(provider, access)
+    c.set_enabled(provider, enabled)
+}
+
+priv fn ProviderAccess.supports(access: ProviderAccess, item: Item) -> bool {
+    match item {
+        .Track(_) | .Album(_) => access.music
+        .Video(_) => access.video
+        .Book(_) => access.books
+    }
+}
+
+pub fn Catalog.can_resolve(c: Catalog, provider: Provider, item: Item) -> bool {
+    if !c.enabled.contains(provider) { return false }
+    let .Some(access) = c.access.lookup(provider) else { return !c.require_declaration }
+    access.supports(item)
+}
+
+pub fn Catalog.can_fetch_lyrics(c: Catalog, provider: Provider) -> bool {
+    let .Some(access) = c.access.lookup(provider) else { return false }
+    c.enabled.contains(provider) && access.lyrics
+}
+
+@derive(Copy)
+pub struct UnsupportedStream {}
+
+/// Admit provider output only after checking declared resolution permissions.
+/// Existing links survive disablement and are filtered again at resolution.
+pub fn Catalog.link_stream(mut c: Catalog, item: Item, provider: Provider, entry: u64) fails { UnsupportedStream, SourceConflict } {
+    if !c.access.contains(provider) || !c.can_resolve(provider, item) { fail UnsupportedStream {} }
+    c.link(item, .Stream { provider, entry })?
 }

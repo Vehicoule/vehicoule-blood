@@ -183,3 +183,5 @@ priv fn move_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry, before: Optio
 
 /// Stable view key within a library. Only the library can mint entries.
 pub fn PlaylistEntry.key(entry: PlaylistEntry) -> u64 { entry.serial }
+
+pub fn Library.is_saved(lib: Library, item: Item) -> bool { lib.saved.contains(item) }

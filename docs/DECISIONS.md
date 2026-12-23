@@ -51,6 +51,10 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D49 | Bind file verification to a fresh registry scope, file ID, item and attempt. Removal and revocation invalidate pending checks. | A late result must not restore a lost grant. The host still verifies file identity and access before linking or opening. |
 | D50 | Keep a single active client on Application. Scope attachments by host session and generation. Reject detached and superseded callers. | A replacement view can read current playback and its favorite state without replaying missed events. |
 | D51 | Accept lyrics replies only from the expected provider on the active music load. Advance on unavailable or unusable text. Surface transient errors and policy denials immediately. | A stale callback must never start another fetch or replace lyrics for a new load. |
+| D52 | Merge saved and favorite membership independently by canonical item against a shared base. | For each boolean, two net changes from the same base agree. An unchanged field preserves the other device's change. Explicit intermediate intent requires an operation log. |
+| D53 | Keep history recording and retention local. Exchange explicit accesses, removals and clears against the receiving device's known base. Reject divergent edits and suppress imports while recording is off. | Eviction does not imply deletion. A stale access cannot repopulate cleared history. The host must deduplicate operations and retain the original base for conflict resolution. |
+| D54 | Use a declared provider access profile for host stream admission and resolution. Filter lyrics providers before planning and recheck before dispatch. | Enablement alone cannot authorize an unknown host provider. Stored links survive a capability downgrade. |
+| D55 | The host owns transfer jobs and ordered privacy commands alongside Application. Observe availability through the shared device catalogue and record consumption through Application. | Download jobs and privacy changes outlive an attached view. A command can advance the privacy sequence without changing any visible rows. |
 
 ## Under evaluation
 
