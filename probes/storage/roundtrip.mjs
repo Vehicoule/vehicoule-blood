@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(tmpdir(), 'vehicoule-storage-'))
 try {
   const binary = join(dir, 'probe')
   execFileSync('blood', ['build', '--dev', '-o', binary], { timeout: 90000, stdio: 'inherit' })
-  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
+  for (const phase of ['restore', 'large', 'migrate', 'upgrade', 'v3', 'foreign', 'empty', 'music', 'books', 'video', 'streams', 'settings', 'history', 'future', 'metadata', 'damaged', 'session', 'multiple', 'null', 'text', 'real', 'blob', 'first', 'before', 'after']) {
     const db = join(dir, phase + '.db')
     const run = mode => execFileSync(binary, [mode, db], { timeout: 10000, stdio: 'inherit' })
     run('missing')

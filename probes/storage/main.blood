@@ -69,7 +69,7 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "missing" => {
             if !((try storage.load(path, 3)) is .Err(.NotFound)) { fail bsqlite.Error.Corrupt }
         }
-        "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
+        "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
         _ => fail bsqlite.Error.Corrupt
     }

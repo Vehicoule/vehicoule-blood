@@ -82,13 +82,19 @@ priv fn parse_state(data: [str], session: u64) -> Restored fails { bsqlite.Error
     Restored { resources: move resources, history: move history, library: move library, sessions: move sessions, metadata: move metadata }
 }
 
-priv const READ: str = "SELECT * FROM vehicoule_state"
+priv const READ: str = "SELECT * FROM vehicoule_state LIMIT 2"
+
+priv fn require_checkpoint(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vehicoule_state' LIMIT 1")?
+    if found.rows.is_empty() { fail bsqlite.Error.Corrupt }
+}
 
 pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bsqlite.Error } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
     if !exists { fail bsqlite.Error.NotFound }
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
+    require_checkpoint(mut db)?
     decode(db.query(READ)?, session)?
 }
 
@@ -103,9 +109,15 @@ pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions,
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec("CREATE TABLE IF NOT EXISTS vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL, music TEXT NOT NULL, books TEXT NOT NULL, video TEXT NOT NULL, streams TEXT NOT NULL, settings TEXT NOT NULL)")?
+        // Creation and the first row commit together. An existing empty
+        // checkpoint table therefore signals lost state, even in a legacy DB.
+        let schema = tx.query("SELECT name FROM sqlite_master LIMIT 1")?
+        let fresh = schema.rows.is_empty()
+        if fresh {
+            let _ = tx.exec("CREATE TABLE vehicoule_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, library TEXT NOT NULL, sessions TEXT NOT NULL, metadata TEXT NOT NULL, history TEXT NOT NULL, music TEXT NOT NULL, books TEXT NOT NULL, video TEXT NOT NULL, streams TEXT NOT NULL, settings TEXT NOT NULL)")?
+        } else { require_checkpoint(mut tx)? }
         let rows = tx.query(READ)?
-        if !rows.rows.is_empty() {
+        if !fresh {
             let _ = decode(rows, 0)?
             let _ = tx.exec("DELETE FROM vehicoule_state")?
         } else { check_columns(rows)? }

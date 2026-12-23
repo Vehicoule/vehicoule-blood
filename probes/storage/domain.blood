@@ -76,6 +76,8 @@ priv fn check_state(path: str, committed: bool) needs { std.sys.Fs } fails { bsq
 
 priv fn reject_invalid(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let injection = match mode {
+        "foreign" => "ALTER TABLE vehicoule_state RENAME TO unrelated"
+        "empty" => "DELETE FROM vehicoule_state"
         "music" => "UPDATE vehicoule_state SET music = 'broken'"
         "books" => "UPDATE vehicoule_state SET books = 'broken'"
         "video" => "UPDATE vehicoule_state SET video = 'broken'"
