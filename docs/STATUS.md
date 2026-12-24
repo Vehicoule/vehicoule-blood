@@ -4,9 +4,19 @@
 
 ## Flutter integration on 2026-12-24
 
-The [native acceptance gate](../sdk/acceptance.sh) passed on macOS with the production Flutter host, an isolated SQLite checkpoint, offline providers and silent audio. The Flutter suite passed 1,518 tests. Starts from music search and library detail pages can queue up to 50 following tracks. Natural completion is load-scoped. Progress reports are throttled during playback and flushed on pause and disposal. With `--dart-define=VEHICOULE_CONTINUE_SIMILAR=true`, an exhausted queue with repeat off can add up to ten related tracks from known search results and saved recordings. Matching uses album and artist IDs, excludes queued and recent recordings, and stops when candidates run out. This is off by default. See the [media gaps](migration/music-media-gaps.md) for lyrics and downloads.
+The [native acceptance gate](../sdk/acceptance.sh) passed on macOS with the production Flutter host, an isolated SQLite checkpoint, offline providers and silent audio. The Flutter suite passed 1,613 tests. Starts from music search and library detail pages can queue up to 50 following tracks. Natural completion is load-scoped. Progress reports are throttled during playback and flushed on pause and disposal. With `--dart-define=VEHICOULE_CONTINUE_SIMILAR=true`, an exhausted queue with repeat off can add up to ten related tracks from known search results and saved recordings. Matching uses album and artist IDs, excludes queued and recent recordings, and stops when candidates run out. This is off by default. See the [media gaps](migration/music-media-gaps.md) for lyrics and downloads.
 
 The [opt-in development build](core/flutter-build.md) uses YTM 0.5.0 and LRCLIB 0.3.1. Live metadata checks on macOS returned tracks, albums, artists, playlists, Explore shelves and a populated category. Opening the first matching album, artist and playlist yielded 13 tracks, 7 shelves and 50 tracks respectively. These counts describe one run. Explore succeeded on retry after an upstream timeout. Device playback, system artwork rendering and visual acceptance remain open. See [video](migration/video-readiness.md) and [reading](migration/books-readiness.md) for missing product paths.
+
+## M6 integration follow-up
+
+Flutter now reads queues and playlist directories through [revisioned pages](core/api-v1.md). Native acceptance walks 1,200 queue entries before and after restart, plus a playlist and a layout-specific bookmark. Remote album, artist and playlist row taps can append up to 50 following occurrences on the Blood host.
+
+New clean app checkpoints retain up to 200 history items. Existing checkpoints preserve their recording policy and capacity. The first advancing, untagged position sample records at most one access per load. History and session state roll back together on write failure. Subsequent position-only writes can update just the sessions column of a validated v5 checkpoint. Flutter's recent list still lives in memory. The [download coordinator](core/downloads.md) handles synthetic host events only.
+
+The ARM64 development APK was built in release mode with debug signing. Its three native libraries and both embedded development guests matched the staged binaries after stripping. No phone run was performed.
+
+Offline measurements cover [SDK startup](core/startup-benchmark.md), [queue command paths](core/queue-benchmark.md) and [provider guests](core/guest-benchmark.md). The queue drivers exercise different application layers and the guests differ in version.
 
 ## Toolchain
 
