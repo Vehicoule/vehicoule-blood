@@ -47,6 +47,9 @@ command -v flutter >/dev/null 2>&1 || fail "flutter not found on PATH"
 timer=$(command -v gtimeout || command -v timeout) ||
     fail "Install gtimeout or timeout for bounded waits"
 
+echo "==> Checking SDK and Flutter provider client parity"
+sh "$sdk_dir/check_provider_sync.sh" --flutter "$flutter_dir/lib/blood/blood_provider_client.dart"
+
 # --- Step 1: Build offline local SDK ------------------------------------------
 echo "==> Building offline local SDK (sdk/build.sh macos)"
 VCP_LIVE=0 VCP_BLOOD_PLUGINS=0 "$timer" -k 5 "$timeout_seconds" sh "$sdk_dir/build.sh" macos

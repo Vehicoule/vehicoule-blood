@@ -3,6 +3,13 @@
 /// Wraps `libvehicoule_providers.{dylib,so}` with typed models, caller-owned
 /// buffer size-probing, and structured error reporting. Zero external pub
 /// dependencies (pure `dart:ffi`, `dart:convert`, `dart:typed_data`).
+///
+/// This file is the single source of truth for the provider client. The
+/// Flutter app (sibling `vehicoule` checkout) consumes a generated copy at
+/// `apps/flutter/lib/blood/blood_provider_client.dart`: this file formatted
+/// at page width 100. Keep the two in sync — `sdk/provider_shapes_test.dart`
+/// runs the same JSON fixtures against both copies and fails on any
+/// behavioral drift.
 library vehicoule_provider_client;
 
 import 'dart:convert';
@@ -193,13 +200,29 @@ class ProviderHostException implements Exception {
   @override
   String toString() {
     final detail = message.isNotEmpty ? message : describeCode(code);
-    return 'ProviderHostException($operation, code=$code): $detail';
+    final buffer = StringBuffer(
+      'ProviderHostException($operation, code=$code): $detail',
+    );
+    // Only host-vetted typed metadata is surfaced (the whitelisted
+    // `vcp_last_error` fields copied by `_withErrorDetail`); raw host detail
+    // such as URLs or tokens is never copied into the exception, so no secret
+    // can leak through this string.
+    if (errorCode != null) buffer.write(' errorCode=$errorCode');
+    if (providerCode != null) buffer.write(' providerCode=$providerCode');
+    if (retryAfterMs != null) buffer.write(' retryAfterMs=$retryAfterMs');
+    return buffer.toString();
   }
 }
 
 // ---------------------------------------------------------------------------
 // Typed response models
 // ---------------------------------------------------------------------------
+//
+// Key-spelling convention: sanitized host payloads emit snake_case keys
+// (`plugin_id`, `browse_id`, `color_argb`, `id`) while wire 1.2 plugin
+// payloads use camelCase (`pluginId`, `browseId`, `colorArgb`, `shelfId`).
+// Models accept both spellings through `??` alias fallbacks so either emitter
+// parses identically.
 
 /// Status of a single catalogue plugin reported by `vcp_status`.
 class ProviderPluginStatus {
@@ -283,7 +306,7 @@ class ProviderSearchItem {
     final rawArtists = json['artists'];
     return ProviderSearchItem(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       kind: json['kind'] as String,
       title: json['title'] as String,
       artists: rawArtists is List
@@ -317,7 +340,7 @@ class ProviderSearchResult {
     final rawItems = json['items'] as List<Object?>? ?? const [];
     return ProviderSearchResult(
       query: json['query'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       items: rawItems
           .map(
             (e) => ProviderSearchItem.fromJson(
@@ -350,7 +373,7 @@ class ProviderStreamResult {
   factory ProviderStreamResult.fromJson(Map<String, Object?> json) {
     return ProviderStreamResult(
       id: json['id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       streamCount: (json['stream_count'] as num).toInt(),
       mimeType: json['mime_type'] as String,
       bitrateKbps: (json['bitrate_kbps'] as num?)?.toInt(),
@@ -428,7 +451,7 @@ class ProviderLyricsSearchCandidate {
     final rawArtists = json['artists'];
     return ProviderLyricsSearchCandidate(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       title: json['title'] as String,
       artists: rawArtists is List
           ? rawArtists.map((e) => e.toString()).toList(growable: false)
@@ -464,7 +487,7 @@ class ProviderLyricsSearchResult {
     final rawCandidates = json['candidates'] as List<Object?>? ?? const [];
     return ProviderLyricsSearchResult(
       query: json['query'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       candidates: rawCandidates
           .map(
             (e) => ProviderLyricsSearchCandidate.fromJson(
@@ -512,7 +535,7 @@ class ProviderCatalogItem {
   factory ProviderCatalogItem.fromJson(Map<String, Object?> json) {
     return ProviderCatalogItem(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       kind: json['kind'] as String,
       title: json['title'] as String,
       subtitle: json['subtitle'] as String?,
@@ -530,9 +553,32 @@ class ProviderCatalogItem {
   final bool? explicit;
 }
 
-/// Catalog navigation button returned on explore shelves (wire 1.2
-/// `CatalogNavButton`): `label`, optional ARGB `colorArgb`, target `browseId`,
-/// and optional Innertube browse `params`.
+/// Reads a required string field from a provider payload, accepting the
+/// alternate [alias] spelling when [key] is absent.
+///
+/// The real host schema (`SdkCatalogNavButton` in sdk_ffi.rs) marks `label`
+/// and `browse_id` as required strings, so a missing or non-string value means
+/// a malformed payload: throw a descriptive [FormatException] instead of
+/// silently defaulting to '' and hiding the corruption.
+String _requiredPayloadString(
+  Map<String, Object?> json,
+  String key, [
+  String? alias,
+]) {
+  final value = json[key] ?? (alias == null ? null : json[alias]);
+  if (value is String) return value;
+  throw FormatException('provider payload missing required string "$key"');
+}
+
+/// Sanitized catalog navigation button returned on wire-1.2 shelves
+/// (`CatalogNavButton`, from YTM `musicNavigationButtonRenderer` with
+/// `clickCommand.browseEndpoint` and `solid.leftStripeColor`).
+///
+/// Carries the real display label, the optional YTM ARGB stripe color, the
+/// target browse ID, and the Innertube browse `params` token used for
+/// `catalogCategory` drill-down. `label` and `browseId` are required by the
+/// host schema; the `colorArgb`/`color_argb` and `browseId`/`browse_id`
+/// spellings are both accepted. No raw URLs ever cross the FFI boundary.
 class ProviderCatalogNavButton {
   const ProviderCatalogNavButton({
     required this.label,
@@ -543,9 +589,9 @@ class ProviderCatalogNavButton {
 
   factory ProviderCatalogNavButton.fromJson(Map<String, Object?> json) {
     return ProviderCatalogNavButton(
-      label: json['label'] as String? ?? '',
+      label: _requiredPayloadString(json, 'label'),
       colorArgb: ((json['colorArgb'] ?? json['color_argb']) as num?)?.toInt(),
-      browseId: (json['browseId'] ?? json['browse_id']) as String? ?? '',
+      browseId: _requiredPayloadString(json, 'browseId', 'browse_id'),
       params: json['params'] as String?,
     );
   }
@@ -559,7 +605,8 @@ class ProviderCatalogNavButton {
 /// Sanitized catalog shelf returned by `vcp_catalog_home` / `vcp_catalog_artist`
 /// and the wire 1.2 explore endpoints. `buttons` is empty on wire 1.0/1.1
 /// shelves and populated by `catalogExplore` / `catalogMoodsGenres` /
-/// `catalogCategory` (wire 1.2+).
+/// `catalogCategory` (wire 1.2+). The shelf id accepts both the sanitized
+/// `id` and the wire 1.2 `shelfId` spellings.
 class ProviderCatalogShelf {
   const ProviderCatalogShelf({
     this.id,
@@ -597,6 +644,9 @@ class ProviderCatalogShelf {
   final String title;
   final String? subtitle;
   final List<ProviderCatalogItem> items;
+
+  /// Real navigation buttons on this shelf (wire 1.2+). Empty when the
+  /// plugin or host library predates wire 1.2.
   final List<ProviderCatalogNavButton> buttons;
 }
 
@@ -621,7 +671,7 @@ class ProviderCatalogTrack {
     final rawArtists = json['artists'];
     return ProviderCatalogTrack(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       title: json['title'] as String,
       artists: rawArtists is List
           ? rawArtists.map((e) => e.toString()).toList(growable: false)
@@ -662,7 +712,7 @@ class ProviderCatalogHomeResult {
   factory ProviderCatalogHomeResult.fromJson(Map<String, Object?> json) {
     final rawShelves = json['shelves'] as List<Object?>? ?? const [];
     return ProviderCatalogHomeResult(
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       shelves: rawShelves
           .map(
             (e) => ProviderCatalogShelf.fromJson(
@@ -679,7 +729,10 @@ class ProviderCatalogHomeResult {
   final String? continuation;
 }
 
-/// Sanitized Explore browse result returned by `vcp_catalog_explore` (wire 1.2+).
+/// Sanitized Explore page result returned by `vcp_catalog_explore` (wire 1.2+).
+///
+/// Shelves may carry real navigation `buttons` (moods & genres entry points)
+/// alongside or instead of items.
 class ProviderCatalogExploreResult {
   const ProviderCatalogExploreResult({
     required this.pluginId,
@@ -689,7 +742,7 @@ class ProviderCatalogExploreResult {
   factory ProviderCatalogExploreResult.fromJson(Map<String, Object?> json) {
     final rawShelves = json['shelves'] as List<Object?>? ?? const [];
     return ProviderCatalogExploreResult(
-      pluginId: json['plugin_id'] as String? ?? '',
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
       shelves: rawShelves
           .map(
             (e) => ProviderCatalogShelf.fromJson(
@@ -705,8 +758,9 @@ class ProviderCatalogExploreResult {
 }
 
 /// Sanitized Moods & Genres result returned by `vcp_catalog_moods_genres`
-/// (wire 1.2+). Moods and genres arrive as shelves whose `buttons` carry the
-/// per-category `browseId`/`params` consumed by `catalogCategory`.
+/// (wire 1.2+). Typically two button-only shelves ("Moods" and "Genres")
+/// whose `buttons` carry the real category labels, ARGB colors, and
+/// drill-down `params` consumed by `catalogCategory`.
 class ProviderCatalogMoodsGenresResult {
   const ProviderCatalogMoodsGenresResult({
     required this.pluginId,
@@ -716,7 +770,7 @@ class ProviderCatalogMoodsGenresResult {
   factory ProviderCatalogMoodsGenresResult.fromJson(Map<String, Object?> json) {
     final rawShelves = json['shelves'] as List<Object?>? ?? const [];
     return ProviderCatalogMoodsGenresResult(
-      pluginId: json['plugin_id'] as String? ?? '',
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
       shelves: rawShelves
           .map(
             (e) => ProviderCatalogShelf.fromJson(
@@ -731,7 +785,8 @@ class ProviderCatalogMoodsGenresResult {
   final List<ProviderCatalogShelf> shelves;
 }
 
-/// Sanitized category-page result returned by `vcp_catalog_category` (wire 1.2+).
+/// Sanitized category page result returned by `vcp_catalog_category`
+/// (wire 1.2+): the drill-down target of a `ProviderCatalogNavButton`.
 class ProviderCatalogCategoryResult {
   const ProviderCatalogCategoryResult({
     required this.pluginId,
@@ -743,7 +798,7 @@ class ProviderCatalogCategoryResult {
   factory ProviderCatalogCategoryResult.fromJson(Map<String, Object?> json) {
     final rawShelves = json['shelves'] as List<Object?>? ?? const [];
     return ProviderCatalogCategoryResult(
-      pluginId: json['plugin_id'] as String? ?? '',
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
       title: json['title'] as String? ?? '',
       shelves: rawShelves
           .map(
@@ -782,7 +837,7 @@ class ProviderCatalogAlbumResult {
     final rawTracks = json['tracks'] as List<Object?>? ?? const [];
     return ProviderCatalogAlbumResult(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       title: json['title'] as String,
       artists: rawArtists is List
           ? rawArtists.map((e) => e.toString()).toList(growable: false)
@@ -831,7 +886,7 @@ class ProviderCatalogArtistResult {
     final rawShelves = json['shelves'] as List<Object?>? ?? const [];
     return ProviderCatalogArtistResult(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       name: json['name'] as String,
       artworkAsset: json['artwork_asset'] as String?,
       description: json['description'] as String?,
@@ -879,7 +934,7 @@ class ProviderCatalogPlaylistResult {
     final rawTracks = json['tracks'] as List<Object?>? ?? const [];
     return ProviderCatalogPlaylistResult(
       providerId: json['provider_id'] as String,
-      pluginId: json['plugin_id'] as String,
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String,
       title: json['title'] as String,
       author: json['author'] as String?,
       artworkAsset: json['artwork_asset'] as String?,
@@ -968,32 +1023,41 @@ class ProviderHost {
   /// Looks up an optional `vcp_*` invoke symbol, returning null (instead of
   /// throwing) when the loaded library predates it so older host dylibs keep
   /// working with this SDK.
+  ///
+  /// Only the lookup itself is guarded: `DynamicLibrary.lookup` throws
+  /// `ArgumentError` exactly when the symbol is missing (verified on Dart
+  /// 3.14), so any other failure — including an `asFunction` signature
+  /// mismatch — keeps surfacing instead of being swallowed as "absent".
   static _VcpInvokeDart? _lookupOptionalInvoke(
     DynamicLibrary lib,
     String symbol,
   ) {
+    final Pointer<NativeFunction<_VcpInvokeNative>> pointer;
     try {
-      final pointer = lib.lookup<NativeFunction<_VcpInvokeNative>>(symbol);
-      if (pointer == nullptr) return null;
-      return pointer.asFunction<_VcpInvokeDart>();
+      pointer = lib.lookup<NativeFunction<_VcpInvokeNative>>(symbol);
     } on ArgumentError {
       return null;
     }
+    if (pointer == nullptr) return null;
+    return pointer.asFunction<_VcpInvokeDart>();
   }
 
   /// Looks up the optional `vcp_last_error` symbol; null when the loaded
-  /// library predates structured error details.
+  /// library predates structured error details. The catch is narrowed to the
+  /// missing-symbol `ArgumentError` for the same reason as
+  /// [_lookupOptionalInvoke].
   static _VcpLastErrorDart? _lookupOptionalLastError(
     DynamicLibrary lib,
     String symbol,
   ) {
+    final Pointer<NativeFunction<_VcpLastErrorNative>> pointer;
     try {
-      final pointer = lib.lookup<NativeFunction<_VcpLastErrorNative>>(symbol);
-      if (pointer == nullptr) return null;
-      return pointer.asFunction<_VcpLastErrorDart>();
+      pointer = lib.lookup<NativeFunction<_VcpLastErrorNative>>(symbol);
     } on ArgumentError {
       return null;
     }
+    if (pointer == nullptr) return null;
+    return pointer.asFunction<_VcpLastErrorDart>();
   }
 
   /// Opens a provider host session from an already-loaded [DynamicLibrary].
@@ -1342,11 +1406,14 @@ class ProviderHost {
     return ProviderCatalogPlaylistResult.fromJson(decoded);
   }
 
-  /// Fetches the Explore page via `vcp_catalog_explore` (wire 1.2+, plugins
-  /// with the `catalog-explore` capability). Shelves may carry navigation
-  /// `buttons`. Throws [ProviderHostException.unsupported] when the loaded
-  /// host library predates the symbol or the plugin negotiates wire 1.0/1.1
-  /// (the plugin answers `unsupported_format`).
+  /// Fetches the Explore page (`FEmusic_explore`) via `vcp_catalog_explore`
+  /// (wire 1.2+), including real `musicNavigationButtonRenderer` nav buttons.
+  ///
+  /// Throws [ProviderHostException] with `code == unsupported` when the loaded
+  /// library predates the symbol, and with `errorCode == 'unsupported_format'`
+  /// when the plugin negotiated a wire version below 1.2. Callers treat both
+  /// as a graceful empty result; `rate_limited` and other domain errors
+  /// propagate with their typed detail intact.
   ProviderCatalogExploreResult catalogExplore(
     String pluginId, {
     String? hl,
@@ -1376,9 +1443,12 @@ class ProviderHost {
     return ProviderCatalogExploreResult.fromJson(decoded);
   }
 
-  /// Fetches the Moods & Genres page via `vcp_catalog_moods_genres` (wire 1.2+).
-  /// Moods and genres arrive as shelves whose `buttons` carry the per-category
-  /// `params` consumed by [catalogCategory].
+  /// Fetches the Moods & Genres page (`FEmusic_moods_and_genres`) via
+  /// `vcp_catalog_moods_genres` (wire 1.2+). Returns button-only shelves
+  /// whose nav buttons carry the real category labels, ARGB colors, and
+  /// drill-down `params`.
+  ///
+  /// Error semantics match [catalogExplore].
   ProviderCatalogMoodsGenresResult catalogMoodsGenres(
     String pluginId, {
     String? hl,
@@ -1408,9 +1478,29 @@ class ProviderHost {
     return ProviderCatalogMoodsGenresResult.fromJson(decoded);
   }
 
+  /// Returns [params] when it is a non-blank category token; otherwise throws
+  /// [ProviderHostException] with [ProviderHostException.invalidArgs].
+  ///
+  /// Mirrors the host-side guard in `catalog_category_impl` (EXPLORE-1.2.md
+  /// §5.3): `params` is the only category page identifier, so empty or
+  /// whitespace-only values are refused locally before any native call.
+  static String requireCategoryParams(String params) {
+    if (params.trim().isEmpty) {
+      throw const ProviderHostException(
+        ProviderHostException.invalidArgs,
+        'catalogCategory',
+        'catalogCategory requires a non-blank params token',
+      );
+    }
+    return params;
+  }
+
   /// Fetches a single Moods & Genres category page via `vcp_catalog_category`
-  /// (wire 1.2+). [params] is the Innertube browse params token from the
-  /// originating [ProviderCatalogNavButton.params]; it is required.
+  /// (wire 1.2+), drilling down with the [params] token from the originating
+  /// `ProviderCatalogNavButton`.
+  ///
+  /// Error semantics match [catalogExplore]; a blank [params] throws
+  /// [ProviderHostException.invalidArgs] locally before any native call.
   ProviderCatalogCategoryResult catalogCategory(
     String pluginId, {
     required String params,
@@ -1427,8 +1517,9 @@ class ProviderHost {
         'vcp_catalog_category is not exported by this provider host library',
       );
     }
+    final token = requireCategoryParams(params);
     final payload = <String, Object?>{
-      'params': params,
+      'params': token,
       if (hl != null) 'hl': hl,
       if (gl != null) 'gl': gl,
       if (continuation != null) 'continuation': continuation,
@@ -1518,6 +1609,11 @@ class ProviderHost {
   /// the failed plugin invocation (`providerCode`, `retryAfterMs`, `errorCode`)
   /// when `vcp_last_error` is available and the recorded detail correlates with
   /// [e]'s code. Best-effort: any lookup or fetch failure returns [e] unchanged.
+  ///
+  /// Only those three whitelisted, host-vetted fields are copied out of the
+  /// `vcp_last_error` JSON; any other host-recorded detail is ignored so raw
+  /// URLs, tokens or upstream responses can never leak into Dart-side
+  /// exceptions or logs.
   ProviderHostException _withErrorDetail(ProviderHostException e) {
     final fn = _vcpLastError;
     if (fn == null || _closed || _handle == 0) {

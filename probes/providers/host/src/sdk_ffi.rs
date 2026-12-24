@@ -1176,6 +1176,7 @@ fn sanitize_catalog_playlist(
 fn normalize_search_kind(kind: Option<String>) -> Option<String> {
     kind.map(|k| match k.as_str() {
         "tracks" => "track".to_string(),
+        "videos" => "video".to_string(),
         "albums" => "album".to_string(),
         "artists" => "artist".to_string(),
         "playlists" => "playlist".to_string(),
@@ -4374,5 +4375,14 @@ mod tests {
             unsafe { vcp_catalog_explore(handle, YTM_ID.as_ptr(), YTM_ID.len(), empty.as_ptr(), empty.len(), std::ptr::null_mut(), 0) },
             i64::from(VCP_ERR_INVALID_ARGS)
         );
+    }
+
+    #[test]
+    fn search_extensions_preserve_the_required_provider_id() {
+        let response = r#"{"query":"x","items":[{"kind":"album","providerId":"MPREb_x","title":"X","browseId":"MPREb_x","year":"2026"}]}"#;
+        let output: SearchOutput = serde_json::from_str(response).unwrap();
+        assert_eq!(output.items[0].provider_id, "MPREb_x");
+        assert!(serde_json::from_str::<SearchOutput>(&response.replace("providerId", "id")).is_err());
+        assert_eq!(normalize_search_kind(Some("videos".into())).as_deref(), Some("video"));
     }
 }
