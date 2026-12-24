@@ -503,6 +503,57 @@ pub fn wire_queue_list(id: u64, session: u64, rows: [WireQueueRow], selected: Op
     })
 }
 
+/// Queue.list value when includeMode is set: the standard fields plus the
+/// effective shuffle and repeat modes. A separate struct keeps the default
+/// queue.list reply byte-for-byte identical for existing goldens.
+@derive(std.Json)
+priv struct ReplyQueueListModeValue {
+    entries: Vec<ReplyQueueEntry>
+    selected: Option<ReplyLoad>
+    active: Option<ReplyActive>
+    shuffle: bool
+    repeat: str
+}
+
+@derive(std.Json)
+priv struct ReplyQueueListModeResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyQueueListModeValue
+}
+
+/// Encode a queue.list reply with includeMode: the standard fields plus the
+/// effective shuffle flag and repeat mode. Read-only: null change and no event.
+pub fn wire_queue_list_with_mode(id: u64, session: u64, rows: [WireQueueRow], selected: Option<WireLoad>, active: Option<vehicoule.Playback>, shuffle: bool, repeat: vehicoule.Repeat) -> str {
+    let entries: Vec<ReplyQueueEntry> = Vec.new()
+    for row in rows {
+        entries.push(ReplyQueueEntry { entry: reply_load(row.session, row.serial), track_id: reply_u64(row.track_id) })
+    }
+    let wire_selected: Option<ReplyLoad> = match selected {
+        .Some(entry) => .Some(reply_load(entry.session, entry.serial))
+        .None => .None
+    }
+    let wire_active: Option<ReplyActive> = match active {
+        .Some(p) => .Some(ReplyActive { load: reply_load(session, p.load.serial_number()), position_ms: reply_u64(p.position_ms) })
+        .None => .None
+    }
+    std.json.encode(ReplyQueueListModeResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyQueueListModeValue {
+            entries: move entries,
+            selected: move wire_selected,
+            active: move wire_active,
+            shuffle,
+            repeat: reply_repeat_mode(repeat)
+        }
+    })
+}
+
 @derive(std.Json)
 priv struct ReplyQueueEnqueued {
     kind: str
@@ -1109,6 +1160,8 @@ priv struct ReplyBookmark {
     offset: Option<str>
     @std.Json(omit_empty)
     page: Option<str>
+    @std.Json(omit_empty)
+    layout: Option<str>
 }
 
 @derive(std.Json)
@@ -1139,7 +1192,8 @@ pub fn wire_bookmark_list(id: u64, session: u64, bookmarks: [WireBookmarkRow]) -
                 kind: "passage",
                 section: .Some(reply_u64(section)),
                 offset: .Some(reply_u64(offset)),
-                page: .None
+                page: .None,
+                layout: .None
             }
             .Page { page } => ReplyBookmark {
                 id: reply_u64(row.id),
@@ -1148,7 +1202,21 @@ pub fn wire_bookmark_list(id: u64, session: u64, bookmarks: [WireBookmarkRow]) -
                 kind: "page",
                 section: .None,
                 offset: .None,
-                page: .Some(reply_u64(page))
+                page: .Some(reply_u64(page)),
+                layout: .None
+            }
+            .PageLayout { page, layout } => {
+                let wire_layout: Option<str> = if layout == 0 { .None } else { .Some(reply_u64(layout)) }
+                ReplyBookmark {
+                    id: reply_u64(row.id),
+                    name: row.name.clone(),
+                    edition: reply_u64(row.edition),
+                    kind: "page",
+                    section: .None,
+                    offset: .None,
+                    page: .Some(reply_u64(page)),
+                    layout: move wire_layout
+                }
             }
         }
         wire_bookmarks.push(move entry)

@@ -1,0 +1,290 @@
+namespace app
+
+// Tests for the playback.ended wire op and the queue.list includeMode extension.
+// playback.ended mirrors playback.next args (a single load object), validates the
+// current load, then delegates to Application.ended: a natural end advances the
+// queue (repeat one restarts, repeat all wraps) or stops at the boundary. The
+// reply shape matches playback.next on advance and playback.pause on stop.
+// queue.list accepts an optional includeMode flag that adds shuffle and repeat
+// keys to the reply value; without it the golden reply bytes are unchanged.
+
+priv fn ended_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn ended_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn ended_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn ended_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(ended_hello(1))
+    let _ = w.dispatch(ended_attach(2))
+    w
+}
+
+test "playback.ended decodes with the same args shape as playback.next" {
+    let data = "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"playback.ended\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"12\"}}}"
+    let cmd = WireCommand.decode(data)?
+    let .PlaybackEnded { args } = cmd.op else { fail NotFound {} }
+    assert args.load == WireLoad { session: 6, serial: 12 }
+
+    // Unknown args fields are refused.
+    let bad = data.replace("\"serial\":\"12\"", "\"serial\":\"12\",\"extra\":1")
+    let result = try WireCommand.decode(bad)
+    assert result is .Err(.UnknownField)
+
+    // Missing load is malformed.
+    let missing = data.replace("{\"load\":{\"session\":\"6\",\"serial\":\"12\"}}", "{}")
+    let result2 = try WireCommand.decode(missing)
+    assert result2 is .Err(.Malformed)
+}
+
+test "playback.ended advances to the next entry like playback.next" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"1\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.enqueue", "{\"track_id\":\"2\"}"))
+    let play = w.dispatch(ended_cmd(5, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Natural end on the first of two entries advances to the second.
+    let ended = w.dispatch(ended_cmd(6, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert ended.len() == 2
+    assert ended[0].contains("\"status\":\"applied\"")
+    assert ended[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+    assert ended[1].contains("\"kind\":\"event\"")
+    assert ended[1].contains("\"seq\":\"4\"")
+    assert ended[1].contains("\"change\":{\"kind\":\"playback\",\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+
+    // The new load differs from the retired one and starts at position zero.
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.load.serial_number() != serial
+    assert now.position_ms == 0
+}
+
+test "playback.ended stops at the queue boundary with repeat off like playback.pause" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let play = w.dispatch(ended_cmd(4, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Single-entry queue with repeat off: natural end stops playback.
+    let ended = w.dispatch(ended_cmd(5, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert ended.len() == 2
+    assert ended[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+    assert ended[1].contains("\"seq\":\"3\"")
+    assert ended[1].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+    assert w.model.active().is_none()
+
+    // The retired load is now stale.
+    let stale = w.dispatch(ended_cmd(6, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert stale.len() == 1
+    assert stale[0].contains("stale_load")
+}
+
+test "playback.ended with repeat one restarts the same entry from zero" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.mode", "{\"repeat\":\"one\"}"))
+    let play = w.dispatch(ended_cmd(5, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+    let _ = w.model.position(active.load, 5000)
+
+    // Repeat one: the same entry replays from the start with a fresh load.
+    let ended = w.dispatch(ended_cmd(6, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert ended.len() == 2
+    assert ended[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"7\"}")
+    assert ended[1].contains("\"seq\":\"4\"")
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.load.serial_number() != serial
+    assert now.position_ms == 0
+}
+
+test "playback.ended with repeat all wraps from the last entry to the first" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"1\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.enqueue", "{\"track_id\":\"2\"}"))
+    let _ = w.dispatch(ended_cmd(5, "queue.mode", "{\"repeat\":\"all\"}"))
+    let play = w.dispatch(ended_cmd(6, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Last entry with repeat all wraps to the first.
+    let ended = w.dispatch(ended_cmd(7, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert ended.len() == 2
+    assert ended[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"1\"}")
+    assert ended[1].contains("\"seq\":\"5\"")
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.load.serial_number() != serial
+    assert now.position_ms == 0
+}
+
+test "playback.ended on a video load stops and clears video progress" {
+    let w = ended_session()
+    let cut = vehicoule.Cut { id: 9 }
+    let .Some(video) = w.model.play_video(cut) else { assert false; return }
+    let _ = w.model.position(video.load, 61000)
+    let serial = video.load.serial_number()
+
+    // Natural end on video stops; no auto-resume of music.
+    let ended = w.dispatch(ended_cmd(3, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert ended.len() == 2
+    assert ended[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+    assert ended[1].contains("\"seq\":\"1\"")
+    assert w.model.active().is_none()
+    assert w.model.video_ms(cut).is_none()
+}
+
+test "playback.ended refuses stale load stale client and missing playback" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"1\"}"))
+    let play = w.dispatch(ended_cmd(4, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Wrong serial: stale_load.
+    let wrong = w.dispatch(ended_cmd(5, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"999\"}}"))
+    assert wrong.len() == 1
+    assert wrong[0].contains("stale_load")
+
+    // Wrong session in load: stale_load.
+    let wrong_session = w.dispatch(ended_cmd(6, "playback.ended", "{\"load\":{\"session\":\"99\",\"serial\":\"${serial}\"}}"))
+    assert wrong_session.len() == 1
+    assert wrong_session[0].contains("stale_load")
+
+    // Stale client generation: stale_client.
+    let stale_client = ended_cmd(7, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}")
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    assert w.dispatch(stale_client)[0].contains("stale_client")
+
+    // No active playback: stale_load.
+    let _ = w.model.pause(active.load)
+    let no_active = w.dispatch(ended_cmd(8, "playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert no_active.len() == 1
+    assert no_active[0].contains("stale_load")
+}
+
+test "queue.list includeMode decode selects the mode-aware variant" {
+    let base = "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"queue.list\",\"args\":{}}"
+
+    // Empty args decode to the classic QueueList variant.
+    let plain = WireCommand.decode(base)?
+    assert plain.op == .QueueList
+
+    // includeMode false also decodes to QueueList.
+    let false_args = base.replace("\"args\":{}", "\"args\":{\"includeMode\":false}")
+    let with_false = WireCommand.decode(false_args)?
+    assert with_false.op == .QueueList
+
+    // includeMode true decodes to QueueListMode.
+    let true_args = base.replace("\"args\":{}", "\"args\":{\"includeMode\":true}")
+    let with_true = WireCommand.decode(true_args)?
+    assert with_true.op == .QueueListMode
+
+    // Unknown args fields are refused.
+    let bad = base.replace("\"args\":{}", "\"args\":{\"extra\":1}")
+    let result = try WireCommand.decode(bad)
+    assert result is .Err(.UnknownField)
+
+    // Non-boolean includeMode is malformed.
+    let bad_type = base.replace("\"args\":{}", "\"args\":{\"includeMode\":\"yes\"}")
+    let result2 = try WireCommand.decode(bad_type)
+    assert result2 is .Err(.Malformed)
+}
+
+test "queue.list without includeMode preserves the golden reply shape" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.mode", "{\"shuffle\":true,\"repeat\":\"all\"}"))
+
+    // Classic empty-args call: no shuffle or repeat keys in the value.
+    let list = w.dispatch(ended_cmd(5, "queue.list", "{}"))
+    assert list.len() == 1
+    assert list[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"}]")
+    assert !list[0].contains("\"shuffle\"")
+    assert !list[0].contains("\"repeat\"")
+
+    // Explicit includeMode false also omits the mode keys.
+    let list_false = w.dispatch(ended_cmd(6, "queue.list", "{\"includeMode\":false}"))
+    assert list_false.len() == 1
+    assert !list_false[0].contains("\"shuffle\"")
+    assert !list_false[0].contains("\"repeat\"")
+}
+
+test "queue.list with includeMode true returns shuffle and repeat in the value" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.enqueue", "{\"track_id\":\"7\"}"))
+
+    // Default modes: shuffle false, repeat off.
+    let defaults = w.dispatch(ended_cmd(5, "queue.list", "{\"includeMode\":true}"))
+    assert defaults.len() == 1
+    assert defaults[0].contains("\"shuffle\":false")
+    assert defaults[0].contains("\"repeat\":\"off\"")
+    assert defaults[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"}]")
+
+    // Change modes, then read them back through includeMode.
+    let _ = w.dispatch(ended_cmd(6, "queue.mode", "{\"shuffle\":true,\"repeat\":\"one\"}"))
+    let updated = w.dispatch(ended_cmd(7, "queue.list", "{\"includeMode\":true}"))
+    assert updated.len() == 1
+    assert updated[0].contains("\"shuffle\":true")
+    assert updated[0].contains("\"repeat\":\"one\"")
+
+    // Read-only: no event and no seq consumed by either queue.list call.
+    let fav = w.dispatch(ended_cmd(8, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert fav.len() == 2
+    assert fav[1].contains("\"seq\":\"4\"")
+}
+
+test "queue.list includeMode reflects repeat all after a mode change" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.mode", "{\"repeat\":\"all\"}"))
+    let list = w.dispatch(ended_cmd(4, "queue.list", "{\"includeMode\":true}"))
+    assert list.len() == 1
+    assert list[0].contains("\"shuffle\":false")
+    assert list[0].contains("\"repeat\":\"all\"")
+    assert list[0].contains("\"entries\":[]")
+    assert list[0].contains("\"selected\":null")
+    assert list[0].contains("\"active\":null")
+}
+
+test "playback.next previous and pause are unchanged after adding playback.ended" {
+    let w = ended_session()
+    let _ = w.dispatch(ended_cmd(3, "queue.enqueue", "{\"track_id\":\"1\"}"))
+    let _ = w.dispatch(ended_cmd(4, "queue.enqueue", "{\"track_id\":\"2\"}"))
+    let play = w.dispatch(ended_cmd(5, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // playback.next still walks the queue manually.
+    let next = w.dispatch(ended_cmd(6, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert next.len() == 2
+    assert next[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+
+    // playback.previous still walks back.
+    let .Some(active2) = w.model.active() else { assert false; return }
+    let serial2 = active2.load.serial_number()
+    let prev = w.dispatch(ended_cmd(7, "playback.previous", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial2}\"}}"))
+    assert prev.len() == 2
+    assert prev[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"1\"}")
+
+    // playback.pause still stops with the null shape.
+    let .Some(active3) = w.model.active() else { assert false; return }
+    let serial3 = active3.load.serial_number()
+    let pause = w.dispatch(ended_cmd(8, "playback.pause", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial3}\"}}"))
+    assert pause.len() == 2
+    assert pause[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+}

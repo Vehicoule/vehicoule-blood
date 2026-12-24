@@ -163,17 +163,36 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
             wire_playback_event(s, w.seq, playing, s, new_serial, next_playback.position_ms)
         ]
     }
+    if cmd.op is .PlaybackEnded(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        return match w.model.ended(p.load) {
+            .Ignored => [reply_noop(id, s)]
+            .Stopped => {
+                w.seq += 1
+                [
+                    wire_playback_changed(id, s, .None, s, serial, 0),
+                    wire_playback_event(s, w.seq, .None, s, serial, 0)
+                ]
+            }
+            .Advanced(playback) => {
+                w.seq += 1
+                let playing = w.model.playing_item()
+                let new_serial = playback.load.serial_number()
+                [
+                    wire_playback_changed(id, s, playing, s, new_serial, playback.position_ms),
+                    wire_playback_event(s, w.seq, playing, s, new_serial, playback.position_ms)
+                ]
+            }
+        }
+    }
     if cmd.op is .QueueList {
-        let rows: Vec<WireQueueRow> = Vec.new()
-        for entry in w.model.queue() {
-            let .Some(track) = w.model.queued_track(entry) else { continue }
-            rows.push(WireQueueRow { session: entry.session_id(), serial: entry.serial_number(), track_id: track.id })
-        }
-        let selected: Option<WireLoad> = match w.model.selected() {
-            .Some(entry) => .Some(WireLoad { session: entry.session_id(), serial: entry.serial_number() })
-            .None => .None
-        }
-        return [wire_queue_list(id, s, rows.view_of(), selected, w.model.active())]
+        return w.dispatch_queue_list(id, s, false)
+    }
+    if cmd.op is .QueueListMode {
+        return w.dispatch_queue_list(id, s, true)
     }
     if cmd.op is .QueueEnqueue(args) {
         let entry = w.model.enqueue(vehicoule.Recording { id: args.track_id }) catch {
@@ -184,6 +203,23 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
         return [
             wire_queue_enqueued(id, s, entry.session_id(), entry.serial_number(), args.track_id, queue_len),
             wire_queue_enqueued_event(s, w.seq, entry.session_id(), entry.serial_number(), args.track_id, queue_len)
+        ]
+    }
+    if cmd.op is .QueueEnqueueMany(args) {
+        let tracks: Vec<vehicoule.Recording> = []
+        for track_id in args.track_ids.view_of() {
+            tracks.push(vehicoule.Recording { id: track_id })
+        }
+        let first = w.model.enqueue_many(tracks.view_of()) catch {
+            vehicoule.QueueExhausted { .. } => return [wire_protocol_error(.Some(id), s, .NotReady, .None)]
+        }
+        let .Some(entry) = first else { return [reply_noop(id, s)] }
+        w.seq += 1
+        let queue_len = w.model.queue().len()
+        let first_track_id = args.track_ids[0]
+        return [
+            wire_queue_enqueued(id, s, entry.session_id(), entry.serial_number(), first_track_id, queue_len),
+            wire_queue_enqueued_event(s, w.seq, entry.session_id(), entry.serial_number(), first_track_id, queue_len)
         ]
     }
     if cmd.op is .QueueRemove(args) {
@@ -491,6 +527,22 @@ priv fn WireSession.dispatch_queue_move(mut w: WireSession, id: u64, s: u64, arg
     ]
 }
 
+priv fn WireSession.dispatch_queue_list(w: WireSession, id: u64, s: u64, include_mode: bool) -> Vec<str> {
+    let rows: Vec<WireQueueRow> = Vec.new()
+    for entry in w.model.queue() {
+        let .Some(track) = w.model.queued_track(entry) else { continue }
+        rows.push(WireQueueRow { session: entry.session_id(), serial: entry.serial_number(), track_id: track.id })
+    }
+    let selected: Option<WireLoad> = match w.model.selected() {
+        .Some(entry) => .Some(WireLoad { session: entry.session_id(), serial: entry.serial_number() })
+        .None => .None
+    }
+    if include_mode {
+        return [wire_queue_list_with_mode(id, s, rows.view_of(), selected, w.model.active(), w.model.shuffled(), w.model.repeat())]
+    }
+    [wire_queue_list(id, s, rows.view_of(), selected, w.model.active())]
+}
+
 priv fn WireSession.dispatch_queue_mode(mut w: WireSession, id: u64, s: u64, args: WireQueueMode) -> Vec<str> {
     let changed = false
     if args.shuffle is .Some(enabled) {
@@ -535,11 +587,16 @@ priv fn WireSession.dispatch_bookmark_list(w: WireSession, id: u64, s: u64, args
                 if args.edition is .Some(filter) {
                     if layout.edition.id != filter { continue }
                 }
+                let location: WireBookmarkLocation = if layout.id == 0 {
+                    .Page { page }
+                } else {
+                    .PageLayout { page, layout: layout.id }
+                }
                 rows.push(WireBookmarkRow {
                     id: bid.id,
                     name: bm.name.clone(),
                     edition: layout.edition.id,
-                    location: .Page { page }
+                    location
                 })
             }
         }
@@ -558,6 +615,7 @@ priv fn WireSession.dispatch_bookmark_add(mut w: WireSession, id: u64, s: u64, a
     let location: vehicoule.BookmarkLocation = match args.location {
         .Passage { section, offset } => .Passage { edition, passage: vehicoule.Passage { section, offset } }
         .Page { page } => .Page { layout: vehicoule.Layout { edition, id: 0 }, page }
+        .PageLayout { page, layout } => .Page { layout: vehicoule.Layout { edition, id: layout }, page }
     }
     if w.model.add_bookmark(bookmark_id, trimmed.clone(), location) == .None {
         return [wire_refused(id, s, .StaleRevision)]

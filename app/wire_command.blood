@@ -80,6 +80,12 @@ pub struct WireQueueEnqueue {
     pub track_id: u64
 }
 
+/// The ordered track identities carried by queue.enqueue_many.
+@derive(Eq)
+pub struct WireQueueEnqueueMany {
+    pub track_ids: Vec<u64>
+}
+
 /// The queue occurrence identity carried by queue.remove.
 @derive(Copy, Eq)
 pub struct WireQueueRemove {
@@ -176,6 +182,7 @@ pub struct WireBookmarkList {
 pub enum WireBookmarkLocation {
     Passage { section: u64, offset: u64 }
     Page { page: u64 }
+    PageLayout { page: u64, layout: u64 }
 }
 
 /// The named bookmark carried by bookmark.add.
@@ -228,10 +235,13 @@ pub enum WireOp {
     PlaybackPause { args: WirePlaybackLoad }
     PlaybackNext { args: WirePlaybackLoad }
     PlaybackPrevious { args: WirePlaybackLoad }
+    PlaybackEnded { args: WirePlaybackLoad }
     Seek { args: WireSeek }
     Position { args: WirePosition }
     QueueList
+    QueueListMode
     QueueEnqueue { args: WireQueueEnqueue }
+    QueueEnqueueMany { args: WireQueueEnqueueMany }
     QueueRemove { args: WireQueueRemove }
     QueueMove { args: WireQueueMove }
     QueueMode { args: WireQueueMode }
@@ -427,6 +437,23 @@ priv fn wire_queue_enqueue(c: std.json.Cursor) -> WireQueueEnqueue fails { std.j
     WireQueueEnqueue { track_id: wire_u64(wire_required(c, "track_id")?)? }
 }
 
+priv fn wire_queue_enqueue_many(c: std.json.Cursor) -> WireQueueEnqueueMany fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["track_ids"])?
+    let values = wire_required(c, "track_ids")?
+    if values.kind()? != .Array { fail WireDecodeError.Malformed }
+    let track_ids: Vec<u64> = []
+    let work = values
+    loop {
+        let next = work.next_elem()?
+        let .Some(value) = next else { break }
+        let track_id = wire_u64(value)?
+        if track_ids.len() == 64 { fail WireDecodeError.Malformed }
+        track_ids.push(track_id)
+    }
+    if track_ids.is_empty() { fail WireDecodeError.Malformed }
+    WireQueueEnqueueMany { track_ids: move track_ids }
+}
+
 priv fn wire_queue_remove(c: std.json.Cursor) -> WireQueueRemove fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["entry"])?
     WireQueueRemove { entry: wire_load(wire_required(c, "entry")?)? }
@@ -470,6 +497,14 @@ priv fn wire_decode_queue_mode(c: std.json.Cursor) -> WireQueueMode fails { std.
     }
     if shuffle.is_none() && repeat.is_none() { fail WireDecodeError.Malformed }
     WireQueueMode { shuffle, repeat }
+}
+
+priv fn wire_decode_queue_list(c: std.json.Cursor) -> bool fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["includeMode"])?
+    match c.get_field("includeMode")? {
+        .Some(value) => wire_bool(value)?
+        .None => false
+    }
 }
 
 priv fn wire_library_saved_page(c: std.json.Cursor) -> WireSavedPage fails { std.json.Bad, WireDecodeError } {
@@ -548,17 +583,26 @@ priv fn wire_decode_bookmark_list(c: std.json.Cursor) -> WireBookmarkList fails 
 }
 
 priv fn wire_decode_bookmark_add(c: std.json.Cursor) -> WireBookmarkAdd fails { std.json.Bad, WireDecodeError } {
-    wire_validate_object(c, ["id", "name", "edition", "section", "offset", "page"])?
+    wire_validate_object(c, ["id", "name", "edition", "section", "offset", "page", "layout"])?
     let id = wire_u64(wire_required(c, "id")?)?
     let name = wire_string(wire_required(c, "name")?)?
     let edition = wire_u64(wire_required(c, "edition")?)?
     let section_c = c.get_field("section")?
     let offset_c = c.get_field("offset")?
     let page_c = c.get_field("page")?
+    let layout_c = c.get_field("layout")?
     let location: WireBookmarkLocation = if page_c is .Some(page_v) {
         if section_c.is_some() || offset_c.is_some() { fail WireDecodeError.Malformed }
-        .Page { page: wire_u64(page_v)? }
+        let page = wire_u64(page_v)?
+        match layout_c {
+            .Some(layout_v) => {
+                let layout = wire_u64(layout_v)?
+                if layout == 0 { .Page { page } } else { .PageLayout { page, layout } }
+            }
+            .None => .Page { page }
+        }
     } else {
+        if layout_c.is_some() { fail WireDecodeError.Malformed }
         let .Some(sec_v) = section_c else { fail WireDecodeError.Malformed }
         let .Some(off_v) = offset_c else { fail WireDecodeError.Malformed }
         .Passage { section: wire_u64(sec_v)?, offset: wire_u64(off_v)? }
@@ -618,10 +662,12 @@ priv fn wire_known_op(op: str) -> bool {
         "playback.pause" => true
         "playback.next" => true
         "playback.previous" => true
+        "playback.ended" => true
         "seek" => true
         "position" => true
         "queue.list" => true
         "queue.enqueue" => true
+        "queue.enqueue_many" => true
         "queue.remove" => true
         "queue.move" => true
         "queue.mode" => true
@@ -679,13 +725,14 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         "playback.pause" => .PlaybackPause { args: wire_playback_load(args)? },
         "playback.next" => .PlaybackNext { args: wire_playback_load(args)? },
         "playback.previous" => .PlaybackPrevious { args: wire_playback_load(args)? },
+        "playback.ended" => .PlaybackEnded { args: wire_playback_load(args)? },
         "seek" => .Seek { args: wire_seek(args)? },
         "position" => .Position { args: wire_position(args)? },
         "queue.list" => {
-            wire_empty_object(args)?
-            .QueueList
+            if wire_decode_queue_list(args)? { .QueueListMode } else { .QueueList }
         }
         "queue.enqueue" => .QueueEnqueue { args: wire_queue_enqueue(args)? },
+        "queue.enqueue_many" => .QueueEnqueueMany { args: wire_queue_enqueue_many(args)? },
         "queue.remove" => .QueueRemove { args: wire_queue_remove(args)? },
         "queue.move" => .QueueMove { args: wire_decode_queue_move(args)? },
         "queue.mode" => .QueueMode { args: wire_decode_queue_mode(args)? },
