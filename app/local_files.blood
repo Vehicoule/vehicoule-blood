@@ -14,16 +14,32 @@ pub struct StaleVerification {}
 @derive(Copy)
 pub struct VerificationExhausted {}
 
+/// One verified link row carried by local_file.list.
+@derive(Copy, Eq)
+pub struct LocalFileRow {
+    pub file_id: u64
+    pub item: vehicoule.Item
+}
+
+/// The reconciled link rows plus whether stale entries were dropped.
+pub struct LocalFileRows {
+    pub rows: Vec<LocalFileRow>
+    pub dropped: bool
+}
+
 /// One registry per device catalogue. Supply a fresh scope after restart.
 /// The host owns the file handle, identity proof and grant checks.
 pub struct LocalFiles {
     priv session: u64
     priv serial: u64
     priv pending: Map<u64, FileVerification>
+    // Verified file links observed in this session, reconciled against the
+    // device catalog on every list read so stale entries are dropped.
+    priv linked: Map<u64, vehicoule.Item>
 }
 
 pub fn LocalFiles.new(session: u64) -> LocalFiles {
-    LocalFiles { session, serial: 0, pending: Map.new() }
+    LocalFiles { session, serial: 0, pending: Map.new(), linked: Map.new() }
 }
 
 pub fn LocalFiles.begin(mut files: LocalFiles, id: u64, item: vehicoule.Item) -> FileVerification fails { VerificationExhausted } {
@@ -40,13 +56,62 @@ pub fn LocalFiles.verified(mut files: LocalFiles, mut catalog: vehicoule.Catalog
     if files.pending.lookup(token.id) != .Some(token) { fail StaleVerification {} }
     catalog.link(token.item, .File(token.id))?
     let _ = files.pending.remove(token.id)
+    files.linked.insert(token.id, token.item)
+}
+
+/// Verify a pending candidate by its wire-carried identity (D34/D49): the
+/// session and serial must match the pending token for this file ID exactly.
+/// An unknown file, a foreign scope or a retired serial is stale.
+pub fn LocalFiles.verified_pending(mut files: LocalFiles, mut catalog: vehicoule.Catalog, id: u64, session: u64, serial: u64) -> vehicoule.Item fails { StaleVerification, vehicoule.SourceConflict } {
+    let .Some(token) = files.pending.lookup(id) else { fail StaleVerification {} }
+    if token.session != session || token.serial != serial { fail StaleVerification {} }
+    files.verified(mut catalog, token)?
+    token.item
 }
 
 pub fn LocalFiles.revoke(mut files: LocalFiles, mut catalog: vehicoule.Catalog, id: u64) {
     let _ = files.pending.remove(id)
+    let _ = files.linked.remove(id)
     catalog.unlink(.File(id))
 }
 
 pub fn LocalFiles.remove(mut files: LocalFiles, mut catalog: vehicoule.Catalog, id: u64) {
     files.revoke(mut catalog, id)
+}
+
+/// True when the session still tracks any state for this file ID: a pending
+/// verification, a verified link or a catalog link.
+pub fn LocalFiles.tracks(files: LocalFiles, catalog: vehicoule.Catalog, id: u64) -> bool {
+    files.pending.contains(id) || files.linked.contains(id) || catalog.owner(.File(id)).is_some()
+}
+
+/// Record an already-linked file in the session registry (the idempotent
+/// restore path). Returns true when the registry changed.
+pub fn LocalFiles.record_linked(mut files: LocalFiles, id: u64, item: vehicoule.Item) -> bool {
+    if files.linked.lookup(id) == .Some(item) { return false }
+    files.linked.insert(id, item)
+    true
+}
+
+/// The verified link rows for local_file.list, sorted ascending by file ID.
+/// Entries whose catalog link no longer matches are stale and are dropped
+/// from the session registry; `dropped` reports whether any were removed.
+pub fn LocalFiles.linked_rows(mut files: LocalFiles, catalog: vehicoule.Catalog) -> LocalFileRows {
+    let ids: Vec<u64> = Vec.new()
+    for id in files.linked.keys_view() {
+        ids.push(id)
+    }
+    ids.sort()
+    let rows: Vec<LocalFileRow> = Vec.new()
+    let dropped = false
+    for id in ids.view_of() {
+        let .Some(item) = files.linked.lookup(id) else { continue }
+        if catalog.owner(.File(id)) == .Some(item) {
+            rows.push(LocalFileRow { file_id: id, item })
+        } else {
+            let _ = files.linked.remove(id)
+            dropped = true
+        }
+    }
+    LocalFileRows { rows: move rows, dropped }
 }

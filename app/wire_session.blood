@@ -38,6 +38,14 @@ pub struct WireSession {
     // mutation except progress samples (bytes only, like position samples
     // never bumping queue_revision).
     priv download_revision: u64
+    // Wave-6 local file state (app/wire_local_files.blood): the session-local
+    // verification registry observing Source.File links in the shared device
+    // catalog. Session-local like downloads: live verifications expire on
+    // restart (D59) and no existing checkpoint bytes change.
+    priv local_files: LocalFiles
+    // Fences local_file.list continuations; increments on every applied
+    // local_file mutation. No wire events are emitted for local_file.* ops.
+    priv local_file_revision: u64
 }
 
 pub fn WireSession.new(move model: Application) -> WireSession {
@@ -49,7 +57,9 @@ pub fn WireSession.new(move model: Application) -> WireSession {
         lyrics_projection: LyricsProjection.new(), lyrics_staging: .None,
         downloads: DownloadCoordinator.new(session, MAX_WIRE_DOWNLOAD_ACTIVE),
         device_catalog: vehicoule.Catalog.for_host(),
-        download_revision: 0
+        download_revision: 0,
+        local_files: LocalFiles.new(session),
+        local_file_revision: 0
     }
 }
 
@@ -99,6 +109,12 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     // unchanged for every existing command.
     if wire_download_op_name(data) is .Some(_) {
         return w.dispatch_downloads(data, s)
+    }
+    // Wave-6 local file ops (app/wire_local_files.blood) route through their
+    // own strict decoder as well, keeping the core decode path byte-for-byte
+    // unchanged for every existing command.
+    if wire_local_file_op_name(data) is .Some(_) {
+        return w.dispatch_local_files(data, s)
     }
     let cmd = WireCommand.decode(data) catch { e => {
         let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {

@@ -27,6 +27,13 @@ pub enum ReplyRefusal {
     InvalidItem
     /// download.event carried an unknown event or error name.
     InvalidEvent
+    /// A local_file.verified ticket does not match the pending verification
+    /// for that file (unknown file, foreign scope or retired serial, D34/D49).
+    StaleVerification
+    /// A local file source is already linked to a different item (D31).
+    SourceConflict
+    /// The session's local-file verification serial space was exhausted.
+    VerificationExhausted
 }
 
 @derive(Copy, Eq)
@@ -262,6 +269,9 @@ priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
         .DownloadConflict => "download_conflict"
         .InvalidItem => "invalid_item"
         .InvalidEvent => "invalid_event"
+        .StaleVerification => "stale_verification"
+        .SourceConflict => "source_conflict"
+        .VerificationExhausted => "verification_exhausted"
     }
 }
 

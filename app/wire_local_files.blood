@@ -1,0 +1,562 @@
+namespace app
+
+// API v1 local_file.* ops (M6 local folder imports, milestone 1: Blood core +
+// wire; design docs/migration/local-folders-design.md section 3).
+//
+// The ops route through their own strict decoder (the Wave-4 extension
+// pattern), so the core decode path in app/wire_command.blood stays
+// byte-for-byte untouched for every existing command. The session hook in
+// app/wire_session.blood dispatch routes local_file.* op names here, next to
+// the downloads hook.
+//
+// Envelope (identical to core API v1 commands; all u64s are canonical decimal
+// strings, the command bound is MAX_WIRE_COMMAND_BYTES = 4096 UTF-8 bytes, and
+// duplicate or unknown keys are refused):
+//   {"v":1,"kind":"command","id":"<u64>","session":"<u64>",
+//    "client":{"session":"<u64>","generation":"<u64>"},"op":"<op>","args":{...}}
+//
+// Ops (host-minted canonical u64 file IDs; Blood never mints file IDs because
+// published copies survive restarts):
+//   local_file.begin   {file_id, item:{kind,id}}
+//                      -> value {file_id, verification:{session, serial}}
+//   local_file.verified {file_id, verification:{session, serial}}
+//                      -> value {file_id, linked:true}; links Source.File(file_id)
+//   local_file.revoke  {file_id}
+//                      -> value {file_id}; unlinks Source.File, drops pending;
+//                         idempotent noop on an unknown file ID
+//   local_file.remove  {file_id}
+//                      -> value {file_id}; core alias of revoke
+//   local_file.restore {file_id, item:{kind,id}}
+//                      -> value {file_id, linked:true}; begin+verified in one
+//                         op for cold-start re-registration of host-re-verified
+//                         copies; idempotent when already linked to the same item
+//   local_file.list    {start, limit, revision?}
+//                      -> value {revision, total, has_more,
+//                                 rows:[{file_id, item:{kind,id}}]}
+//
+// item is track-only: any other media kind refuses invalid_item. The host
+// mints file_id and track_id and passes both; no path, URI, URL or digest
+// ever crosses the wire.
+//
+// Refusals: stale_client (envelope gates), stale_revision (local_file.list
+// continuation), stale_verification (verification ticket mismatch),
+// source_conflict (the file source is linked to a different item),
+// verification_exhausted (serial space exhausted), invalid_item.
+//
+// Events: none in v1 — the host is the sole writer and learns outcomes from
+// replies. Every result carries change:null; the value shapes above carry the
+// op payload. local_file_revision increments on every applied mutation
+// (begin/verified/revoke/remove/restore; an idempotent revoke/remove/restore
+// that changed nothing does not advance it) and fences local_file.list
+// continuations (stale_revision). List rows are sorted ascending by file_id
+// and reconciled against the device catalog: entries whose catalog link no
+// longer matches are dropped as stale.
+//
+// Persistence: every local_file.* op is session-local (D59) and classified
+// non-mutating for the durable bridge (probes/bridge/durable.blood): no
+// checkpoint write, no schema change.
+
+// --- Command arguments ---
+
+/// The verification ticket carried by local_file.begin replies and
+/// local_file.verified commands.
+@derive(Copy, Eq)
+pub struct WireLocalFileVerification {
+    pub session: u64
+    pub serial: u64
+}
+
+/// The host-minted identity carried by local_file.begin.
+@derive(Copy, Eq)
+pub struct WireLocalFileBegin {
+    pub file_id: u64
+    pub item: WireItem
+}
+
+/// The ticket carried by local_file.verified.
+@derive(Copy, Eq)
+pub struct WireLocalFileVerified {
+    pub file_id: u64
+    pub verification: WireLocalFileVerification
+}
+
+/// The file identity carried by local_file.revoke and local_file.remove.
+@derive(Copy, Eq)
+pub struct WireLocalFileId {
+    pub file_id: u64
+}
+
+/// The identities carried by local_file.restore.
+@derive(Copy, Eq)
+pub struct WireLocalFileRestore {
+    pub file_id: u64
+    pub item: WireItem
+}
+
+/// The bounded page window carried by local_file.list.
+@derive(Copy, Eq)
+pub struct WireLocalFileList {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the local file revision matches.
+    pub revision: Option<u64>
+}
+
+/// A decoded local file operation and its typed arguments.
+@derive(Copy, Eq)
+pub enum WireLocalFileOp {
+    Begin { args: WireLocalFileBegin }
+    Verified { args: WireLocalFileVerified }
+    Revoke { args: WireLocalFileId }
+    Remove { args: WireLocalFileId }
+    Restore { args: WireLocalFileRestore }
+    List { args: WireLocalFileList }
+}
+
+/// A strictly decoded local file command. The version is always 1.
+@derive(Eq)
+pub struct WireLocalFileCommand {
+    pub v: u64
+    pub id: u64
+    pub session: u64
+    pub client: Option<WireClient>
+    pub op: WireLocalFileOp
+}
+
+// --- Op detection (lenient) ---
+
+priv fn wire_local_file_known_op(op: str) -> bool {
+    match op {
+        "local_file.begin" => true
+        "local_file.verified" => true
+        "local_file.revoke" => true
+        "local_file.remove" => true
+        "local_file.restore" => true
+        "local_file.list" => true
+        _ => false
+    }
+}
+
+priv fn wire_local_file_op_name_or_fail(data: str) -> Option<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(data))
+    let next = cursor.next_doc()?
+    let .Some(root) = next else { return .None }
+    let field = root.get_field("op")?
+    let .Some(op_cursor) = field else { return .None }
+    let name = op_cursor.as_str()?
+    if wire_local_file_known_op(name) { .Some(name) } else { .None }
+}
+
+/// Leniently return the local file op name when `data` carries one, so the
+/// session can route it here. Anything unparseable, oversized, or
+/// non-local-file returns None and falls through to the core decoder untouched.
+pub fn wire_local_file_op_name(data: str) -> Option<str> {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { return .None }
+    wire_local_file_op_name_or_fail(data) ?? .None
+}
+
+// --- Strict decoding (mirrors app/wire_command.blood) ---
+
+priv fn wire_local_file_decode_verification(c: std.json.Cursor) -> WireLocalFileVerification fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["session", "serial"])?
+    WireLocalFileVerification {
+        session: wire_u64(wire_required(c, "session")?)?,
+        serial: wire_u64(wire_required(c, "serial")?)?
+    }
+}
+
+priv fn wire_local_file_decode_begin(c: std.json.Cursor) -> WireLocalFileBegin fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["file_id", "item"])?
+    WireLocalFileBegin {
+        file_id: wire_u64(wire_required(c, "file_id")?)?,
+        item: wire_item(wire_required(c, "item")?)?
+    }
+}
+
+priv fn wire_local_file_decode_verified(c: std.json.Cursor) -> WireLocalFileVerified fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["file_id", "verification"])?
+    WireLocalFileVerified {
+        file_id: wire_u64(wire_required(c, "file_id")?)?,
+        verification: wire_local_file_decode_verification(wire_required(c, "verification")?)?
+    }
+}
+
+priv fn wire_local_file_decode_id(c: std.json.Cursor) -> WireLocalFileId fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["file_id"])?
+    WireLocalFileId { file_id: wire_u64(wire_required(c, "file_id")?)? }
+}
+
+priv fn wire_local_file_decode_restore(c: std.json.Cursor) -> WireLocalFileRestore fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["file_id", "item"])?
+    WireLocalFileRestore {
+        file_id: wire_u64(wire_required(c, "file_id")?)?,
+        item: wire_item(wire_required(c, "item")?)?
+    }
+}
+
+priv fn wire_local_file_decode_list(c: std.json.Cursor) -> WireLocalFileList fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision"])?
+    let revision: Option<u64> = match c.get_field("revision")? {
+        .Some(value) => {
+            if value.kind()? == .Null { .None } else { .Some(wire_u64(value)?) }
+        }
+        .None => .None
+    }
+    WireLocalFileList {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision
+    }
+}
+
+priv fn wire_local_file_decode_cursor(c: std.json.Cursor) -> WireLocalFileCommand fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
+    let version = wire_version(wire_required(c, "v")?)?
+    let kind = wire_string(wire_required(c, "kind")?)?
+    if kind != "command" { fail WireDecodeError.Malformed }
+    let id = wire_u64(wire_required(c, "id")?)?
+    let session = wire_u64(wire_required(c, "session")?)?
+    let op = wire_string(wire_required(c, "op")?)?
+    let args = wire_required(c, "args")?
+    if !wire_local_file_known_op(op) { fail WireDecodeError.UnknownOp }
+    // Every local file op requires the attached client; hello/attach never route here.
+    let client_cursor = c.get_field("client")?
+    let .Some(client_value) = client_cursor else { fail WireDecodeError.Malformed }
+    let client = wire_client(client_value)?
+
+    let operation: WireLocalFileOp = match op {
+        "local_file.begin" => .Begin { args: wire_local_file_decode_begin(args)? },
+        "local_file.verified" => .Verified { args: wire_local_file_decode_verified(args)? },
+        "local_file.revoke" => .Revoke { args: wire_local_file_decode_id(args)? },
+        "local_file.remove" => .Remove { args: wire_local_file_decode_id(args)? },
+        "local_file.restore" => .Restore { args: wire_local_file_decode_restore(args)? },
+        "local_file.list" => .List { args: wire_local_file_decode_list(args)? },
+        _ => fail WireDecodeError.UnknownOp
+    }
+    WireLocalFileCommand { v: version, id, session, client: .Some(client), op: move operation }
+}
+
+/// Decode one complete strict local file command without I/O or mutation.
+pub fn wire_local_file_decode(data: str) -> WireLocalFileCommand fails { WireDecodeError } {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { fail WireDecodeError.TooLarge }
+    let bytes = std.bytes.of_str(data)
+    let cursor = std.json.Cursor.new(bytes)
+    try {
+        let next = cursor.next_doc()?
+        let .Some(root) = next else { fail WireDecodeError.Malformed }
+        let command = wire_local_file_decode_cursor(root)?
+        if !cursor.at_end() { fail WireDecodeError.Malformed }
+        command
+    } catch {
+        std.json.Bad { .. } => fail WireDecodeError.Malformed
+        _ => ?
+    }
+}
+
+// --- Session state helpers ---
+
+/// Begin a verification through the session registry. The registry is taken
+/// out so it can be mutated and restored on every exit path; serial exhaustion
+/// maps to the verification_exhausted refusal.
+priv fn WireSession.begin_local_file(mut w: WireSession, s: u64, file_id: u64, item: vehicoule.Item) -> FileVerification fails { ReplyRefusal } {
+    let files = std.mem.replace(mut w.local_files, LocalFiles.new(s))
+    let token = files.begin(file_id, item) catch {
+        VerificationExhausted { .. } => {
+            w.local_files = move files
+            fail ReplyRefusal.VerificationExhausted
+        }
+    }
+    w.local_files = move files
+    token
+}
+
+/// Verify a pending candidate through the session registry and the shared
+/// device catalog. Both fields are taken out so they can be mutated together
+/// and restored on every exit path; a source conflict preserves the current
+/// owner (D31) and a ticket mismatch never mutates anything (D34/D49).
+priv fn WireSession.verify_local_file(mut w: WireSession, s: u64, file_id: u64, session: u64, serial: u64) -> vehicoule.Item fails { ReplyRefusal } {
+    let files = std.mem.replace(mut w.local_files, LocalFiles.new(s))
+    let catalog = std.mem.replace(mut w.device_catalog, vehicoule.Catalog.for_host())
+    let item = files.verified_pending(mut catalog, file_id, session, serial) catch {
+        StaleVerification { .. } => {
+            w.local_files = move files
+            w.device_catalog = move catalog
+            fail ReplyRefusal.StaleVerification
+        }
+        vehicoule.SourceConflict { .. } => {
+            w.local_files = move files
+            w.device_catalog = move catalog
+            fail ReplyRefusal.SourceConflict
+        }
+    }
+    w.local_files = move files
+    w.device_catalog = move catalog
+    item
+}
+
+// --- Reply encoding (mirrors app/wire_reply.blood) ---
+
+@derive(std.Json)
+priv struct ReplyLocalFileVerification {
+    session: str
+    serial: str
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileBeginValue {
+    file_id: str
+    verification: ReplyLocalFileVerification
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileBeginResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyLocalFileBeginValue
+}
+
+/// Encode a local_file.begin reply value carrying the fresh verification ticket.
+priv fn wire_local_file_begin_result(id: u64, session: u64, file_id: u64, verify_session: u64, serial: u64) -> str {
+    std.json.encode(ReplyLocalFileBeginResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyLocalFileBeginValue {
+            file_id: reply_u64(file_id),
+            verification: ReplyLocalFileVerification {
+                session: reply_u64(verify_session),
+                serial: reply_u64(serial)
+            }
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileLinkedValue {
+    file_id: str
+    linked: bool
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileLinkedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyLocalFileLinkedValue
+}
+
+/// Encode a local_file.verified / local_file.restore reply value.
+priv fn wire_local_file_linked_result(id: u64, session: u64, file_id: u64) -> str {
+    std.json.encode(ReplyLocalFileLinkedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyLocalFileLinkedValue { file_id: reply_u64(file_id), linked: true }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileIdValue {
+    file_id: str
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileIdResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyLocalFileIdValue
+}
+
+/// Encode a local_file.revoke / local_file.remove reply value.
+priv fn wire_local_file_id_result(id: u64, session: u64, file_id: u64) -> str {
+    std.json.encode(ReplyLocalFileIdResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyLocalFileIdValue { file_id: reply_u64(file_id) }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileRow {
+    file_id: str
+    item: ReplyItem
+}
+
+priv fn reply_local_file_row(row: LocalFileRow) -> ReplyLocalFileRow {
+    ReplyLocalFileRow { file_id: reply_u64(row.file_id), item: reply_item(row.item) }
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileListValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyLocalFileRow>
+}
+
+@derive(std.Json)
+priv struct ReplyLocalFileListResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyLocalFileListValue
+}
+
+/// Encode a local_file.list reply: the stable local file revision, the total,
+/// the continuation flag and one bounded page of rows in ascending file ID
+/// order. Read-only: null change and no event.
+priv fn wire_local_file_list(id: u64, session: u64, revision: u64, total: u64, has_more: bool, move rows: Vec<ReplyLocalFileRow>) -> str {
+    std.json.encode(ReplyLocalFileListResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyLocalFileListValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move rows
+        }
+    })
+}
+
+// --- Dispatch ---
+
+/// Route one local file command through the same envelope checks as core ops:
+/// strict decode, session match, request-id dedupe, ready gate, and attached
+/// client. Local file ops are decoded by this file so the core WireCommand
+/// decoder and all existing commands keep their exact byte-level behavior.
+pub fn WireSession.dispatch_local_files(mut w: WireSession, data: str, s: u64) -> Vec<str> {
+    let cmd = wire_local_file_decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    match cmd.op {
+        .Begin { args } => w.dispatch_local_file_begin(id, s, args),
+        .Verified { args } => w.dispatch_local_file_verified(id, s, args),
+        .Revoke { args } => w.dispatch_local_file_revoke(id, s, args),
+        .Remove { args } => w.dispatch_local_file_revoke(id, s, args),
+        .Restore { args } => w.dispatch_local_file_restore(id, s, args),
+        .List { args } => w.dispatch_local_file_list(id, s, args)
+    }
+}
+
+priv fn WireSession.dispatch_local_file_begin(mut w: WireSession, id: u64, s: u64, args: WireLocalFileBegin) -> Vec<str> {
+    // Local files are track-only in this milestone.
+    match args.item {
+        .Track { .. } => {}
+        _ => return [wire_refused(id, s, .InvalidItem)]
+    }
+    let item = wire_domain_item(args.item)
+    let token = w.begin_local_file(s, args.file_id, item) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    w.local_file_revision += 1
+    [wire_local_file_begin_result(id, s, args.file_id, token.session, token.serial)]
+}
+
+priv fn WireSession.dispatch_local_file_verified(mut w: WireSession, id: u64, s: u64, args: WireLocalFileVerified) -> Vec<str> {
+    let _ = w.verify_local_file(s, args.file_id, args.verification.session, args.verification.serial) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    w.local_file_revision += 1
+    [wire_local_file_linked_result(id, s, args.file_id)]
+}
+
+/// Revoke and remove share one handler: remove is the core alias of revoke.
+/// An unknown file ID is an idempotent noop that replies the same value
+/// without advancing the revision, so a repeat never invalidates continuations.
+priv fn WireSession.dispatch_local_file_revoke(mut w: WireSession, id: u64, s: u64, args: WireLocalFileId) -> Vec<str> {
+    let files = std.mem.replace(mut w.local_files, LocalFiles.new(s))
+    let catalog = std.mem.replace(mut w.device_catalog, vehicoule.Catalog.for_host())
+    let changed = files.tracks(catalog, args.file_id)
+    files.revoke(mut catalog, args.file_id)
+    w.local_files = move files
+    w.device_catalog = move catalog
+    if changed { w.local_file_revision += 1 }
+    [wire_local_file_id_result(id, s, args.file_id)]
+}
+
+priv fn WireSession.dispatch_local_file_restore(mut w: WireSession, id: u64, s: u64, args: WireLocalFileRestore) -> Vec<str> {
+    match args.item {
+        .Track { .. } => {}
+        _ => return [wire_refused(id, s, .InvalidItem)]
+    }
+    let item = wire_domain_item(args.item)
+    let source: vehicoule.Source = .File(args.file_id)
+    // Pre-check the catalog link so a conflicting copy refuses before any
+    // mutation (D31/D49).
+    if w.device_catalog.owner(source) is .Some(existing) {
+        if existing != item { return [wire_refused(id, s, .SourceConflict)] }
+        // Already linked to the same item: idempotent. Record the link in the
+        // session registry when missing so list rows stay complete.
+        let files = std.mem.replace(mut w.local_files, LocalFiles.new(s))
+        let changed = files.record_linked(args.file_id, item)
+        w.local_files = move files
+        if changed { w.local_file_revision += 1 }
+        return [wire_local_file_linked_result(id, s, args.file_id)]
+    }
+    // Begin + verified in one op: re-register a host-re-verified published
+    // copy without trusting stale session tickets (D59).
+    let token = w.begin_local_file(s, args.file_id, item) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let _ = w.verify_local_file(s, args.file_id, token.session, token.serial) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    w.local_file_revision += 1
+    [wire_local_file_linked_result(id, s, args.file_id)]
+}
+
+priv fn WireSession.dispatch_local_file_list(mut w: WireSession, id: u64, s: u64, args: WireLocalFileList) -> Vec<str> {
+    if args.revision is .Some(revision) {
+        if w.local_file_revision != revision { return [wire_refused(id, s, .StaleRevision)] }
+    }
+    let files = std.mem.replace(mut w.local_files, LocalFiles.new(s))
+    let catalog = std.mem.replace(mut w.device_catalog, vehicoule.Catalog.for_host())
+    let reconciled = files.linked_rows(catalog)
+    w.local_files = move files
+    w.device_catalog = move catalog
+    // Dropping stale entries changes the row set, so fenced continuations
+    // must re-read under the advanced revision.
+    if reconciled.dropped { w.local_file_revision += 1 }
+    let total = reconciled.rows.len()
+    let cap = std.num.min(args.limit, MAX_BROWSE_PAGE)
+    let rows: Vec<ReplyLocalFileRow> = Vec.new()
+    let i = args.start
+    while i < total && rows.len() < cap {
+        rows.push(reply_local_file_row(reconciled.rows[i]))
+        i += 1
+    }
+    let has_more = i < total
+    [wire_local_file_list(id, s, w.local_file_revision, total, has_more, move rows)]
+}

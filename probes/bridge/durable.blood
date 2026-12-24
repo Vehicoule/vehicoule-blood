@@ -108,6 +108,10 @@ priv fn is_mutating_command(text: str) -> bool {
     // host catalog, so they never write the checkpoint. Classify them before
     // the core decoder, which does not know these op names.
     if app.wire_download_op_name(text) is .Some(_) { return false }
+    // local_file.* ops (app/wire_local_files.blood) are session-local per D59:
+    // live verifications expire on restart and link durability lives in the
+    // host catalog, so they never write the checkpoint.
+    if app.wire_local_file_op_name(text) is .Some(_) { return false }
     let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
     match cmd.op {
         .Hello => false
