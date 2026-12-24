@@ -65,7 +65,7 @@ pub fn parse_provider_lyrics(payload: str) -> ProviderLyrics fails { std.json.Ba
     }
     let plain = record.plain_lyrics
     if move plain is .Some(text) {
-        if !text.trim().is_empty() { return .Unsynced { text } }
+        if plain_within_bounds(text) { return .Unsynced { text } }
     }
     .Missing
 }

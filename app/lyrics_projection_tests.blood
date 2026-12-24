@@ -1,0 +1,437 @@
+namespace app
+
+priv fn projection_app(session: u64, track_id: u64) -> Application fails { vehicoule.QueueExhausted, NotFound } {
+    let sessions = vehicoule.Sessions.new(session)
+    let entry = sessions.enqueue(vehicoule.Recording { id: track_id })?
+    if sessions.play_music(entry).is_none() { fail NotFound {} }
+    Application.new(vehicoule.Library.new(), move sessions)
+}
+
+priv fn projection_provider(id: u64) -> vehicoule.Provider {
+    vehicoule.Provider { id }
+}
+
+/// Synthetic LRCLIB record: synced lyrics with two lines, no word sync.
+priv fn projection_synced_payload() -> str {
+    "{\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"Silver clouds\",\"syncedLyrics\":\"[00:00.05] Silver clouds\\n[00:06.51] Over the rooftops\\n\"}"
+}
+
+/// Synthetic LRCLIB record: enhanced-LRC word tags with the flag set.
+priv fn projection_word_sync_payload() -> str {
+    "{\"instrumental\":false,\"hasWordSync\":true,\"plainLyrics\":null,\"syncedLyrics\":\"[00:14.88] <00:14.88>Lève-<00:15.13>toi <00:15.26>quand <00:15.54>il <00:15.65>pleut\\n[00:16.50] Le matin arrive\\n\"}"
+}
+
+/// Synthetic LRCLIB record: plain lyrics only, no synced source.
+priv fn projection_plain_payload() -> str {
+    "{\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"line one\\nline two\",\"syncedLyrics\":null}"
+}
+
+/// Synthetic LRCLIB record: instrumental marker with null lyric fields.
+priv fn projection_instrumental_payload() -> str {
+    "{\"instrumental\":true,\"hasWordSync\":false,\"plainLyrics\":null,\"syncedLyrics\":null}"
+}
+
+/// Synthetic LRCLIB record: no usable lyric fields.
+priv fn projection_missing_payload() -> str {
+    "{\"instrumental\":false,\"plainLyrics\":null,\"syncedLyrics\":null}"
+}
+
+test "begin on the active music load returns the first provider to contact" {
+    let app = projection_app(1, 1)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(step) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let .Fetch { request, provider } = step else { fail NotFound {} }
+    assert provider == a
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert request.load == current.load
+    assert projection.current() == .Some(request)
+}
+
+test "begin with no active load or video playback returns None" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    assert projection.begin(model, [a]).is_none()
+    let .Some(_) = model.play_video(vehicoule.Cut { id: 1 }) else { fail NotFound {} }
+    assert projection.begin(model, [a]).is_none()
+}
+
+test "a synced payload settles as Synced with the word-sync flag and applies the timeline" {
+    let app = projection_app(3, 3)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let step = projection.receive_payload(mut app, request, provider, projection_synced_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    assert projection.current().is_none()
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Synced { load: current.load, word_sync: false }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(6510) else { fail NotFound {} }
+    assert line.text == "Over the rooftops"
+}
+
+test "enhanced word tags parse into the timeline with deterministic timestamps" {
+    let app = projection_app(4, 4)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let step = projection.receive_payload(mut app, request, provider, projection_word_sync_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Synced { load: current.load, word_sync: true }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(14880) else { fail NotFound {} }
+    assert line.text == "Lève-toi quand il pleut"
+    assert line.words.len() == 5
+    let .Some(word) = timeline.word_at(15650) else { fail NotFound {} }
+    assert word.text == "pleut"
+    assert word.start_ms == 15650
+}
+
+test "a plain-only payload settles as Plain with no invented timings" {
+    let app = projection_app(5, 5)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let step = projection.receive_payload(mut app, request, provider, projection_plain_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    let .Plain { load, text } = projected else { fail NotFound {} }
+    assert load == current.load
+    assert text == "line one\nline two"
+    assert app.lyrics().is_none()
+}
+
+test "an instrumental payload settles as Instrumental and clears any timeline" {
+    let app = projection_app(6, 6)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let _ = app.receive_lrc(request.load, "[00:01]old")?
+    assert app.lyrics().is_some()
+    let step = projection.receive_payload(mut app, request, provider, projection_instrumental_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Instrumental { load: current.load }
+    assert app.lyrics().is_none()
+}
+
+test "missing lyric fields advance the chain and exhaustion settles as Unavailable" {
+    let app = projection_app(7, 7)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    let first = projection.receive_payload(mut app, request, a, projection_missing_payload())?
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    let second = projection.receive_payload(mut app, next_request, b, projection_missing_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert second == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Unavailable { load: current.load }
+}
+
+test "oversized synced sources advance the chain as unavailable" {
+    let app = projection_app(8, 8)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let big = std.text.repeat("[00:01]x\\n", 30000)
+    assert big.len() > vehicoule.MAX_SOURCE_BYTES
+    let payload = "{\"instrumental\":false,\"syncedLyrics\":\"$big\"}"
+    let first = projection.receive_payload(mut app, request, a, payload)?
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    let second = projection.receive_payload(mut app, next_request, b, projection_synced_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert second == .Settled { load: current.load }
+}
+
+test "a malformed payload on a current projection request fails with std.json.Bad" {
+    let app = projection_app(9, 9)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let result = try projection.receive_payload(mut app, request, provider, "not json")
+    assert result.is_err()
+}
+
+test "stale and cancelled requests are ignored before decoding" {
+    let app = projection_app(10, 10)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    assert projection.cancel(request)
+    assert projection.receive_payload(mut app, request, a, "not json")? == .Ignored
+    assert projection.receive_synced(mut app, request, a, "[00:01]late") == .Ignored
+    assert projection.receive_plain(mut app, request, a, "late") == .Ignored
+    assert projection.fail(app, request, a, .Unavailable) == .Ignored
+    // A superseded request is also ignored.
+    let .Some(.Fetch { request: live, provider: awaited }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    assert projection.receive_payload(mut app, request, a, projection_synced_payload())? == .Ignored
+    assert projection.receive_payload(mut app, live, b, projection_synced_payload())? == .Ignored
+    assert projection.receive_payload(mut app, live, awaited, projection_synced_payload())? == .Settled { load: live.load }
+}
+
+test "a stale load retires the request and ignores the reply" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(11))
+    let entry = model.enqueue(vehicoule.Recording { id: 11 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(model, [a]) else { fail NotFound {} }
+    let .Some(second) = model.play_music(entry) else { fail NotFound {} }
+    assert first.load != second.load
+    assert projection.receive_payload(mut model, request, provider, projection_synced_payload())? == .Ignored
+    assert projection.receive_plain(mut model, request, provider, "stale") == .Ignored
+    assert projection.current().is_none()
+    let .Some(projected) = projection.project(model) else { fail NotFound {} }
+    assert projected == .Empty { load: second.load }
+}
+
+test "a typed failure settles as Failed and stops the chain" {
+    let app = projection_app(12, 12)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let step = projection.fail(app, request, a, .Transient)
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Failed { load: current.load, failure: .Transient }
+    assert projection.current().is_none()
+    // Late replies from the next provider are ignored.
+    assert projection.receive_payload(mut app, request, b, projection_synced_payload())? == .Ignored
+}
+
+test "policy denial settles as Failed without fallback" {
+    let app = projection_app(13, 13)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let step = projection.fail(app, request, a, .PolicyDenied)
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Failed { load: current.load, failure: .PolicyDenied }
+}
+
+test "receive_synced applies raw LRC text with word_sync false" {
+    let app = projection_app(14, 14)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let step = projection.receive_synced(mut app, request, provider, "[00:01]hello\n[00:02]world")
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Synced { load: current.load, word_sync: false }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(1000) else { fail NotFound {} }
+    assert line.text == "hello"
+}
+
+test "receive_synced rejects oversized LRC and advances the chain" {
+    let app = projection_app(15, 15)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let big = std.text.repeat("[00:01]x\\n", 30000)
+    assert big.len() > vehicoule.MAX_SOURCE_BYTES
+    let first = projection.receive_synced(mut app, request, a, big)
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    let second = projection.receive_synced(mut app, next_request, b, "[00:02]ok")
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert second == .Settled { load: current.load }
+}
+
+test "receive_plain settles valid text as Plain and clears the timeline" {
+    let app = projection_app(16, 16)?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let _ = app.receive_lrc(request.load, "[00:01]old")?
+    assert app.lyrics().is_some()
+    let step = projection.receive_plain(mut app, request, provider, "plain line one\nplain line two")
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert step == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    let .Plain { load, text } = projected else { fail NotFound {} }
+    assert load == current.load
+    assert text == "plain line one\nplain line two"
+    assert app.lyrics().is_none()
+    assert projection.current().is_none()
+}
+
+test "receive_plain rejects blank and oversized text by advancing the chain" {
+    let app = projection_app(17, 17)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    // Blank text advances the chain.
+    let first = projection.receive_plain(mut app, request, a, "   \n  ")
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    // Oversized text also advances; use a fresh chain for clarity.
+    let .Some(.Fetch { request: third_request, provider: third_provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let big = std.text.repeat("x", MAX_PLAIN_BYTES + 1)
+    assert big.len() > MAX_PLAIN_BYTES
+    let second = projection.receive_plain(mut app, third_request, third_provider, big)
+    let .Fetch { provider: after_oversized } = second else { fail NotFound {} }
+    assert after_oversized == b
+    // Too many lines advances as well.
+    let .Some(.Fetch { request: fourth_request, provider: fourth_provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let many_lines = std.text.repeat("line\n", MAX_PLAIN_LINES + 1)
+    let third = projection.receive_plain(mut app, fourth_request, fourth_provider, many_lines)
+    let .Fetch { provider: after_lines } = third else { fail NotFound {} }
+    assert after_lines == b
+}
+
+test "receive_plain on a stale load is ignored and retires the request" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(18))
+    let entry = model.enqueue(vehicoule.Recording { id: 18 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(model, [a]) else { fail NotFound {} }
+    let .Some(second) = model.play_music(entry) else { fail NotFound {} }
+    assert first.load != second.load
+    assert projection.receive_plain(mut model, request, provider, "stale") == .Ignored
+    assert projection.current().is_none()
+}
+
+test "project fences settled state tagged to a different load" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(19))
+    let entry = model.enqueue(vehicoule.Recording { id: 19 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(model, [a]) else { fail NotFound {} }
+    let _ = projection.receive_payload(mut model, request, provider, projection_synced_payload())?
+    let .Some(projected_first) = projection.project(model) else { fail NotFound {} }
+    assert projected_first == .Synced { load: first.load, word_sync: false }
+    // Switch loads; the settled state is fenced out.
+    let .Some(second) = model.play_music(entry) else { fail NotFound {} }
+    assert first.load != second.load
+    let .Some(projected_second) = projection.project(model) else { fail NotFound {} }
+    assert projected_second == .Empty { load: second.load }
+}
+
+test "project reports Empty when no lyrics were ever fetched" {
+    let app = projection_app(20, 20)?
+    let projection = LyricsProjection.new()
+    let .Some(current) = app.active() else { fail NotFound {} }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Empty { load: current.load }
+}
+
+test "project returns None when no load is active" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(21))
+    let projection = LyricsProjection.new()
+    assert projection.project(model).is_none()
+}
+
+test "a new begin clears settled state from the previous fetch" {
+    let app = projection_app(22, 22)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a]) else { fail NotFound {} }
+    let _ = projection.receive_payload(mut app, request, provider, projection_plain_payload())?
+    let .Some(current) = app.active() else { fail NotFound {} }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    let .Plain { .. } = projected else { fail NotFound {} }
+    // A new begin clears the settled Plain state.
+    let .Some(.Fetch { request: next_request, provider: next_provider }) = projection.begin(app, [b]) else { fail NotFound {} }
+    assert next_provider == b
+    let .Some(projected_after) = projection.project(app) else { fail NotFound {} }
+    // The timeline was cleared by the plain path; no settled state remains.
+    assert projected_after == .Empty { load: current.load }
+    let _ = projection.receive_payload(mut app, next_request, next_provider, projection_synced_payload())?
+    let .Some(projected_final) = projection.project(app) else { fail NotFound {} }
+    assert projected_final == .Synced { load: current.load, word_sync: false }
+}
+
+test "the fallback chain applies the first valid timeline across providers" {
+    let app = projection_app(23, 23)?
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let projection = LyricsProjection.new()
+    let .Some(.Fetch { request, provider }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    // A has no lyrics; the chain advances to B.
+    let first = projection.fail(app, request, a, .Unavailable)
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    // B supplies a valid timeline; it settles as Synced.
+    let second = projection.receive_synced(mut app, next_request, b, "[00:03]fallback")
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert second == .Settled { load: current.load }
+    let .Some(projected) = projection.project(app) else { fail NotFound {} }
+    assert projected == .Synced { load: current.load, word_sync: false }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(3000) else { fail NotFound {} }
+    assert line.text == "fallback"
+}
+
+test "paused music ignores provider replies and retires the request" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(24))
+    let entry = model.enqueue(vehicoule.Recording { id: 24 })?
+    let a = projection_provider(1)
+    let projection = LyricsProjection.new()
+    let .Some(song) = model.play_music(entry) else { fail NotFound {} }
+    let .Some(.Fetch { request, provider }) = projection.begin(model, [a]) else { fail NotFound {} }
+    assert model.pause(song.load)
+    assert projection.receive_payload(mut model, request, provider, projection_synced_payload())? == .Ignored
+    assert projection.receive_plain(mut model, request, provider, "paused") == .Ignored
+    assert projection.current().is_none()
+}
+
+test "unexpected plain provider cannot settle a live projection" {
+    let app = projection_app(87, 42)?
+    let projection = LyricsProjection.new()
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let .Some(.Fetch { request, .. }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    assert projection.receive_plain(mut app, request, b, "wrong") == .Ignored
+    assert projection.current() == .Some(request)
+    assert projection.receive_plain(mut app, request, a, "valid") is .Settled { .. }
+}
+
+test "oversized plain provider records advance to the next provider" {
+    let app = projection_app(88, 42)?
+    let projection = LyricsProjection.new()
+    let a = projection_provider(1)
+    let b = projection_provider(2)
+    let .Some(.Fetch { request, .. }) = projection.begin(app, [a, b]) else { fail NotFound {} }
+    let large = std.text.repeat("x", MAX_PLAIN_BYTES + 1)
+    let reply = projection.receive_payload(mut app, request, a, "{\"instrumental\":false,\"plainLyrics\":\"${large}\"}")?
+    let .Fetch { provider, .. } = reply else { fail NotFound {} }
+    assert provider == b
+}
+
+test "a pending projection never reuses a previous synced timeline" {
+    let app = projection_app(89, 42)?
+    let projection = LyricsProjection.new()
+    let a = projection_provider(1)
+    let .Some(.Fetch { request, .. }) = projection.begin(app, [a]) else { fail NotFound {} }
+    assert projection.receive_synced(mut app, request, a, "[00:01]sample") is .Settled { .. }
+    assert projection.begin(app, [a]).is_some()
+    assert projection.project(app) is .Some(.Empty { .. })
+}

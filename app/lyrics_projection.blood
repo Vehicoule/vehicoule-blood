@@ -1,0 +1,230 @@
+namespace app
+
+/// Plain-text bounds for the lyrics projection. Synced sources inherit the
+/// parser's bounds (vehicoule.MAX_SOURCE_BYTES, vehicoule.MAX_LINES); plain
+/// text gets the same byte and line budget. A transport may impose a lower cap.
+pub const MAX_PLAIN_BYTES: u64 = 262144
+pub const MAX_PLAIN_LINES: u64 = 4096
+
+/// The deterministic, load-tagged lyrics state a bridge encodes on reads.
+/// Every variant carries the load tag so a bridge can fence stale reads.
+/// All timestamps inside a Synced timeline derive from provider data parsed
+/// by vehicoule.Lyrics.parse_lrc; the projection reads no clock.
+@derive(Eq)
+pub enum ProjectedLyrics {
+    /// No lyrics are projected for this load.
+    Empty { load: vehicoule.Load }
+    /// A synced timeline is applied to this load; word_sync is the provider's
+    /// declared hasWordSync flag. Read lines via Application.lyrics().
+    Synced { load: vehicoule.Load, word_sync: bool }
+    /// Plain text without timings; none were invented.
+    Plain { load: vehicoule.Load, text: str }
+    /// The provider marked the track instrumental: no lyrics exist.
+    Instrumental { load: vehicoule.Load }
+    /// Every provider in the chain had no usable lyrics.
+    Unavailable { load: vehicoule.Load }
+    /// The chain stopped on a typed failure; only Unavailable advances.
+    Failed { load: vehicoule.Load, failure: LyricsFailure }
+}
+
+/// What the bridge does after one projection command. Commands return this
+/// instead of the full state; reads go through LyricsProjection.project.
+@derive(Copy, Eq)
+pub enum ProjectionStep {
+    /// Stale, cancelled, unexpected, or oversized. Nothing changed.
+    Ignored
+    /// Contact this provider next with this request tag.
+    Fetch { request: LyricsRequest, provider: vehicoule.Provider }
+    /// The projection settled on this load; read it with project().
+    Settled { load: vehicoule.Load }
+}
+
+/// The settled outcome kind, kept Copy so read-model reconstruction never
+/// clones beyond the plain-text payload.
+@derive(Copy, Eq)
+priv enum SettledKind {
+    Synced { word_sync: bool }
+    Plain
+    Instrumental
+    Unavailable
+    Failed { failure: LyricsFailure }
+}
+
+/// Bounded application projection of provider synced and plain lyrics.
+/// Wraps the existing LyricsCoordinator fallback chain and the
+/// vehicoule.Lyrics.parse_lrc parser, adding plain-text bounds and a
+/// persistent, load-tagged read model so a bridge binds with minimal
+/// inputs: a request tag, a provider tag, and one payload per reply.
+///
+/// Replies are fenced twice: the coordinator rejects superseded requests
+/// and unexpected providers, and every apply checks the load is still the
+/// active music load. Oversized synced sources fall through as Unavailable
+/// (the parser's LrcTooLarge mapping); oversized plain text does the same.
+/// All timestamps come from provider data; the projection reads no clock.
+pub struct LyricsProjection {
+    priv coordinator: LyricsCoordinator
+    priv settled_load: Option<vehicoule.Load>
+    priv settled_kind: Option<SettledKind>
+    priv settled_text: str
+}
+
+pub fn LyricsProjection.new() -> LyricsProjection {
+    LyricsProjection {
+        coordinator: LyricsCoordinator.new(),
+        settled_load: .None,
+        settled_kind: .None,
+        settled_text: ""
+    }
+}
+
+/// The current request tag, if a fetch is in flight.
+pub fn LyricsProjection.current(p: LyricsProjection) -> Option<LyricsRequest> {
+    p.coordinator.current()
+}
+
+/// Record a settled outcome for this load, replacing any previous one.
+priv fn LyricsProjection.settle(mut p: LyricsProjection, load: vehicoule.Load, kind: SettledKind, move text: str) {
+    p.settled_load = .Some(load)
+    p.settled_kind = .Some(kind)
+    p.settled_text = move text
+}
+
+/// Map a chain reply onto a projection step, recording settled state.
+priv fn LyricsProjection.map_chain(mut p: LyricsProjection, move reply: LyricsReply) -> ProjectionStep {
+    match move reply {
+        .Ignored => .Ignored
+        .Fetch { request, provider } => .Fetch { request, provider }
+        .Applied { load } => {
+            p.settle(load, .Synced { word_sync: false }, "")
+            .Settled { load }
+        }
+        .Ended { load, failure } => {
+            if failure == .Unavailable {
+                p.settle(load, .Unavailable, "")
+            } else {
+                p.settle(load, .Failed { failure }, "")
+            }
+            .Settled { load }
+        }
+    }
+}
+
+/// Map a provider payload reply onto a projection step, recording settled
+/// state including the word-sync flag and plain text.
+priv fn LyricsProjection.map_provider(mut p: LyricsProjection, move reply: ProviderLyricsReply) -> ProjectionStep {
+    match move reply {
+        .Ignored => .Ignored
+        .Fetch { request, provider } => .Fetch { request, provider }
+        .Applied { load, word_sync } => {
+            p.settle(load, .Synced { word_sync }, "")
+            .Settled { load }
+        }
+        .Unsynced { load, text } => {
+            p.settle(load, .Plain, move text)
+            .Settled { load }
+        }
+        .Instrumental { load } => {
+            p.settle(load, .Instrumental, "")
+            .Settled { load }
+        }
+        .Ended { load, failure } => {
+            if failure == .Unavailable {
+                p.settle(load, .Unavailable, "")
+            } else {
+                p.settle(load, .Failed { failure }, "")
+            }
+            .Settled { load }
+        }
+    }
+}
+
+/// Begin a fetch on the active music load, trying providers in order.
+/// Returns None when there is no active music load. A new fetch clears
+/// settled state from any previous load.
+pub fn LyricsProjection.begin(mut p: LyricsProjection, app: Application, providers: [vehicoule.Provider]) -> Option<ProjectionStep> {
+    let .Some(current) = app.active() else { return .None }
+    if current.playing is .Video { return .None }
+    let reply = app.begin_lyrics(mut p.coordinator, providers)
+    let .Some(r) = reply else { return .None }
+    if r is .Fetch { .. } {
+        p.settled_load = .None
+        p.settled_kind = .None
+        p.settled_text = ""
+    }
+    .Some(p.map_chain(move r))
+}
+
+/// Handle a provider's LRCLIB JSON payload reply. Stale requests, unexpected
+/// providers, and loads that are no longer active are Ignored before the
+/// payload is decoded. Synced lyrics are parsed by vehicoule.Lyrics.parse_lrc
+/// and applied to the load; plain-only records settle as Plain; instrumental
+/// records settle as Instrumental; records with no usable lyrics advance the
+/// fallback chain. Fails std.json.Bad on a malformed payload.
+pub fn LyricsProjection.receive_payload(mut p: LyricsProjection, mut app: Application, request: LyricsRequest, provider: vehicoule.Provider, payload: str) -> ProjectionStep fails { std.json.Bad } {
+    let reply = app.receive_provider_lyrics(mut p.coordinator, request, provider, payload)?
+    p.map_provider(move reply)
+}
+
+/// Handle a provider's raw LRC text reply. Bounds and stale fencing match
+/// the payload path; the word-sync flag is false because raw text carries no
+/// record metadata (word tags inside the text still parse into the timeline).
+pub fn LyricsProjection.receive_synced(mut p: LyricsProjection, mut app: Application, request: LyricsRequest, provider: vehicoule.Provider, text: str) -> ProjectionStep {
+    let reply = app.receive_lyrics_text(mut p.coordinator, request, provider, text)
+    p.map_chain(move reply)
+}
+
+/// Whether plain text fits the projection budget: non-blank, within
+/// MAX_PLAIN_BYTES and MAX_PLAIN_LINES.
+priv fn plain_within_bounds(text: str) -> bool {
+    if text.len() > MAX_PLAIN_BYTES { return false }
+    if text.trim().is_empty() { return false }
+    text.lines().len() <= MAX_PLAIN_LINES
+}
+
+/// Handle a provider's plain (unsynced) text reply received outside an
+/// LRCLIB payload. The request must be current and the load must still be
+/// the active music load; the bridge routes each reply to the awaited
+/// provider. Blank or oversized text advances the fallback chain as
+/// Unavailable, matching the synced path. Valid text settles as Plain with
+/// no invented timings; any stored timeline is cleared.
+pub fn LyricsProjection.receive_plain(mut p: LyricsProjection, mut app: Application, request: LyricsRequest, provider: vehicoule.Provider, move text: str) -> ProjectionStep {
+    if !accept_lyrics(app, mut p.coordinator, request, provider) { return .Ignored }
+    if !plain_within_bounds(text) {
+        let reply = app.lyrics_failed(mut p.coordinator, request, provider, .Unavailable)
+        return p.map_chain(move reply)
+    }
+    app.lyrics = .None
+    let _ = p.coordinator.cancel(request)
+    p.settle(request.load, .Plain, move text)
+    .Settled { load: request.load }
+}
+
+/// Handle a typed provider failure. Only Unavailable advances the chain;
+/// Transient, PolicyDenied, RateLimited, ProviderError and ProviderUnavailable
+/// stop it with the typed error preserved.
+pub fn LyricsProjection.fail(mut p: LyricsProjection, app: Application, request: LyricsRequest, provider: vehicoule.Provider, failure: LyricsFailure) -> ProjectionStep {
+    let reply = app.lyrics_failed(mut p.coordinator, request, provider, failure)
+    p.map_chain(move reply)
+}
+
+/// Cancel the current request. Late replies are ignored. Returns false when
+/// the request is already stale or cancelled.
+pub fn LyricsProjection.cancel(mut p: LyricsProjection, request: LyricsRequest) -> bool {
+    p.coordinator.cancel(request)
+}
+
+/// Only expose results settled by this projection for the current load.
+/// A timeline installed by another request has no matching projection tag.
+pub fn LyricsProjection.project(p: LyricsProjection, app: Application) -> Option<ProjectedLyrics> {
+    let .Some(current) = app.active() else { return .None }
+    let load = current.load
+    if p.settled_load != .Some(load) { return .Some(.Empty { load }) }
+    let .Some(kind) = p.settled_kind else { return .Some(.Empty { load }) }
+    match kind {
+        .Synced { word_sync } => .Some(.Synced { load, word_sync })
+        .Plain => .Some(.Plain { load, text: p.settled_text.clone() })
+        .Instrumental => .Some(.Instrumental { load })
+        .Unavailable => .Some(.Unavailable { load })
+        .Failed { failure } => .Some(.Failed { load, failure })
+    }
+}
