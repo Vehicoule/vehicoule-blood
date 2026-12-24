@@ -21,6 +21,8 @@ public final class Check extends Activity {
 
     private static native int runSyncCheck(byte[] dir);
 
+    private static native int runCrashCheck(byte[] dir);
+
     private static native long peakRss();
 
     private static byte[] utf8Path(File file) {
@@ -81,6 +83,27 @@ public final class Check extends Activity {
         }
     }
 
+    /** Runs the SQLite crash-interruption & uncommitted-commit recovery suite
+     *  (rollback, torn WAL frame, staging artifact, torn page refusal and
+     *  post-recovery restart) in a fresh temp dir under getFilesDir() and
+     *  removes every crash database afterwards. */
+    private String runCrashSuite() {
+        File dir = new File(getFilesDir(), "crash-check");
+        deleteRecursively(dir);
+        try {
+            if (!dir.mkdirs() && !dir.isDirectory()) {
+                throw new IllegalStateException("crash dir");
+            }
+            int rc = runCrashCheck(utf8Path(dir));
+            if (rc != 0) throw new IllegalStateException("crash check rc=" + rc);
+            String line = "PASS · Android SQLite crash-interruption & WAL recovery";
+            Log.i(TAG, line);
+            return line;
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static String fmtMs(long nanos) {
         return String.format(Locale.US, "%.3f", nanos / 1_000_000.0);
     }
@@ -108,6 +131,7 @@ public final class Check extends Activity {
 
                 String migrationLine = runMigrationSuite();
                 String syncLine = runSyncSuite();
+                String crashLine = runCrashSuite();
 
                 File persisted = new File(getFilesDir(), "persisted-dense-v5.db");
                 byte[] persistedPath = utf8Path(persisted);
@@ -178,7 +202,8 @@ public final class Check extends Activity {
 
                 long rss = peakRss();
                 result = migrationLine + "\n"
-                        + syncLine + "\n\n"
+                        + syncLine + "\n"
+                        + crashLine + "\n\n"
                         + "PASS · Dense v5 SQLite (" + RUNS + " runs)\n\n"
                         + "10,000 items · 2,500 tracks · 10,000 bindings\n"
                         + restartLine + "\n\n"
