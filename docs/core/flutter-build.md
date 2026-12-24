@@ -1,6 +1,6 @@
 # Flutter build and SDK pipeline
 
-The [Flutter client](../DECISIONS.md#d63) in `../vehicoule/apps/flutter` loads three native libraries built by this repository. Run commands from the Blood repository root unless noted. The [wire fixtures](api-v1.md) describe compatibility checks. The binary ABI can still change.
+The [Flutter client](../DECISIONS.md#d63) in [apps/flutter](../../apps/flutter/README.md) loads three native libraries built by this repository (D66). Run commands from the Blood repository root unless noted; Flutter package commands run from `apps/flutter`. The [wire fixtures](api-v1.md) describe compatibility checks. The binary ABI can still change.
 
 ## Pinned sources
 
@@ -49,11 +49,11 @@ Outputs (already present under [sdk/dist](../../sdk/dist)):
 
 ## Runtime paths
 
-Production host resolution lives in the sibling app (`../../../vehicoule/apps/flutter/lib/blood/blood_host.dart`, `BloodCoreHost.openNative`):
+Production host resolution lives in the Flutter app (`apps/flutter/lib/blood/blood_host.dart`, `BloodCoreHost.openNative`):
 
 1. Explicit `ownerLibraryPath` / `providerLibraryPath` arguments win.
 2. Android loads `libvehicoule_owner.so` / `libvehicoule_providers.so` by soname from the APK `jniLibs` (`arm64-v8a`).
-3. macOS tries `Contents/Frameworks/<file>` next to the executable, then `VEHICOULE_BLOOD_SDK_DIR/[macos|linux]/<file>`, then development sibling-checkout candidates relative to cwd/executable (`…/vehicoule-blood/sdk/dist/macos/<file>`).
+3. macOS tries `Contents/Frameworks/<file>` next to the executable, then `VEHICOULE_BLOOD_SDK_DIR/[macos|linux]/<file>`, then development checkout candidates relative to cwd/executable (`<repo>/sdk/dist/macos/<file>` or `apps/flutter/../../sdk/dist/macos/<file>`).
 4. A missing owner library throws `BloodHostUnavailableException`. The provider library is optional: any open failure continues with Blood Core alone, and `providerLiveMode: true` falls back to offline mode on `ProviderHostException`.
 
 Checkpoint and trust paths: `selectShellPath(supportDirectory, checkpointNamespace)` (`blood_shell_path.dart`) yields `<supportDirectory>/<namespace>/checkpoint.db` (default namespace `blood-v1`; owner-only directory permissions, symlinks and unexpected file types refused). The default provider trust dir is `<supportDirectory>/<namespace>-providers`. `VEHICOULE_BLOOD_DATA_DIR` overrides the support directory. The owner starts via `vca_wire_start` (or `vca_shell_start` for the debug shell) in `blood_owner.dart`; enqueue failure code `-2` means the owner queue is full.
@@ -68,7 +68,7 @@ Probe outputs (not production): `sh probes/bridge/shell.sh android|macos [--acce
 | `VCP_BLOOD_PLUGINS` | `0` | `1` runs `probes/providers/blood-v12-patch.sh` inside the scratch dir (dev v1.2 pipeline, below). Default builds are unchanged. |
 | `VEHICOULE_PLUGINS` | `../../../vehicoule-plugins` | Plugin sibling location for `pinned.sh`. |
 | `BLOOD_PLUGINS_REPO` | `../../../vehicoule-plugins-blood` | Blood-built WASM source repo for `blood-v12-patch.sh` (needs `catalog/stage.mjs`, `plugins/ytm/ytm.wasm`, `plugins/lrclib/lrclib.wasm`, and `node`). |
-| `VEHICOULE_FLUTTER` | `../../../vehicoule/apps/flutter` | Flutter shell source dir for `probes/bridge/flutter.sh` and `shell.sh`. |
+| `VEHICOULE_FLUTTER` | `../../apps/flutter` (from `probes/bridge`) | Flutter shell source dir for `probes/bridge/flutter.sh` and `shell.sh`. |
 | `REPLAY_TIMEOUT` | `300` | Positive-integer seconds bounding provider probe builds/runs. |
 | `ANDROID_NDK_HOME` | pinned `30.0.16248370` | NDK override (must be r28+). |
 | `VEHICOULE_BLOOD_SDK_DIR` | unset | Native library search root in the production Flutter host. |

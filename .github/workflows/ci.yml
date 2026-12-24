@@ -314,9 +314,47 @@ jobs:
             ./dev test "$target"
           done
 
+  flutter:
+    name: Flutter client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+
+      - name: Resolve dependencies and verify generated bindings
+        working-directory: apps/flutter
+        run: |
+          set -eu
+          flutter pub get --enforce-lockfile
+          flutter pub run pigeon --input pigeons/playback.dart
+          dart format lib/playback.g.dart
+          sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
+
+      - name: Analyze, format and test the Flutter client
+        working-directory: apps/flutter
+        run: |
+          set -eu
+          dart format --output=none --set-exit-if-changed lib test pigeons
+          flutter analyze --no-pub
+          flutter test --no-pub
+          python3 test/localization_audit_test.py
+          python3 test/android_session_test.py
+          python3 -m unittest discover -s test/bench -p '*_test.py'
+
   ci:
     name: CI
-    needs: [quality, blood, native]
+    needs: [quality, blood, native, flutter]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -326,11 +364,12 @@ jobs:
           QUALITY_RESULT: ${{ needs.quality.result }}
           BLOOD_RESULT: ${{ needs.blood.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
+          FLUTTER_RESULT: ${{ needs.flutter.result }}
         run: |
           set -eu
-          echo "quality=$QUALITY_RESULT blood=$BLOOD_RESULT native=$NATIVE_RESULT"
+          echo "quality=$QUALITY_RESULT blood=$BLOOD_RESULT native=$NATIVE_RESULT flutter=$FLUTTER_RESULT"
           failed=0
-          for result in "$QUALITY_RESULT" "$BLOOD_RESULT" "$NATIVE_RESULT"; do
+          for result in "$QUALITY_RESULT" "$BLOOD_RESULT" "$NATIVE_RESULT" "$FLUTTER_RESULT"; do
             if [ "$result" != "success" ]; then
               echo "required job result is '$result', expected 'success'" >&2
               failed=1

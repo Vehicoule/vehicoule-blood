@@ -13,8 +13,8 @@
 #   sh sdk/acceptance.sh
 #
 # Environment:
-#   VEHICOULE_FLUTTER   Path to sibling Flutter app
-#                       (default: ../vehicoule/apps/flutter relative to repo root)
+#   VEHICOULE_FLUTTER   Path to Flutter app
+#                       (default: apps/flutter relative to repo root)
 #   ACCEPTANCE_TIMEOUT  Per-suite timeout in seconds (default: 600)
 
 set -eu
@@ -30,7 +30,7 @@ fail() {
 # --- Paths --------------------------------------------------------------------
 sdk_dir=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$sdk_dir/.." && pwd)
-flutter_dir=${VEHICOULE_FLUTTER:-"$repo/../vehicoule/apps/flutter"}
+flutter_dir=${VEHICOULE_FLUTTER:-"$repo/apps/flutter"}
 dist_macos="$sdk_dir/dist/macos"
 timeout_seconds=${ACCEPTANCE_TIMEOUT:-600}
 case "$timeout_seconds" in

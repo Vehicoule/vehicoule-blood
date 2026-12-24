@@ -7,11 +7,9 @@ relative imports through compatibility exports.
 
 ## Flutter checkout
 
-Keep `vehicoule` and `vehicoule-blood` side by side. From
-`vehicoule/apps/flutter`, run `flutter pub get --offline` with the cached toolchain
-and dependencies. The lockfile uses the relative path
-`../../../vehicoule-blood/sdk`. A standalone Flutter checkout now needs a matching
-SDK checkout before dependency resolution, including on CI.
+The Flutter client lives in this repository under `apps/flutter` (D66). From
+`apps/flutter`, run `flutter pub get --offline --enforce-lockfile` with the cached
+toolchain and dependencies. The lockfile uses the relative path `../../sdk`.
 
 Flutter's existing adapter paths each re-export one public package library.
 Edit the implementation in the SDK. No generation step is needed. Avoid mixing

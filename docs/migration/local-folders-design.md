@@ -3,7 +3,7 @@
 Implementation design for "Track folder" on the Blood stack. Companion to [offline-sources.md](offline-sources.md)
 and [provider-downloads-design.md](provider-downloads-design.md) (shared catalog-v2 and native-adapter patterns).
 Design only: no code, network, device or playback was exercised. Paths are relative to this repository unless
-absolute; Flutter host paths are relative to `../vehicoule/apps/flutter`.
+absolute; Flutter host paths are relative to `apps/flutter`.
 
 ## Pinned constraints (unchanged by this design)
 
@@ -14,12 +14,12 @@ absolute; Flutter host paths are relative to `../vehicoule/apps/flutter`.
   copied into app-owned `offline-v1/files/<fileId>.bin` with host-computed SHA-256; playback only via
   `LocalAudioPort.playLocal(localFileId:)` through the strict native resolver (owned regular file, no symlink /
   traversal, no provider fallback); **no external path, URI or URL ever crosses to Dart** — replies carry metadata
-  maps only ([local_audio_import.dart:10](../../../vehicoule/apps/flutter/lib/blood/local_audio_import.dart:10),
-  [blood_host.dart:1521](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1521)).
+  maps only ([local_audio_import.dart:10](../../apps/flutter/lib/blood/local_audio_import.dart:10),
+  [blood_host.dart:1521](../../apps/flutter/lib/blood/blood_host.dart:1521)).
 - Legacy folder Pigeon `AudioImportApi.pickFolder/rescanFolder/stopFolder`
-  ([pigeons/playback.dart:457](../../../vehicoule/apps/flutter/pigeons/playback.dart:457)) attaches only in
+  ([pigeons/playback.dart:457](../../apps/flutter/pigeons/playback.dart:457)) attaches only in
   non-Blood mode; `localFolders`/`localTracks(folderId)` return empty pages in Blood mode
-  ([blood_playback_api.dart:693-711](../../../vehicoule/apps/flutter/lib/blood/blood_playback_api.dart:693)).
+  ([blood_playback_api.dart:693-711](../../apps/flutter/lib/blood/blood_playback_api.dart:693)).
 
 ## 1. Semantics: what "Track folder" means
 
@@ -30,9 +30,9 @@ absolute; Flutter host paths are relative to `../vehicoule/apps/flutter`.
   the URI — a repeat grant reuses the folder ID and clears `revoked`/`failed`
   ([db.rs:1066](../../../vehicoule/crates/vehicoule-core/src/db.rs:1066)).
 - Scan policy: BFS recursion, bounds `maxDepth 32 / maxDirectories 4096 / maxEntries 50000 / maxFileBytes 512 MiB`
-  ([FolderImport.kt:126](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:126));
+  ([FolderImport.kt:126](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:126));
   audio pre-filter by MIME `audio/*`/`application/ogg` plus a 23-extension allowlist
-  ([FolderImport.kt:31,169](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:31));
+  ([FolderImport.kt:31,169](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:31));
   virtual documents and directories excluded; oversize files skipped without failing the scan.
 - Per-file identity: SAF `documentId` + stamp `"<size>:<mtime>"` (empty stamp forces reimport);
   `touch_folder_document` skips reimport only when the stamp matches AND the existing private copy is complete on
@@ -43,10 +43,10 @@ absolute; Flutter host paths are relative to `../vehicoule/apps/flutter`.
   ([db.rs:1141,1297](../../../vehicoule/crates/vehicoule-core/src/db.rs:1141)).
 - Stop: `stop_folder` deletes the tracking row and cascades associations but **keeps imported media items, private
   copies, likes, history and playlists** ([db.rs:1130](../../../vehicoule/crates/vehicoule-core/src/db.rs:1130));
-  Android releases the persisted read grant before deleting the row ([FolderImport.kt:500](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:500)).
+  Android releases the persisted read grant before deleting the row ([FolderImport.kt:500](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:500)).
   Orphaned copies resurface under individual imports (`local_tracks(None)`).
 - Grants: Android SAF `ACTION_OPEN_DOCUMENT_TREE` + persistable read-only URI permission
-  ([FolderImport.kt:120](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:120));
+  ([FolderImport.kt:120](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:120));
   grant loss maps to `revoked`, bounds/errors to `failed`.
 - Cold restart: folder rows, grants (system-persisted) and copies all survive; scans do not.
 
@@ -70,9 +70,9 @@ New dedicated channels mirroring `org.vehicoule/blood_local_audio`:
 - **Channels:** method `org.vehicoule/blood_local_folders`, event `org.vehicoule/blood_local_folder_events`. New
   files `android/.../BloodLocalFolders.kt` and `macos/Runner/BloodLocalFolders.swift`, registered in the Blood-mode
   branches of `MainActivity.kt` (alongside `attachBloodLocalAudio`,
-  [MainActivity.kt:393](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt:393))
+  [MainActivity.kt:393](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt:393))
   and `MainFlutterWindow.swift` (alongside the `blood_local_audio` handler,
-  [MainFlutterWindow.swift:3620](../../../vehicoule/apps/flutter/macos/Runner/MainFlutterWindow.swift:3620)).
+  [MainFlutterWindow.swift:3620](../../apps/flutter/macos/Runner/MainFlutterWindow.swift:3620)).
 - **Grant storage (app-private, native-only):** Android keeps the persistable tree-URI grant (system-persisted) plus
   a `folderId → treeUri` map in native private storage under the support directory; macOS writes a security-scoped
   bookmark (`bookmarkData(options: .withSecurityScope)`) to `offline-v1/folders/<folderId>.bookmark`. No URI, path
@@ -109,7 +109,7 @@ New dedicated channels mirroring `org.vehicoule/blood_local_audio`:
   (native lock, legacy `importLock`); total `offline-v1` quota 2 GiB (existing `_localAudioQuotaBytes`); folder
   catalog ≤ 500 rows (host side).
 - **Unit-test seams:** Android — keep the legacy `DocumentTreeAccess` interface
-  ([FolderImport.kt:237](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:237))
+  ([FolderImport.kt:237](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/FolderImport.kt:237))
   as the injectable seam; pure JVM logic (bounds, `isAudioDocument`, scan fencing, grant-map keyed by opaque IDs)
   in a platform-free class tested without a device. macOS — inject `FolderPicker`, a grant-store protocol
   (temp-dir implementation in tests) and an enumerator protocol; Swift tests use temp directories + fake
@@ -141,7 +141,7 @@ canonical decimal strings; ≤ 4096-byte commands; no paths/URLs/digests cross t
 | `local_file.list` | `{start, limit, revision?}` | `{revision, total, has_more, rows: [{file_id, item}]}` — session link registry read for host reconciliation | `stale_revision` |
 
 - `item` is track-only (`invalid_item` otherwise); the host mints `file_id` (canonical u64, existing
-  `_nextLocalFileId` pattern, [blood_host.dart:1413](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1413))
+  `_nextLocalFileId` pattern, [blood_host.dart:1413](../../apps/flutter/lib/blood/blood_host.dart:1413))
   and `track_id` (`deriveTrackId('local', file_id)`) and passes both.
 - **New refusal codes** extend `ReplyRefusal` ([app/wire_reply.blood:4](../app/wire_reply.blood:4)):
   `StaleVerification` (`stale_verification`), `SourceConflict` (`source_conflict`), `VerificationExhausted`
@@ -155,27 +155,27 @@ canonical decimal strings; ≤ 4096-byte commands; no paths/URLs/digests cross t
 ## 4. Flutter host & UI wiring
 
 - **Scope injection:** new `LocalFolderImportScope` (InheritedWidget, pattern of `LocalAudioImportScope`
-  ([local_audio_import.dart:184](../../../vehicoule/apps/flutter/lib/blood/local_audio_import.dart:184))) exposing
+  ([local_audio_import.dart:184](../../apps/flutter/lib/blood/local_audio_import.dart:184))) exposing
   `pickFolder()`, `rescanFolder(folderId)`, `stopFolder(folderId)` → `FolderResult`. `LocalFilesFlow._pickFolder`
   (:733), `_rescanFolder` (:839), `_confirmStopFolder` (:918) and `AudioImport._pickFolder`
-  ([audio_import.dart:69](../../../vehicoule/apps/flutter/lib/music/audio_import.dart:69)) check
+  ([audio_import.dart:69](../../apps/flutter/lib/music/audio_import.dart:69)) check
   `LocalFolderImportScope.maybeOf(context)` before falling back to the legacy Pigeon `AudioImportApi` — exactly the
   pickAudio pattern. Both scopes are installed by the Blood-mode wrapper in `main.dart`. Recommended: a new scope
   rather than extending `LocalAudioImportScope`, keeping the single-file scope stable.
 - **Channel adapter:** new `lib/blood/local_folder_import.dart` — `BloodLocalFolderPicker`, a typed adapter over
   `org.vehicoule/blood_local_folders` + `_events` validating replies defensively like `LocalAudioPicker.pick`
-  ([local_audio_import.dart:113](../../../vehicoule/apps/flutter/lib/blood/local_audio_import.dart:113)):
+  ([local_audio_import.dart:113](../../apps/flutter/lib/blood/local_audio_import.dart:113)):
   canonical-u64 regexes, state enums, staged-file regular-file + size checks, and rejection of any map containing
   `uri`/`path`/`url`/`bookmark` keys. Owns the event subscription and pumps `fileStaged` into the host pipeline.
 - **Durable catalogs (host-side):** extend `local_audio_catalog.json`
-  ([blood_host.dart:1433](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1433)) to schema v2 (v1 remains
+  ([blood_host.dart:1433](../../apps/flutter/lib/blood/blood_host.dart:1433)) to schema v2 (v1 remains
   readable) with `origin: "local-import"|"folder-import"|"provider-download"`, `folderId?`, `sha256`, `size` —
   shared with the provider-downloads design §4 — plus a digest→fileId index rebuilt on load. New
   `local_folders_catalog.json` v1: rows `{folderId, title, revoked, failed, fileIds: [...]}`, atomic tmp+rename
   writes on a serialized chain, ≤ 500 rows. No paths/URIs in either file.
-- **Paging:** `_BloodPlaybackApi.localFolders` ([blood_playback_api.dart:693](../../../vehicoule/apps/flutter/lib/blood/blood_playback_api.dart:693))
+- **Paging:** `_BloodPlaybackApi.localFolders` ([blood_playback_api.dart:693](../../apps/flutter/lib/blood/blood_playback_api.dart:693))
   pages the folder catalog → Pigeon `LocalFolder {id, title, count, revoked, failed}`
-  ([pigeons/playback.dart:279](../../../vehicoule/apps/flutter/pigeons/playback.dart:279)), `count` = distinct
+  ([pigeons/playback.dart:279](../../apps/flutter/pigeons/playback.dart:279)), `count` = distinct
   published member fileIds, ordered case-insensitive title then id (legacy `idx_local_folders_title`).
   `localTracks(folderId)` pages membership → `_buildTrack(trackId, localOrigin: folderId)`;
   `localTracks(null)` pages individual imports + retained (orphaned) copies with `localOrigin: ''`. Revision
@@ -184,7 +184,7 @@ canonical decimal strings; ≤ 4096-byte commands; no paths/URLs/digests cross t
   copy; new digest → mint fileId via `_nextLocalFileId`) → `OfflineStore.startTransfer` → `waitForTerminal` →
   catalog record (origin `folder-import`, `folderId`) → membership add → `local_file.begin`/`verified` →
   `_libraryRevision++` + `_publishPlayerSnapshot()`. Recommended: refactor `importLocalAudio`
-  ([blood_host.dart:1306](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1306)) into a shared
+  ([blood_host.dart:1306](../../apps/flutter/lib/blood/blood_host.dart:1306)) into a shared
   `_publishStagedAudio(picked, origin, folderId?)` used by both single-pick and folder paths.
 - **Rescan:** host mints a fresh canonical `scanId`, snapshots current membership, marks digests seen as
   `fileStaged` arrives; on `scanComplete(completed)` prunes membership entries not seen (legacy prune rule); on

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 sdk=$(cd "$(dirname "$0")" && pwd)
-app=${VEHICOULE_FLUTTER:-"$sdk/../../vehicoule/apps/flutter"}
+app=${VEHICOULE_FLUTTER:-"$sdk/../apps/flutter"}
 sh "$sdk/check_bridge_sync.sh" --flutter "$app"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

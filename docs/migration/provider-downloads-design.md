@@ -61,16 +61,16 @@ or requested.** This resolves the "central blocker" of [offline-sources.md](offl
 
 ## 2. Native download adapter contract (macOS/Swift, Android/Kotlin)
 
-New dedicated channels mirroring `org.vehicoule/blood_local_audio` ([local_audio_import.dart:12](../../../vehicoule/apps/flutter/lib/blood/local_audio_import.dart:12)) and `org.vehicoule/blood_audio` +
-`_events` ([blood_audio_bridge.dart:11-15](../../../vehicoule/apps/flutter/lib/blood/blood_audio_bridge.dart:11)):
+New dedicated channels mirroring `org.vehicoule/blood_local_audio` ([local_audio_import.dart:12](../../apps/flutter/lib/blood/local_audio_import.dart:12)) and `org.vehicoule/blood_audio` +
+`_events` ([blood_audio_bridge.dart:11-15](../../apps/flutter/lib/blood/blood_audio_bridge.dart:11)):
 
 - **Channels:** method `org.vehicoule/blood_downloads`, event `org.vehicoule/blood_download_events`. New files
   `android/.../BloodDownloads.kt` and `macos/Runner/BloodDownloads.swift`, registered in the Blood-mode branches
-  of `MainActivity.kt` (alongside `BloodAudioBridge`/`BloodLocalAudio`, [MainActivity.kt:428](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt:428)) and `MainFlutterWindow.swift`
-  ([MainFlutterWindow.swift:1147](../../../vehicoule/apps/flutter/macos/Runner/MainFlutterWindow.swift:1147)).
-- **Layout:** reuse `BloodOfflineLayout` ([MainFlutterWindow.swift:87](../../../vehicoule/apps/flutter/macos/Runner/MainFlutterWindow.swift:87)); add a `downloads` staging dir →
+  of `MainActivity.kt` (alongside `BloodAudioBridge`/`BloodLocalAudio`, [MainActivity.kt:428](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt:428)) and `MainFlutterWindow.swift`
+  ([MainFlutterWindow.swift:1147](../../apps/flutter/macos/Runner/MainFlutterWindow.swift:1147)).
+- **Layout:** reuse `BloodOfflineLayout` ([MainFlutterWindow.swift:87](../../apps/flutter/macos/Runner/MainFlutterWindow.swift:87)); add a `downloads` staging dir →
   `offline-v1/downloads/<jobId>.part`; published copies go to the existing `offline-v1/files/<sourceId>.bin` so
-  the existing strict resolvers (`BloodLocalFileResolver.resolve`, `resolveBloodLocalAudioFile` in [BloodLocalAudio.kt:130](../../../vehicoule/apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/BloodLocalAudio.kt:130)) work
+  the existing strict resolvers (`BloodLocalFileResolver.resolve`, `resolveBloodLocalAudioFile` in [BloodLocalAudio.kt:130](../../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/BloodLocalAudio.kt:130)) work
   unchanged for playback. All IDs are canonical u64 decimal strings (`canonicalBloodLocalFileId` /
   `parseCanonicalID` patterns); symlink/traversal/ownership checks mirror `isOwnedRegularBloodLocalAudioFile`.
 - **Methods** (args/reply maps; replies never contain URLs, headers or paths):
@@ -145,7 +145,7 @@ no digest crosses the wire, the host catalog keeps it):
   different registration that reused `job`.
 
 - **Justifications:** `pause`/`resume` exist because D34 and the core machine model them and native resume
-  requires URL re-resolution anyway; the Pigeon `OfflineAction {cancel, retry, remove}` ([pigeons/playback.dart:298](../../../vehicoule/apps/flutter/pigeons/playback.dart:298)) maps onto
+  requires URL re-resolution anyway; the Pigeon `OfflineAction {cancel, retry, remove}` ([pigeons/playback.dart:298](../../apps/flutter/pigeons/playback.dart:298)) maps onto
   `cancel`/`retry`/`remove`, pause/resume are exposed to UI later. `download.event` exists because the core
   machine is pure ("the host feeds events"); the Dart host pumps native events through it, throttling `progress`
   to ≤ 1/sec/job (UI progress comes from the native event channel directly, not the wire). `download.restore`
@@ -179,33 +179,33 @@ no digest crosses the wire, the host catalog keeps it):
   `pumpDownloadEvent(...)` for the host event pump. Refusals surface as `BridgeRefusedException` with the new
   codes; reply shapes are validated in `check` callbacks like `projectLyrics` ([client.dart:1245](../sdk/lib/src/client.dart:1245)).
 
-**Flutter host** (`../vehicoule/apps/flutter`):
+**Flutter host** (`apps/flutter`):
 
 - New `lib/blood/download_client.dart`: typed adapter over `org.vehicoule/blood_downloads` + `_events`,
-  validating replies defensively like `LocalAudioPicker.pick` ([local_audio_import.dart:113](../../../vehicoule/apps/flutter/lib/blood/local_audio_import.dart:113)) — canonical-u64 regexes, state enums, and
+  validating replies defensively like `LocalAudioPicker.pick` ([local_audio_import.dart:113](../../apps/flutter/lib/blood/local_audio_import.dart:113)) — canonical-u64 regexes, state enums, and
   rejection of any reply containing `url`/`headers`/path keys. It orchestrates the two-sided flows: start =
   `BridgeClient.startDownload` → native `startDownload` with the minted `{job, attempt, sourceId}`; resume =
   native `pauseDownload` → `download.pause` → `download.resume` (new serial) → native `resumeDownload` with the
   new attempt; remove = `download.remove` (revokes + retires) → native `removeDownload`. Native events are
   pumped to `download.event` (progress throttled ≤ 1/sec/job, terminal immediate).
-- `_BloodPlaybackApi.offlinePage` ([blood_playback_api.dart:713](../../../vehicoule/apps/flutter/lib/blood/blood_playback_api.dart:713)) maps `download.list` rows + host catalog to Pigeon `OfflineEntry` ([pigeons/playback.dart:300](../../../vehicoule/apps/flutter/pigeons/playback.dart:300)):
+- `_BloodPlaybackApi.offlinePage` ([blood_playback_api.dart:713](../../apps/flutter/lib/blood/blood_playback_api.dart:713)) maps `download.list` rows + host catalog to Pigeon `OfflineEntry` ([pigeons/playback.dart:300](../../apps/flutter/pigeons/playback.dart:300)):
   `id` = jobId, `version` = attempt serial, `status` = phase → `OfflineStatus`, `downloadedBytes`/`totalBytes`
   (nullable until measured — host-measured, possibly unknown mid-transfer), `playable` = published +
   catalog-verified, `canCancel`/`canRetry`/`canRemove` from phase; `transfers: true` lists unfinished jobs,
-  `false` lists published copies. `manageDownload` ([blood_playback_api.dart:719](../../../vehicoule/apps/flutter/lib/blood/blood_playback_api.dart:719)) maps `OfflineAction` to the orchestrated flows above,
+  `false` lists published copies. `manageDownload` ([blood_playback_api.dart:719](../../apps/flutter/lib/blood/blood_playback_api.dart:719)) maps `OfflineAction` to the orchestrated flows above,
   fencing on the download revision.
-- **Playback of verified copies:** `_playTrackAudio` ([blood_host.dart:1349](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1349)) first checks the download catalog for a published
-  copy of the track and routes to `LocalAudioPort.playLocal(localFileId: sourceId)` ([blood_audio_bridge.dart:182](../../../vehicoule/apps/flutter/lib/blood/blood_audio_bridge.dart:182)) — the same native
+- **Playback of verified copies:** `_playTrackAudio` ([blood_host.dart:1349](../../apps/flutter/lib/blood/blood_host.dart:1349)) first checks the download catalog for a published
+  copy of the track and routes to `LocalAudioPort.playLocal(localFileId: sourceId)` ([blood_audio_bridge.dart:182](../../apps/flutter/lib/blood/blood_audio_bridge.dart:182)) — the same native
   resolver path as local imports (canonical u64, owned regular file under `offline-v1/files`, no
   symlink/traversal, **no provider fallback**). Remote playback is unchanged.
-- **Origin stamping:** `_buildTrack` already accepts `downloadId` ([blood_host.dart:1698](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1698)) but nothing sets it (music-media-gaps
-  P3); download entries pass `downloadId: jobId` so `DownloadsFlow._trackForEntry` ([downloads_flow.dart:150](../../../vehicoule/apps/flutter/lib/downloads/downloads_flow.dart:150)) stamps it as the
+- **Origin stamping:** `_buildTrack` already accepts `downloadId` ([blood_host.dart:1698](../../apps/flutter/lib/blood/blood_host.dart:1698)) but nothing sets it (music-media-gaps
+  P3); download entries pass `downloadId: jobId` so `DownloadsFlow._trackForEntry` ([downloads_flow.dart:150](../../apps/flutter/lib/downloads/downloads_flow.dart:150)) stamps it as the
   exclusive playback origin.
-- **Relation to the local-import catalog:** extend `local_audio_catalog.json` ([blood_host.dart:1263](../../../vehicoule/apps/flutter/lib/blood/blood_host.dart:1263)) to schema v2 (v1 remains
+- **Relation to the local-import catalog:** extend `local_audio_catalog.json` ([blood_host.dart:1263](../../apps/flutter/lib/blood/blood_host.dart:1263)) to schema v2 (v1 remains
   readable) with `origin: "local-import"|"provider-download"`, plus `downloadId`, `pluginId`, `providerId`,
   `sha256`, `size` for downloads. Local picks keep the existing invariant (no provider identities attached);
   downloads must persist `pluginId`/`providerId` because retry after URL expiry needs them for re-resolution.
-  Provider downloads **bypass `OfflineStore` byte injection** ([offline_store.dart:54](../../../vehicoule/apps/flutter/lib/blood/offline_store.dart:54)) — the native adapter writes `offline-v1`
+  Provider downloads **bypass `OfflineStore` byte injection** ([offline_store.dart:54](../../apps/flutter/lib/blood/offline_store.dart:54)) — the native adapter writes `offline-v1`
   files directly; `OfflineStore` remains the local-import path (dual-writer question listed as open).
 
 ## 5. Test and delivery plan
@@ -220,7 +220,7 @@ no digest crosses the wire, the host catalog keeps it):
   refusal, malformed reply and stale attempt; extend [probes/bridge/fixtures/v1.json](../probes/bridge/fixtures/v1.json) and `replay.sh` counts; update [docs/core/api-v1.md](../core/api-v1.md).
 - Flutter host: new `test/blood_downloads_test.dart` (channel reply validation incl. URL-key rejection, pump
   throttling, `offlinePage`/`manageDownload` mapping, `downloadId` stamping, cold-start reconcile with a fake
-  native channel), plus host restart tests mirroring [blood_host_local_audio_test.dart](../../../vehicoule/apps/flutter/test/blood_host_local_audio_test.dart).
+  native channel), plus host restart tests mirroring [blood_host_local_audio_test.dart](../../apps/flutter/test/blood_host_local_audio_test.dart).
 - Native loopback HTTP (pattern of [DownloadFallbackCheck.java](../probes/media/android/DownloadFallbackCheck.java) and [publication.blood](../probes/media/publication.blood)): macOS `RunnerTests.swift` and Android `BloodDownloadsTest.kt`
   suites covering 200 full, 206 Range resume, truncated body, 403 (single re-resolve then fail), 429 with
   `Retry-After` (bounded pause), expired URL (refused pre-transfer), tamper (post-transfer byte flip →

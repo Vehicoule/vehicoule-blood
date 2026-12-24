@@ -10,7 +10,7 @@ Call typed methods and use the returned `Change` to choose what to refresh. Trac
 
 ### Flutter client
 
-Flutter owns presentation, gestures and animations. It calls the Blood application for domain operations ([D63](DECISIONS.md#d63)). Keep transport handles, allocation, event delivery and cancellation in the bridge. Neither Dart nor the provider host owns a second library or queue. Test the bridge before committing to an ABI.
+Flutter owns presentation, gestures and animations. It calls the Blood application for domain operations ([D63](DECISIONS.md#d63)). Keep transport handles, allocation, event delivery and cancellation in the bridge. Neither Dart nor the provider host owns a second library or queue. Test the bridge before committing to an ABI. The product client lives in [apps/flutter](../apps/flutter/README.md); the former `vehicoule` repository remains the legacy reference ([D66](DECISIONS.md#d66)).
 
 ## Library
 

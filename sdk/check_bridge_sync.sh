@@ -2,7 +2,7 @@
 # Check the actual SDK resolution used by Flutter. Never generate adapter copies.
 set -eu
 sdk=$(cd "$(dirname "$0")" && pwd -P)
-flutter=${VEHICOULE_FLUTTER:-"$sdk/../../vehicoule/apps/flutter"}
+flutter=${VEHICOULE_FLUTTER:-"$sdk/../apps/flutter"}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --check) shift ;;
