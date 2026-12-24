@@ -522,3 +522,18 @@ JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safClo
     blood_thread_leave();
     return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
 }
+
+// Check 16: Book chapter/layout navigation, video season/episode/cut isolation,
+// natural-end resume clearing, and cross-surface music-to-video focus handoff
+// across a SQLite v5 cold restart. Returns 0 on full pass, the Blood step code
+// on failure, or -1 on trap or bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_ChapterEpisodeCheck_chapterEpisodeCheck(
+        JNIEnv *env, jclass type, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) return -1;
+    int64_t code = vc_chapter_episode_check((const uint8_t *)db, strlen(db));
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}

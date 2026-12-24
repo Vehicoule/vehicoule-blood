@@ -94,7 +94,8 @@ public final class Check extends Activity {
                     + "\n" + check("Decoder cancellation deadline", DecoderDeadlineCheck::run)
                     + "\n" + check("Queue MediaSession skip", dir -> QueueMediaSessionCheck.run(this, dir))
                     + "\n" + check("Album refresh with repeated occurrences", AlbumRefreshCheck::run)
-                    + "\n" + check("SAF URI grant revoke and relink", dir -> SafUriGrantCheck.run(this, dir));
+                    + "\n" + check("SAF URI grant revoke and relink", dir -> SafUriGrantCheck.run(this, dir))
+                    + "\n" + check("Chapter, episode & focus interruption", ChapterEpisodeCheck::run);
             android.util.Log.i("MediaCheck", "Result:\n" + result);
             runOnUiThread(() -> status.setText(result));
         }, "media-check").start();
