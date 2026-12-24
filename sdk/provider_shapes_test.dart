@@ -1,26 +1,10 @@
-/// Pure-Dart shape tests for the Vehicoule provider client JSON models.
-///
-/// Runs the SAME JSON fixtures against both client copies:
-///   - the SDK source of truth (`provider_client.dart`, imported as `sdk`)
-///   - the generated Flutter copy in the sibling checkout
-///     (`../../vehicoule/apps/flutter/lib/blood/blood_provider_client.dart`,
-///     imported as `flutter`)
-/// so any behavioral drift between the two copies fails here. The Flutter
-/// copy is this SDK file formatted at page width 100; formatting-only
-/// differences are expected and not checked — behavior is.
-///
-/// No native provider host is loaded and no `vcp_*` FFI call is made: only
-/// `fromJson` parsing, `ProviderHostException` formatting and the local
-/// `ProviderHost.requireCategoryParams` validation run. Requires the sibling
-/// `vehicoule` checkout at `../../vehicoule` relative to this file.
-///
-/// Usage: dart sdk/provider_shapes_test.dart
+/// Exercise the probe compatibility export and the public package entry point.
+/// Run with dart sdk/provider_shapes_test.dart.
 import 'dart:convert';
 import 'dart:io';
 
 import 'provider_client.dart' as sdk;
-import '../../vehicoule/apps/flutter/lib/blood/blood_provider_client.dart'
-    as flutter;
+import 'lib/provider_client.dart' as flutter;
 
 int _checks = 0;
 final List<String> _failures = <String>[];
@@ -1119,8 +1103,7 @@ void main() {
 
   if (_failures.isEmpty) {
     stdout.writeln(
-      'PASS provider shapes: $_checks checks against both client copies '
-      '(sdk/provider_client.dart + flutter blood_provider_client.dart)',
+      'PASS provider shapes: $_checks checks via SDK and compatibility exports',
     );
     return;
   }

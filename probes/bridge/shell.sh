@@ -9,11 +9,15 @@ if [ "${2:-}" = --acceptance ]; then
     project=bloodcheck
     acceptance=true
 fi
-out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+# Mirror the sibling SDK layout used by Flutter's locked path dependency.
+out="$scratch/vehicoule/apps"
+mkdir -p "$out" "$scratch/vehicoule-blood"
+ln -s "$(cd ../../sdk && pwd -P)" "$scratch/vehicoule-blood/sdk"
 flutter create --no-pub --platforms="$platform" --org org.vehicoule --project-name "$project" "$out/app"
 cp -R "$shell/lib" "$shell/fonts" "$shell/pubspec.yaml" "$shell/pubspec.lock" "$out/app/"
-cp shell_path.dart client.dart lifecycle.dart owner.dart wire.dart "$out/app/lib/"
+cp ../../sdk/lib/src/shell_path.dart ../../sdk/lib/src/client.dart ../../sdk/lib/src/lifecycle.dart ../../sdk/lib/src/owner.dart ../../sdk/lib/src/wire.dart "$out/app/lib/"
 cp flutter/acceptance.dart.in "$out/app/lib/acceptance.dart"
 cp flutter/shell.dart.in "$out/app/lib/blood_probe.dart"
 dest="$PWD/.blood/shell"

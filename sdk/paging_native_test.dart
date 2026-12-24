@@ -33,6 +33,16 @@ Future<void> main(List<String> args) async {
           );
         }
         final queue = await client.queueListPaged(includeMode: true);
+        if (session == 72) {
+          final started = await client.play(queue.entries.first.entry);
+          await client.reportPosition(started.active!.load, '15000');
+        }
+        final item = (await client.recentHistory()).single;
+        if (item.kind != 'track' ||
+            item.id != tracks.first ||
+            (await client.recentHistory(limit: 0)).isNotEmpty) {
+          throw StateError('Unexpected listening history in session $session');
+        }
         if (queue.entries.length != tracks.length ||
             queue.shuffle != false ||
             queue.repeat != 'off' ||
