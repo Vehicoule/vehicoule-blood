@@ -1,0 +1,584 @@
+namespace vehicoule
+
+priv fn repeat_char(c: str, n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push(c) }
+    s
+}
+
+priv fn make_key(prefix: str, fill: str) -> str {
+    let s = prefix.clone()
+    s.push(repeat_char(fill, ARTWORK_KEY_HEX_LEN))
+    s
+}
+
+priv fn make_sha(fill: str) -> str {
+    repeat_char(fill, ARTWORK_KEY_HEX_LEN)
+}
+
+priv fn key_a() -> str { make_key(MEDIA_REMOTE_PREFIX, "a") }
+priv fn key_b() -> str { make_key(MEDIA_REMOTE_PREFIX, "b") }
+priv fn key_c() -> str { make_key(MEDIA_REMOTE_PREFIX, "c") }
+priv fn key_d() -> str { make_key(MEDIA_REMOTE_PREFIX, "d") }
+priv fn key_e() -> str { make_key(MEDIA_REMOTE_PREFIX, "e") }
+priv fn embedded_key() -> str { make_key(EMBEDDED_ART_URL_PREFIX, "f") }
+priv fn bare_key() -> str { repeat_char("0", ARTWORK_KEY_HEX_LEN) }
+priv fn sha_a() -> str { make_sha("1") }
+priv fn sha_b() -> str { make_sha("2") }
+
+priv fn jpeg_bytes() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xFF)
+    b.push_byte(0xD8)
+    b.push_byte(0xFF)
+    b.push_byte(0xE0)
+    b.push_byte(0x00)
+    b.push_byte(0x10)
+    b.push_str("JFIF")
+    move b
+}
+
+priv fn png_bytes() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x89)
+    b.push_byte(0x50)
+    b.push_byte(0x4E)
+    b.push_byte(0x47)
+    b.push_byte(0x0D)
+    b.push_byte(0x0A)
+    b.push_byte(0x1A)
+    b.push_byte(0x0A)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x0D)
+    b.push_str("IHDR")
+    move b
+}
+
+priv fn webp_bytes() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x52)
+    b.push_byte(0x49)
+    b.push_byte(0x46)
+    b.push_byte(0x46)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x57)
+    b.push_byte(0x45)
+    b.push_byte(0x42)
+    b.push_byte(0x50)
+    b.push_str("VP8 ")
+    move b
+}
+
+// --- Key validation ---
+
+test "ArtworkKey.validate accepts media:remote, embedded, and bare hex keys" {
+    assert ArtworkKey.validate(key_a()) is .Some(_)
+    assert ArtworkKey.validate(embedded_key()) is .Some(_)
+    assert ArtworkKey.validate(bare_key()) is .Some(_)
+}
+
+test "ArtworkKey.validate rejects empty, short, and non-hex keys" {
+    assert ArtworkKey.validate("") is .None
+    assert ArtworkKey.validate("abc") is .None
+    assert ArtworkKey.validate("media:remote:") is .None
+    assert ArtworkKey.validate(repeat_char("g", ARTWORK_KEY_HEX_LEN)) is .None
+    assert ArtworkKey.validate(repeat_char("A", ARTWORK_KEY_HEX_LEN)) is .None
+    assert ArtworkKey.validate(repeat_char("0", ARTWORK_KEY_HEX_LEN - 1)) is .None
+    assert ArtworkKey.validate(repeat_char("0", ARTWORK_KEY_HEX_LEN + 1)) is .None
+}
+
+test "ArtworkKey.validate rejects path traversal sequences" {
+    assert ArtworkKey.validate("media:remote:../../etc/passwd") is .None
+    assert ArtworkKey.validate(make_key(MEDIA_REMOTE_PREFIX, "a/")) is .None
+    assert ArtworkKey.validate(make_key(MEDIA_REMOTE_PREFIX, "a\\")) is .None
+    let dotdot = "media:remote:${repeat_char("a", 62)}.."
+    assert ArtworkKey.validate(dotdot) is .None
+}
+
+test "ArtworkKey.value returns the original key string" {
+    let k = key_a()
+    let .Some(validated) = ArtworkKey.validate(k) else { assert false }
+    assert validated.value() == k
+}
+
+// --- MIME parsing and sniffing ---
+
+test "ArtworkMime.parse accepts supported types and rejects others" {
+    assert ArtworkMime.parse("image/jpeg") == .Some(ArtworkMime.Jpeg)
+    assert ArtworkMime.parse("image/png") == .Some(ArtworkMime.Png)
+    assert ArtworkMime.parse("image/webp") == .Some(ArtworkMime.Webp)
+    assert ArtworkMime.parse("image/gif") is .None
+    assert ArtworkMime.parse("text/plain") is .None
+    assert ArtworkMime.parse("") is .None
+    assert ArtworkMime.parse("IMAGE/PNG") is .None
+}
+
+test "ArtworkMime.to_str round-trips through parse" {
+    assert ArtworkMime.Jpeg.to_str() == "image/jpeg"
+    assert ArtworkMime.Png.to_str() == "image/png"
+    assert ArtworkMime.Webp.to_str() == "image/webp"
+    assert ArtworkMime.parse(ArtworkMime.Jpeg.to_str()) == .Some(ArtworkMime.Jpeg)
+    assert ArtworkMime.parse(ArtworkMime.Png.to_str()) == .Some(ArtworkMime.Png)
+    assert ArtworkMime.parse(ArtworkMime.Webp.to_str()) == .Some(ArtworkMime.Webp)
+}
+
+test "sniff_artwork_mime detects JPEG magic bytes" {
+    let b = jpeg_bytes()
+    assert sniff_artwork_mime(b) == .Some(ArtworkMime.Jpeg)
+}
+
+test "sniff_artwork_mime detects PNG magic bytes" {
+    let b = png_bytes()
+    assert sniff_artwork_mime(b) == .Some(ArtworkMime.Png)
+}
+
+test "sniff_artwork_mime detects WebP magic bytes" {
+    let b = webp_bytes()
+    assert sniff_artwork_mime(b) == .Some(ArtworkMime.Webp)
+}
+
+test "sniff_artwork_mime rejects unknown and truncated input" {
+    let empty = std.bytes.Bytes.new()
+    assert sniff_artwork_mime(empty) is .None
+    let text = std.bytes.Bytes.new()
+    text.push_str("not an image")
+    assert sniff_artwork_mime(text) is .None
+    let short_jpeg = std.bytes.Bytes.new()
+    short_jpeg.push_byte(0xFF)
+    short_jpeg.push_byte(0xD8)
+    assert sniff_artwork_mime(short_jpeg) is .None
+    let riff_only = std.bytes.Bytes.new()
+    riff_only.push_byte(0x52)
+    riff_only.push_byte(0x49)
+    riff_only.push_byte(0x46)
+    riff_only.push_byte(0x46)
+    assert sniff_artwork_mime(riff_only) is .None
+}
+
+// --- Insert validation ---
+
+test "insert rejects empty key" {
+    let c = ArtworkCache.new()
+    let result = try c.insert("", 100, "image/png", sha_a(), 0, false)
+    assert result.is_err()
+    let .Some(e) = result.err() else { assert false }
+    assert e == ArtworkInsertError.EmptyKey
+}
+
+test "insert rejects invalid key with path traversal" {
+    let c = ArtworkCache.new()
+    let result = try c.insert("../etc/passwd", 100, "image/png", sha_a(), 0, false)
+    assert result.is_err()
+    let .Some(e) = result.err() else { assert false }
+    assert e == ArtworkInsertError.InvalidKey
+}
+
+test "insert rejects unsupported MIME type" {
+    let c = ArtworkCache.new()
+    let result = try c.insert(key_a(), 100, "image/gif", sha_a(), 0, false)
+    assert result.is_err()
+    let .Some(e) = result.err() else { assert false }
+    assert e == ArtworkInsertError.UnsupportedMime
+}
+
+test "insert rejects oversized single entry" {
+    let c = ArtworkCache.with_limits(1000, 10)
+    let result = try c.insert(key_a(), 1001, "image/png", sha_a(), 0, false)
+    assert result.is_err()
+    let .Some(e) = result.err() else { assert false }
+    assert e == ArtworkInsertError.Oversized
+    assert c.len() == 0
+    assert c.total_bytes() == 0
+}
+
+test "insert rejects invalid sha256 hex" {
+    let c = ArtworkCache.new()
+    let short_sha = repeat_char("a", ARTWORK_KEY_HEX_LEN - 1)
+    let result = try c.insert(key_a(), 100, "image/png", short_sha, 0, false)
+    assert result.is_err()
+    let .Some(e) = result.err() else { assert false }
+    assert e == ArtworkInsertError.InvalidSha256
+    let upper_sha = repeat_char("A", ARTWORK_KEY_HEX_LEN)
+    let result2 = try c.insert(key_a(), 100, "image/png", upper_sha, 0, false)
+    assert result2.is_err()
+}
+
+test "insert accepts entry at exactly max_bytes" {
+    let c = ArtworkCache.with_limits(1000, 10)
+    let evicted = c.insert(key_a(), 1000, "image/png", sha_a(), 0, false)?
+    assert evicted.len() == 0
+    assert c.len() == 1
+    assert c.total_bytes() == 1000
+}
+
+// --- Basic operations ---
+
+test "insert and get round-trip" {
+    let c = ArtworkCache.new()
+    let evicted = c.insert(key_a(), 500, "image/png", sha_a(), 1000, false)?
+    assert evicted.len() == 0
+    assert c.len() == 1
+    assert c.total_bytes() == 500
+    assert c.contains(key_a())
+    let .Some(entry) = c.get(key_a(), 2000) else { assert false }
+    assert entry.key == key_a()
+    assert entry.byte_size == 500
+    assert entry.mime == ArtworkMime.Png
+    assert entry.sha256_hex == sha_a()
+    assert entry.pinned == false
+    assert entry.last_used_ms == 2000
+}
+
+test "get returns None for missing key" {
+    let c = ArtworkCache.new()
+    assert c.get(key_a(), 0) is .None
+}
+
+test "len, is_empty, total_bytes track state" {
+    let c = ArtworkCache.new()
+    assert c.len() == 0
+    assert c.is_empty()
+    assert c.total_bytes() == 0
+    let _ = c.insert(key_a(), 300, "image/jpeg", sha_a(), 0, false)?
+    let _ = c.insert(key_b(), 200, "image/webp", sha_b(), 0, false)?
+    assert c.len() == 2
+    assert !c.is_empty()
+    assert c.total_bytes() == 500
+}
+
+test "remove drops entry and updates total_bytes" {
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 0, false)?
+    let _ = c.insert(key_b(), 200, "image/png", sha_b(), 0, false)?
+    assert c.remove(key_a())
+    assert c.len() == 1
+    assert c.total_bytes() == 200
+    assert !c.contains(key_a())
+    assert !c.remove(key_a())
+    assert !c.remove(key_c())
+}
+
+// --- LRU eviction order ---
+
+test "byte budget evicts oldest unpinned entry first" {
+    let c = ArtworkCache.with_limits(1000, 100)
+    let _ = c.insert(key_a(), 400, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 400, "image/png", sha_b(), 2, false)?
+    assert c.total_bytes() == 800
+    let evicted = c.insert(key_c(), 400, "image/png", sha_a(), 3, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_a()
+    assert c.len() == 2
+    assert c.total_bytes() == 800
+    assert !c.contains(key_a())
+    assert c.contains(key_b())
+    assert c.contains(key_c())
+}
+
+test "entry count budget evicts oldest unpinned entry first" {
+    let c = ArtworkCache.with_limits(100000, 2)
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 100, "image/png", sha_b(), 2, false)?
+    assert c.len() == 2
+    let evicted = c.insert(key_c(), 100, "image/png", sha_a(), 3, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_a()
+    assert c.len() == 2
+    assert c.contains(key_b())
+    assert c.contains(key_c())
+}
+
+test "promote-on-get protects entry from eviction" {
+    let c = ArtworkCache.with_limits(1000, 100)
+    let _ = c.insert(key_a(), 400, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 400, "image/png", sha_b(), 2, false)?
+    let .Some(_) = c.get(key_a(), 3) else { assert false }
+    let evicted = c.insert(key_c(), 400, "image/png", sha_a(), 4, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_b()
+    assert c.contains(key_a())
+    assert c.contains(key_c())
+    assert !c.contains(key_b())
+}
+
+test "overwrite existing key updates in place and promotes to MRU" {
+    let c = ArtworkCache.with_limits(2000, 100)
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 300, "image/png", sha_b(), 2, false)?
+    let _ = c.insert(key_c(), 300, "image/png", sha_a(), 3, false)?
+    assert c.total_bytes() == 900
+    let evicted = c.insert(key_a(), 500, "image/jpeg", sha_b(), 4, true)?
+    assert evicted.len() == 0
+    assert c.len() == 3
+    assert c.total_bytes() == 1100
+    let .Some(entry) = c.get(key_a(), 5) else { assert false }
+    assert entry.byte_size == 500
+    assert entry.mime == ArtworkMime.Jpeg
+    assert entry.pinned == true
+}
+
+test "overwrite frees old bytes before adding new ones" {
+    let c = ArtworkCache.with_limits(1000, 100)
+    let _ = c.insert(key_a(), 600, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 400, "image/png", sha_b(), 2, false)?
+    assert c.total_bytes() == 1000
+    let evicted = c.insert(key_a(), 700, "image/png", sha_a(), 3, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_b()
+    assert c.len() == 1
+    assert c.total_bytes() == 700
+    assert c.contains(key_a())
+}
+
+// --- Pinned entry protection ---
+
+test "pinned entries are never evicted even over budget" {
+    let c = ArtworkCache.with_limits(500, 100)
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 1, true)?
+    let _ = c.insert(key_b(), 300, "image/png", sha_b(), 2, false)?
+    assert c.total_bytes() == 600
+    let evicted = c.insert(key_c(), 300, "image/png", sha_a(), 3, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_b()
+    assert c.contains(key_a())
+    assert c.contains(key_c())
+    assert c.total_bytes() == 600
+    let evicted2 = c.insert(key_d(), 300, "image/png", sha_b(), 4, false)?
+    assert evicted2.len() == 1
+    assert evicted2[0] == key_c()
+    assert c.contains(key_a())
+    assert c.contains(key_d())
+}
+
+test "pinned entries survive prune when over budget" {
+    let c = ArtworkCache.with_limits(500, 100)
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 1, false)?
+    assert c.pin(key_a())
+    let _ = c.insert(key_b(), 300, "image/png", sha_b(), 2, false)?
+    assert c.total_bytes() == 600
+    assert c.pin(key_b())
+    let evicted = c.prune()
+    assert evicted.len() == 0
+    assert c.len() == 2
+    assert c.total_bytes() == 600
+}
+
+test "pin and unpin toggle eviction protection" {
+    let c = ArtworkCache.with_limits(700, 100)
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 300, "image/png", sha_b(), 2, false)?
+    assert c.pin(key_a())
+    let evicted = c.insert(key_c(), 300, "image/png", sha_a(), 3, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_b()
+    assert c.contains(key_a())
+    assert c.unpin(key_a())
+    let evicted2 = c.insert(key_d(), 300, "image/png", sha_b(), 4, false)?
+    assert evicted2.len() == 1
+    assert evicted2[0] == key_a()
+    assert !c.pin(key_e())
+    assert !c.unpin(key_e())
+}
+
+test "clear_unpinned removes only unpinned entries" {
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, true)?
+    let _ = c.insert(key_b(), 200, "image/png", sha_b(), 2, false)?
+    let _ = c.insert(key_c(), 300, "image/png", sha_a(), 3, true)?
+    let _ = c.insert(key_d(), 400, "image/png", sha_b(), 4, false)?
+    let removed = c.clear_unpinned()
+    assert removed.len() == 2
+    assert removed[0] == key_b()
+    assert removed[1] == key_d()
+    assert c.len() == 2
+    assert c.contains(key_a())
+    assert c.contains(key_c())
+    assert c.total_bytes() == 400
+}
+
+// --- Prune ---
+
+test "prune evicts down to budget without protect key" {
+    let c = ArtworkCache.with_limits(500, 100)
+    let _ = c.insert(key_a(), 300, "image/png", sha_a(), 1, false)?
+    assert c.pin(key_a())
+    let _ = c.insert(key_b(), 300, "image/png", sha_b(), 2, false)?
+    assert c.total_bytes() == 600
+    assert c.unpin(key_a())
+    let evicted = c.prune()
+    assert evicted.len() == 1
+    assert evicted[0] == key_a()
+    assert c.total_bytes() == 300
+    assert c.len() == 1
+    assert c.contains(key_b())
+}
+
+test "prune on empty cache returns empty list" {
+    let c = ArtworkCache.new()
+    let evicted = c.prune()
+    assert evicted.len() == 0
+}
+
+// --- JSON round-trip ---
+
+test "JSON round-trip preserves entries, order, and limits" {
+    let c = ArtworkCache.with_limits(5000, 10)
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1000, false)?
+    let _ = c.insert(key_b(), 200, "image/jpeg", sha_b(), 2000, true)?
+    let _ = c.insert(embedded_key(), 300, "image/webp", sha_a(), 3000, false)?
+    let data = c.encode()
+    let restored = ArtworkCache.decode(data)?
+    assert restored.encode() == data
+    assert restored.len() == 3
+    assert restored.total_bytes() == 600
+    assert restored.max_bytes() == 5000
+    assert restored.max_entries() == 10
+    assert restored.contains(key_a())
+    assert restored.contains(key_b())
+    assert restored.contains(embedded_key())
+    let .Some(ea) = restored.get(key_a(), 0) else { assert false }
+    assert ea.byte_size == 100
+    assert ea.mime == ArtworkMime.Png
+    assert ea.pinned == false
+    let .Some(eb) = restored.get(key_b(), 0) else { assert false }
+    assert eb.byte_size == 200
+    assert eb.mime == ArtworkMime.Jpeg
+    assert eb.pinned == true
+}
+
+test "JSON round-trip preserves LRU order" {
+    let c = ArtworkCache.with_limits(350, 100)
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 100, "image/png", sha_b(), 2, false)?
+    let _ = c.insert(key_c(), 100, "image/png", sha_a(), 3, false)?
+    let .Some(_) = c.get(key_a(), 4) else { assert false }
+    let data = c.encode()
+    let restored = ArtworkCache.decode(data)?
+    let evicted = restored.insert(key_d(), 100, "image/png", sha_b(), 5, false)?
+    assert evicted.len() == 1
+    assert evicted[0] == key_b()
+}
+
+test "JSON round-trip preserves empty cache" {
+    let c = ArtworkCache.with_limits(1234, 5)
+    let data = c.encode()
+    let restored = ArtworkCache.decode(data)?
+    assert restored.len() == 0
+    assert restored.total_bytes() == 0
+    assert restored.max_bytes() == 1234
+    assert restored.max_entries() == 5
+    assert restored.encode() == data
+}
+
+test "JSON round-trip is deterministic" {
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, false)?
+    let _ = c.insert(key_b(), 200, "image/jpeg", sha_b(), 2, true)?
+    let a = c.encode()
+    let b = c.encode()
+    assert a == b
+}
+
+// --- JSON decode rejection ---
+
+test "decoder rejects malformed JSON" {
+    for bad in ["", "not json", "{}", "[]", "null", "42"] {
+        assert (try ArtworkCache.decode(bad)).is_err()
+    }
+}
+
+test "decoder rejects unsupported version" {
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, false)?
+    let data = c.encode()
+    let bad = data.replace("\"version\":1", "\"version\":2")
+    assert bad != data
+    assert (try ArtworkCache.decode(bad)).is_err()
+    let bad0 = data.replace("\"version\":1", "\"version\":0")
+    assert (try ArtworkCache.decode(bad0)).is_err()
+}
+
+test "artwork decoder rejects unknown and missing fields" {
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 1, false)?
+    let data = c.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        "{\"version\":1}",
+        "{\"version\":1,\"max_bytes\":100}",
+        "{\"max_bytes\":100,\"max_entries\":10,\"entries\":[]}"
+    ] {
+        assert (try ArtworkCache.decode(bad)).is_err()
+    }
+}
+
+test "decoder rejects zero limits" {
+    assert (try ArtworkCache.decode("{\"version\":1,\"max_bytes\":0,\"max_entries\":10,\"entries\":[]}")).is_err()
+    assert (try ArtworkCache.decode("{\"version\":1,\"max_bytes\":100,\"max_entries\":0,\"entries\":[]}")).is_err()
+}
+
+test "decoder rejects invalid entry keys" {
+    let hex64 = repeat_char("a", 64)
+    let bad_key = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"../evil\",\"byte_size\":100,\"mime\":\"image/png\",\"sha256_hex\":\"${hex64}\",\"pinned\":false,\"last_used_ms\":0}]}"
+    assert (try ArtworkCache.decode(bad_key)).is_err()
+    let empty_key = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"\",\"byte_size\":100,\"mime\":\"image/png\",\"sha256_hex\":\"${hex64}\",\"pinned\":false,\"last_used_ms\":0}]}"
+    assert (try ArtworkCache.decode(empty_key)).is_err()
+}
+
+test "decoder rejects unsupported MIME in entries" {
+    let key_hex = repeat_char("a", 64)
+    let sha_hex = repeat_char("b", 64)
+    let bad_mime = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"${key_hex}\",\"byte_size\":100,\"mime\":\"image/gif\",\"sha256_hex\":\"${sha_hex}\",\"pinned\":false,\"last_used_ms\":0}]}"
+    assert (try ArtworkCache.decode(bad_mime)).is_err()
+}
+
+test "decoder rejects invalid sha256 in entries" {
+    let key_hex = repeat_char("a", 64)
+    let short_sha = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"${key_hex}\",\"byte_size\":100,\"mime\":\"image/png\",\"sha256_hex\":\"abc\",\"pinned\":false,\"last_used_ms\":0}]}"
+    assert (try ArtworkCache.decode(short_sha)).is_err()
+    let upper_hex = repeat_char("A", 64)
+    let upper_sha = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"${key_hex}\",\"byte_size\":100,\"mime\":\"image/png\",\"sha256_hex\":\"${upper_hex}\",\"pinned\":false,\"last_used_ms\":0}]}"
+    assert (try ArtworkCache.decode(upper_sha)).is_err()
+}
+
+test "decoder rejects duplicate keys" {
+    let k = repeat_char("a", 64)
+    let sha = repeat_char("b", 64)
+    let dup = "{\"version\":1,\"max_bytes\":1000,\"max_entries\":10,\"entries\":[{\"key\":\"${k}\",\"byte_size\":100,\"mime\":\"image/png\",\"sha256_hex\":\"${sha}\",\"pinned\":false,\"last_used_ms\":0},{\"key\":\"${k}\",\"byte_size\":200,\"mime\":\"image/jpeg\",\"sha256_hex\":\"${sha}\",\"pinned\":false,\"last_used_ms\":1}]}"
+    assert (try ArtworkCache.decode(dup)).is_err()
+}
+
+// --- Default limits match references ---
+
+test "default limits match Rust and Flutter references" {
+    let c = ArtworkCache.new()
+    assert c.max_bytes() == DEFAULT_MAX_ARTWORK_BYTES
+    assert c.max_entries() == DEFAULT_MAX_ARTWORK_ENTRIES
+    assert DEFAULT_MAX_ARTWORK_BYTES == 5242880
+    assert DEFAULT_MAX_ARTWORK_ENTRIES == 96
+    assert MAX_EMBEDDED_ART_BYTES == 4194304
+}
+
+test "with_limits clamps zero values to one" {
+    let c = ArtworkCache.with_limits(0, 0)
+    assert c.max_bytes() == 1
+    assert c.max_entries() == 1
+}
+
+// --- Independence from other domain state ---
+
+test "artwork cache stays independent of other domain state" {
+    let lib = Library.new()
+    let song: Item = .Track(Recording { id: 1 })
+    assert lib.save(song)
+    let c = ArtworkCache.new()
+    let _ = c.insert(key_a(), 100, "image/png", sha_a(), 0, false)?
+    c.remove(key_a())
+    assert lib.items().len() == 1
+    assert c.len() == 0
+}
