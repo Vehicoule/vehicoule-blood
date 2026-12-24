@@ -7,6 +7,8 @@ pub enum ReplyRefusal {
     StaleLoad
     StaleRequest
     MissingPlaylist
+    MissingOccurrence
+    InvalidName
 }
 
 @derive(Copy, Eq)
@@ -232,6 +234,8 @@ priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
         .StaleLoad => "stale_load"
         .StaleRequest => "stale_request"
         .MissingPlaylist => "missing_playlist"
+        .MissingOccurrence => "missing_occurrence"
+        .InvalidName => "invalid_name"
     }
 }
 
@@ -642,3 +646,617 @@ pub fn wire_saved_page(id: u64, session: u64, revision: u64, total: u64, has_mor
         }
     })
 }
+
+priv fn reply_optional_load(target: Option<WireLoad>) -> Option<ReplyLoad> {
+    match target {
+        .Some(entry) => .Some(reply_load(entry.session, entry.serial))
+        .None => .None
+    }
+}
+
+priv fn reply_repeat_mode(mode: vehicoule.Repeat) -> str {
+    match mode {
+        .Off => "off"
+        .All => "all"
+        .One => "one"
+    }
+}
+
+/// One playlist summary row carried by a playlist.list reply.
+@derive(Eq)
+pub struct WirePlaylistSummary {
+    pub id: u64
+    pub name: str
+    pub revision: u64
+    pub count: u64
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistSummary {
+    id: str
+    name: str
+    revision: str
+    count: str
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistListValue {
+    playlists: Vec<ReplyPlaylistSummary>
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistListResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyPlaylistListValue
+}
+
+/// Encode a playlist.list reply. Read-only: null change and no event.
+pub fn wire_playlist_list(id: u64, session: u64, playlists: [WirePlaylistSummary]) -> str {
+    let items: Vec<ReplyPlaylistSummary> = Vec.new()
+    for row in playlists {
+        items.push(ReplyPlaylistSummary {
+            id: reply_u64(row.id),
+            name: row.name.clone(),
+            revision: reply_u64(row.revision),
+            count: reply_u64(row.count)
+        })
+    }
+    std.json.encode(ReplyPlaylistListResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyPlaylistListValue { playlists: move items }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistPageValue {
+    rows: Vec<ReplyQueueEntry>
+    total: str
+    has_more: bool
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistPageResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyPlaylistPageValue
+}
+
+/// Encode a playlist.page reply preserving duplicate occurrence identities.
+pub fn wire_playlist_page(id: u64, session: u64, rows: [OccurrenceRow], total: u64, has_more: bool) -> str {
+    let wire_rows: Vec<ReplyQueueEntry> = Vec.new()
+    for row in rows {
+        wire_rows.push(ReplyQueueEntry {
+            entry: reply_load(session, row.entry.key()),
+            track_id: reply_u64(row.track.id)
+        })
+    }
+    std.json.encode(ReplyPlaylistPageResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyPlaylistPageValue {
+            rows: move wire_rows,
+            total: reply_u64(total),
+            has_more
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistNamedChange {
+    kind: str
+    playlist: str
+    name: str
+    revision: str
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistNamedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPlaylistNamedChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistNamedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPlaylistNamedChange
+}
+
+priv fn reply_playlist_named_change(kind: str, playlist: u64, name: str, revision: u64) -> ReplyPlaylistNamedChange {
+    ReplyPlaylistNamedChange {
+        kind: kind.clone(),
+        playlist: reply_u64(playlist),
+        name: name.clone(),
+        revision: reply_u64(revision)
+    }
+}
+
+/// Encode a playlist.create result carrying the new playlist ID and revision.
+pub fn wire_playlist_created(id: u64, session: u64, playlist: u64, name: str, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistNamedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playlist_named_change("playlist_created", playlist, name, revision)
+    })
+}
+
+/// Encode a playlist.create event.
+pub fn wire_playlist_created_event(session: u64, seq: u64, playlist: u64, name: str, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistNamedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playlist_named_change("playlist_created", playlist, name, revision)
+    })
+}
+
+/// Encode a playlist.rename result carrying the updated name and revision.
+pub fn wire_playlist_renamed(id: u64, session: u64, playlist: u64, name: str, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistNamedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playlist_named_change("playlist_renamed", playlist, name, revision)
+    })
+}
+
+/// Encode a playlist.rename event.
+pub fn wire_playlist_renamed_event(session: u64, seq: u64, playlist: u64, name: str, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistNamedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playlist_named_change("playlist_renamed", playlist, name, revision)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistAddedChange {
+    kind: str
+    playlist: str
+    entry: ReplyLoad
+    track_id: str
+    revision: str
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistAddedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPlaylistAddedChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistAddedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPlaylistAddedChange
+}
+
+priv fn reply_playlist_added_change(playlist: u64, entry_session: u64, entry_serial: u64, track_id: u64, revision: u64) -> ReplyPlaylistAddedChange {
+    ReplyPlaylistAddedChange {
+        kind: "playlist_added",
+        playlist: reply_u64(playlist),
+        entry: reply_load(entry_session, entry_serial),
+        track_id: reply_u64(track_id),
+        revision: reply_u64(revision)
+    }
+}
+
+/// Encode a playlist.add result carrying the newly minted occurrence and revision.
+pub fn wire_playlist_added(id: u64, session: u64, playlist: u64, entry_session: u64, entry_serial: u64, track_id: u64, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistAddedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playlist_added_change(playlist, entry_session, entry_serial, track_id, revision)
+    })
+}
+
+/// Encode a playlist.add event.
+pub fn wire_playlist_added_event(session: u64, seq: u64, playlist: u64, entry_session: u64, entry_serial: u64, track_id: u64, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistAddedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playlist_added_change(playlist, entry_session, entry_serial, track_id, revision)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistRemovedChange {
+    kind: str
+    playlist: str
+    entry: ReplyLoad
+    revision: str
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistRemovedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPlaylistRemovedChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistRemovedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPlaylistRemovedChange
+}
+
+priv fn reply_playlist_removed_change(playlist: u64, entry_session: u64, entry_serial: u64, revision: u64) -> ReplyPlaylistRemovedChange {
+    ReplyPlaylistRemovedChange {
+        kind: "playlist_removed",
+        playlist: reply_u64(playlist),
+        entry: reply_load(entry_session, entry_serial),
+        revision: reply_u64(revision)
+    }
+}
+
+/// Encode a playlist.remove result carrying the removed occurrence and revision.
+pub fn wire_playlist_removed(id: u64, session: u64, playlist: u64, entry_session: u64, entry_serial: u64, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistRemovedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playlist_removed_change(playlist, entry_session, entry_serial, revision)
+    })
+}
+
+/// Encode a playlist.remove event.
+pub fn wire_playlist_removed_event(session: u64, seq: u64, playlist: u64, entry_session: u64, entry_serial: u64, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistRemovedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playlist_removed_change(playlist, entry_session, entry_serial, revision)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistMovedChange {
+    kind: str
+    playlist: str
+    entry: ReplyLoad
+    before: Option<ReplyLoad>
+    revision: str
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistMovedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyPlaylistMovedChange
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistMovedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyPlaylistMovedChange
+}
+
+priv fn reply_playlist_moved_change(playlist: u64, entry: WireLoad, before: Option<WireLoad>, revision: u64) -> ReplyPlaylistMovedChange {
+    ReplyPlaylistMovedChange {
+        kind: "playlist_moved",
+        playlist: reply_u64(playlist),
+        entry: reply_load(entry.session, entry.serial),
+        before: reply_optional_load(before),
+        revision: reply_u64(revision)
+    }
+}
+
+/// Encode a playlist.move result carrying the moved occurrence, anchor and revision.
+pub fn wire_playlist_moved(id: u64, session: u64, playlist: u64, entry: WireLoad, before: Option<WireLoad>, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistMovedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_playlist_moved_change(playlist, entry, before, revision)
+    })
+}
+
+/// Encode a playlist.move event.
+pub fn wire_playlist_moved_event(session: u64, seq: u64, playlist: u64, entry: WireLoad, before: Option<WireLoad>, revision: u64) -> str {
+    std.json.encode(ReplyPlaylistMovedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_playlist_moved_change(playlist, entry, before, revision)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyQueueMovedChange {
+    kind: str
+    entry: ReplyLoad
+    before: Option<ReplyLoad>
+}
+
+@derive(std.Json)
+priv struct ReplyQueueMovedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyQueueMovedChange
+}
+
+@derive(std.Json)
+priv struct ReplyQueueMovedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyQueueMovedChange
+}
+
+priv fn reply_queue_moved_change(entry: WireLoad, before: Option<WireLoad>) -> ReplyQueueMovedChange {
+    ReplyQueueMovedChange {
+        kind: "queue_moved",
+        entry: reply_load(entry.session, entry.serial),
+        before: reply_optional_load(before)
+    }
+}
+
+/// Encode a queue.move result carrying the moved occurrence and anchor.
+pub fn wire_queue_moved(id: u64, session: u64, entry: WireLoad, before: Option<WireLoad>) -> str {
+    std.json.encode(ReplyQueueMovedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_queue_moved_change(entry, before)
+    })
+}
+
+/// Encode a queue.move event.
+pub fn wire_queue_moved_event(session: u64, seq: u64, entry: WireLoad, before: Option<WireLoad>) -> str {
+    std.json.encode(ReplyQueueMovedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_queue_moved_change(entry, before)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyQueueModeChange {
+    kind: str
+    shuffle: bool
+    repeat: str
+}
+
+@derive(std.Json)
+priv struct ReplyQueueModeResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyQueueModeChange
+}
+
+@derive(std.Json)
+priv struct ReplyQueueModeEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyQueueModeChange
+}
+
+priv fn reply_queue_mode_change(shuffle: bool, repeat: vehicoule.Repeat) -> ReplyQueueModeChange {
+    ReplyQueueModeChange {
+        kind: "queue_mode",
+        shuffle,
+        repeat: reply_repeat_mode(repeat)
+    }
+}
+
+/// Encode a queue.mode result carrying the effective shuffle and repeat modes.
+pub fn wire_queue_mode(id: u64, session: u64, shuffle: bool, repeat: vehicoule.Repeat) -> str {
+    std.json.encode(ReplyQueueModeResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_queue_mode_change(shuffle, repeat)
+    })
+}
+
+/// Encode a queue.mode event.
+pub fn wire_queue_mode_event(session: u64, seq: u64, shuffle: bool, repeat: vehicoule.Repeat) -> str {
+    std.json.encode(ReplyQueueModeEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_queue_mode_change(shuffle, repeat)
+    })
+}
+
+/// One bookmark row carried by a bookmark.list reply.
+@derive(Eq)
+pub struct WireBookmarkRow {
+    pub id: u64
+    pub name: str
+    pub edition: u64
+    pub location: WireBookmarkLocation
+}
+
+@derive(std.Json)
+priv struct ReplyBookmark {
+    id: str
+    name: str
+    edition: str
+    kind: str
+    @std.Json(omit_empty)
+    section: Option<str>
+    @std.Json(omit_empty)
+    offset: Option<str>
+    @std.Json(omit_empty)
+    page: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkListValue {
+    bookmarks: Vec<ReplyBookmark>
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkListResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyBookmarkListValue
+}
+
+/// Encode a bookmark.list reply. Read-only: null change and no event.
+pub fn wire_bookmark_list(id: u64, session: u64, bookmarks: [WireBookmarkRow]) -> str {
+    let wire_bookmarks: Vec<ReplyBookmark> = Vec.new()
+    for row in bookmarks {
+        let entry: ReplyBookmark = match row.location {
+            .Passage { section, offset } => ReplyBookmark {
+                id: reply_u64(row.id),
+                name: row.name.clone(),
+                edition: reply_u64(row.edition),
+                kind: "passage",
+                section: .Some(reply_u64(section)),
+                offset: .Some(reply_u64(offset)),
+                page: .None
+            }
+            .Page { page } => ReplyBookmark {
+                id: reply_u64(row.id),
+                name: row.name.clone(),
+                edition: reply_u64(row.edition),
+                kind: "page",
+                section: .None,
+                offset: .None,
+                page: .Some(reply_u64(page))
+            }
+        }
+        wire_bookmarks.push(move entry)
+    }
+    std.json.encode(ReplyBookmarkListResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyBookmarkListValue { bookmarks: move wire_bookmarks }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkAddedChange {
+    kind: str
+    id: str
+    name: str
+    edition: str
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkAddedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyBookmarkAddedChange
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkAddedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyBookmarkAddedChange
+}
+
+priv fn reply_bookmark_added_change(bookmark_id: u64, name: str, edition: u64) -> ReplyBookmarkAddedChange {
+    ReplyBookmarkAddedChange {
+        kind: "bookmark_added",
+        id: reply_u64(bookmark_id),
+        name: name.clone(),
+        edition: reply_u64(edition)
+    }
+}
+
+/// Encode a bookmark.add result.
+pub fn wire_bookmark_added(id: u64, session: u64, bookmark_id: u64, name: str, edition: u64) -> str {
+    std.json.encode(ReplyBookmarkAddedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_bookmark_added_change(bookmark_id, name, edition)
+    })
+}
+
+/// Encode a bookmark.add event.
+pub fn wire_bookmark_added_event(session: u64, seq: u64, bookmark_id: u64, name: str, edition: u64) -> str {
+    std.json.encode(ReplyBookmarkAddedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_bookmark_added_change(bookmark_id, name, edition)
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkRemovedChange {
+    kind: str
+    id: str
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkRemovedResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplyBookmarkRemovedChange
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkRemovedEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyBookmarkRemovedChange
+}
+
+priv fn reply_bookmark_removed_change(bookmark_id: u64) -> ReplyBookmarkRemovedChange {
+    ReplyBookmarkRemovedChange {
+        kind: "bookmark_removed",
+        id: reply_u64(bookmark_id)
+    }
+}
+
+/// Encode a bookmark.remove result.
+pub fn wire_bookmark_removed(id: u64, session: u64, bookmark_id: u64) -> str {
+    std.json.encode(ReplyBookmarkRemovedResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_bookmark_removed_change(bookmark_id)
+    })
+}
+
+/// Encode a bookmark.remove event.
+pub fn wire_bookmark_removed_event(session: u64, seq: u64, bookmark_id: u64) -> str {
+    std.json.encode(ReplyBookmarkRemovedEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_bookmark_removed_change(bookmark_id)
+    })
+}
+

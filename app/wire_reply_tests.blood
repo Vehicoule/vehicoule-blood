@@ -146,3 +146,78 @@ test "saved page reply matches API v1 with revision totals and favorite rows" {
     let more = wire_saved_page(std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, true, empty.view_of())
     assert more.contains("\"revision\":\"18446744073709551615\",\"total\":\"18446744073709551615\",\"has_more\":true,\"rows\":[]")
 }
+
+test "new refusal codes match missing_occurrence and invalid_name" {
+    assert wire_refused(12, 6, .MissingOccurrence) == "{\"v\":1,\"kind\":\"result\",\"id\":\"12\",\"session\":\"6\",\"status\":\"refused\",\"refusal\":\"missing_occurrence\"}"
+    assert wire_refused(13, 6, .InvalidName) == "{\"v\":1,\"kind\":\"result\",\"id\":\"13\",\"session\":\"6\",\"status\":\"refused\",\"refusal\":\"invalid_name\"}"
+}
+
+test "playlist list and page replies match API v1 with canonical u64 strings" {
+    let empty: Vec<WirePlaylistSummary> = []
+    assert wire_playlist_list(7, 6, empty.view_of()) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"playlists\":[]}}"
+
+    let summaries: Vec<WirePlaylistSummary> = [
+        WirePlaylistSummary { id: 1, name: "Road \"Mix\"", revision: 4, count: 2 },
+        WirePlaylistSummary { id: std.u64.MAX, name: "Max", revision: 0, count: 0 }
+    ]
+    assert wire_playlist_list(8, 6, summaries.view_of()) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"playlists\":[{\"id\":\"1\",\"name\":\"Road \\\"Mix\\\"\",\"revision\":\"4\",\"count\":\"2\"},{\"id\":\"18446744073709551615\",\"name\":\"Max\",\"revision\":\"0\",\"count\":\"0\"}]}}"
+
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = model.create_playlist(p, "Dup")
+    assert model.append_track(p, vehicoule.Recording { id: 42 }) == .Success
+    assert model.append_track(p, vehicoule.Recording { id: 42 }) == .Success
+    let .Some(tracks) = model.tracks(p) else { assert false; return }
+    let rows: Vec<OccurrenceRow> = [
+        OccurrenceRow { entry: tracks[0].entry, track: tracks[0].track },
+        OccurrenceRow { entry: tracks[1].entry, track: tracks[1].track }
+    ]
+    assert wire_playlist_page(9, 6, rows.view_of(), 2, false) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"42\"}],\"total\":\"2\",\"has_more\":false}}"
+}
+
+test "playlist mutation results and events match API v1" {
+    assert wire_playlist_created(7, 6, 1, "Mix", 1) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playlist_created\",\"playlist\":\"1\",\"name\":\"Mix\",\"revision\":\"1\"}}"
+    assert wire_playlist_created_event(6, 1, 1, "Mix", 1) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"playlist_created\",\"playlist\":\"1\",\"name\":\"Mix\",\"revision\":\"1\"}}"
+
+    assert wire_playlist_renamed(8, 6, 1, "Night", 2) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playlist_renamed\",\"playlist\":\"1\",\"name\":\"Night\",\"revision\":\"2\"}}"
+    assert wire_playlist_renamed_event(6, 2, 1, "Night", 2) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"playlist_renamed\",\"playlist\":\"1\",\"name\":\"Night\",\"revision\":\"2\"}}"
+
+    assert wire_playlist_added(9, 6, 1, 6, 1, 42, 3) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playlist_added\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"revision\":\"3\"}}"
+    assert wire_playlist_added_event(6, 3, 1, 6, 1, 42, 3) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"3\",\"change\":{\"kind\":\"playlist_added\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"revision\":\"3\"}}"
+
+    assert wire_playlist_removed(10, 6, 1, 6, 1, 4) == "{\"v\":1,\"kind\":\"result\",\"id\":\"10\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playlist_removed\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"4\"}}"
+    assert wire_playlist_removed_event(6, 4, 1, 6, 1, 4) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"4\",\"change\":{\"kind\":\"playlist_removed\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"4\"}}"
+
+    let a = WireLoad { session: 6, serial: 2 }
+    let b = WireLoad { session: 6, serial: 1 }
+    assert wire_playlist_moved(11, 6, 1, a, .Some(b), 5) == "{\"v\":1,\"kind\":\"result\",\"id\":\"11\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"playlist_moved\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"5\"}}"
+    assert wire_playlist_moved_event(6, 5, 1, a, .None, 6) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"5\",\"change\":{\"kind\":\"playlist_moved\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"before\":null,\"revision\":\"6\"}}"
+}
+
+test "queue move and mode results and events match API v1" {
+    let a = WireLoad { session: 6, serial: 3 }
+    let b = WireLoad { session: 6, serial: 1 }
+    assert wire_queue_moved(7, 6, a, .Some(b)) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"queue_moved\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"}}}"
+    assert wire_queue_moved_event(6, 1, a, .None) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"queue_moved\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":null}}"
+
+    assert wire_queue_mode(8, 6, true, .All) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"queue_mode\",\"shuffle\":true,\"repeat\":\"all\"}}"
+    assert wire_queue_mode_event(6, 2, false, .One) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"queue_mode\",\"shuffle\":false,\"repeat\":\"one\"}}"
+    assert wire_queue_mode(9, 6, false, .Off).contains("\"repeat\":\"off\"")
+}
+
+test "bookmark list added and removed replies and events match API v1" {
+    let empty: Vec<WireBookmarkRow> = []
+    assert wire_bookmark_list(7, 6, empty.view_of()) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"bookmarks\":[]}}"
+
+    let rows: Vec<WireBookmarkRow> = [
+        WireBookmarkRow { id: 1, name: "Intro", edition: 7, location: .Passage { section: 2, offset: 14 } },
+        WireBookmarkRow { id: 2, name: "Cover", edition: 7, location: .Page { page: 0 } }
+    ]
+    assert wire_bookmark_list(8, 6, rows.view_of()) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"bookmarks\":[{\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\",\"kind\":\"passage\",\"section\":\"2\",\"offset\":\"14\"},{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"0\"}]}}"
+
+    assert wire_bookmark_added(9, 6, 1, "Intro", 7) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"bookmark_added\",\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\"}}"
+    assert wire_bookmark_added_event(6, 1, 1, "Intro", 7) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"bookmark_added\",\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\"}}"
+    assert wire_bookmark_removed(10, 6, 1) == "{\"v\":1,\"kind\":\"result\",\"id\":\"10\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"bookmark_removed\",\"id\":\"1\"}}"
+    assert wire_bookmark_removed_event(6, 2, 1) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"bookmark_removed\",\"id\":\"1\"}}"
+}
+

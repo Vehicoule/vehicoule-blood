@@ -300,3 +300,203 @@ test "wire command requires a client and a known op for queue and saved_page" {
     assert wire_error(wire_queue_list_cmd().replace("\"op\":\"queue.list\"", "\"op\":\"queue.clear\""), WireDecodeError.UnknownOp)
     assert wire_error(wire_saved_page_cmd().replace("\"op\":\"library.saved_page\"", "\"op\":\"library.saved\""), WireDecodeError.UnknownOp)
 }
+
+priv fn wire_cmd_with(op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+test "wire command decodes playlist operations with strict typed args" {
+    let list = WireCommand.decode(wire_cmd_with("playlist.list", "{}"))?
+    assert list.client == .Some(WireClient { session: 6, generation: 3 })
+    assert list.op == .PlaylistList
+
+    let page = WireCommand.decode(wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"2\",\"start\":\"0\",\"limit\":\"25\"}"))?
+    let .PlaylistPage { args: page_args } = page.op else { fail NotFound {} }
+    assert page_args == WirePlaylistPage { playlist: 1, revision: 2, start: 0, limit: 25 }
+
+    let create = WireCommand.decode(wire_cmd_with("playlist.create", "{\"name\":\"Road Trip\"}"))?
+    let .PlaylistCreate { args: create_args } = create.op else { fail NotFound {} }
+    assert create_args.name == "Road Trip"
+
+    let rename = WireCommand.decode(wire_cmd_with("playlist.rename", "{\"playlist\":\"1\",\"name\":\"Night Drive\",\"revision\":\"3\"}"))?
+    let .PlaylistRename { args: rename_args } = rename.op else { fail NotFound {} }
+    assert rename_args.playlist == 1 && rename_args.name == "Night Drive" && rename_args.revision == 3
+
+    let add = WireCommand.decode(wire_cmd_with("playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"4\"}"))?
+    let .PlaylistAdd { args: add_args } = add.op else { fail NotFound {} }
+    assert add_args == WirePlaylistAdd { playlist: 1, track_id: 42, revision: 4 }
+
+    let remove = WireCommand.decode(wire_cmd_with("playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"5\"},\"revision\":\"5\"}"))?
+    let .PlaylistRemove { args: remove_args } = remove.op else { fail NotFound {} }
+    assert remove_args == WirePlaylistRemove { playlist: 1, entry: WireLoad { session: 6, serial: 5 }, revision: 5 }
+
+    // playlist.move: before present, omitted, and explicit null.
+    let mv = WireCommand.decode(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"5\"},\"before\":{\"session\":\"6\",\"serial\":\"2\"},\"revision\":\"6\"}"))?
+    let .PlaylistMove { args: mv_args } = mv.op else { fail NotFound {} }
+    assert mv_args == WirePlaylistMove {
+        playlist: 1,
+        entry: WireLoad { session: 6, serial: 5 },
+        before: .Some(WireLoad { session: 6, serial: 2 }),
+        revision: 6
+    }
+
+    let mv_omitted = WireCommand.decode(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"5\"},\"revision\":\"6\"}"))?
+    let .PlaylistMove { args: mv_omitted_args } = mv_omitted.op else { fail NotFound {} }
+    assert mv_omitted_args.before.is_none()
+
+    let mv_null = WireCommand.decode(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"5\"},\"before\":null,\"revision\":\"6\"}"))?
+    let .PlaylistMove { args: mv_null_args } = mv_null.op else { fail NotFound {} }
+    assert mv_null_args.before.is_none()
+}
+
+test "wire command decodes queue.move and queue.mode combinations" {
+    let mv = WireCommand.decode(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"}}"))?
+    let .QueueMove { args: mv_args } = mv.op else { fail NotFound {} }
+    assert mv_args == WireQueueMove {
+        entry: WireLoad { session: 6, serial: 3 },
+        before: .Some(WireLoad { session: 6, serial: 1 })
+    }
+
+    let mv_omitted = WireCommand.decode(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"}}"))?
+    let .QueueMove { args: mv_omitted_args } = mv_omitted.op else { fail NotFound {} }
+    assert mv_omitted_args.before.is_none()
+
+    let mv_null = WireCommand.decode(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":null}"))?
+    let .QueueMove { args: mv_null_args } = mv_null.op else { fail NotFound {} }
+    assert mv_null_args.before.is_none()
+
+    let shuffle_only = WireCommand.decode(wire_cmd_with("queue.mode", "{\"shuffle\":true}"))?
+    let .QueueMode { args: s_args } = shuffle_only.op else { fail NotFound {} }
+    assert s_args == WireQueueMode { shuffle: .Some(true), repeat: .None }
+
+    for mode_pair in [("off", WireRepeat.Off), ("all", WireRepeat.All), ("one", WireRepeat.One)] {
+        let rep = WireCommand.decode(wire_cmd_with("queue.mode", "{\"repeat\":\"${mode_pair.0}\"}"))?
+        let .QueueMode { args: r_args } = rep.op else { fail NotFound {} }
+        assert r_args == WireQueueMode { shuffle: .None, repeat: .Some(mode_pair.1) }
+    }
+
+    let both = WireCommand.decode(wire_cmd_with("queue.mode", "{\"shuffle\":false,\"repeat\":\"all\"}"))?
+    let .QueueMode { args: b_args } = both.op else { fail NotFound {} }
+    assert b_args == WireQueueMode { shuffle: .Some(false), repeat: .Some(.All) }
+}
+
+test "wire command decodes bookmark.list bookmark.add and bookmark.remove" {
+    let all = WireCommand.decode(wire_cmd_with("bookmark.list", "{}"))?
+    let .BookmarkList { args: all_args } = all.op else { fail NotFound {} }
+    assert all_args.edition.is_none()
+
+    let filtered = WireCommand.decode(wire_cmd_with("bookmark.list", "{\"edition\":\"7\"}"))?
+    let .BookmarkList { args: filtered_args } = filtered.op else { fail NotFound {} }
+    assert filtered_args.edition == .Some(7)
+
+    let passage = WireCommand.decode(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))?
+    let .BookmarkAdd { args: p_args } = passage.op else { fail NotFound {} }
+    assert p_args.id == 1 && p_args.name == "Intro" && p_args.edition == 7
+    assert p_args.location == .Passage { section: 2, offset: 14 }
+
+    let page = WireCommand.decode(wire_cmd_with("bookmark.add", "{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"7\",\"page\":\"0\"}"))?
+    let .BookmarkAdd { args: pg_args } = page.op else { fail NotFound {} }
+    assert pg_args.id == 2 && pg_args.name == "Cover" && pg_args.edition == 7
+    assert pg_args.location == .Page { page: 0 }
+
+    let rem = WireCommand.decode(wire_cmd_with("bookmark.remove", "{\"id\":\"18446744073709551615\"}"))?
+    let .BookmarkRemove { args: rem_args } = rem.op else { fail NotFound {} }
+    assert rem_args.id == std.u64.MAX
+}
+
+test "wire command rejects malformed playlist args and noncanonical u64s" {
+    // playlist.list requires empty object.
+    assert wire_error(wire_cmd_with("playlist.list", "{\"extra\":1}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("playlist.list", "[]"), WireDecodeError.Malformed)
+
+    // playlist.page: missing, leading zero, overflow, unknown, duplicate.
+    assert wire_error(wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"2\",\"start\":\"0\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.page", "{\"playlist\":\"01\",\"revision\":\"2\",\"start\":\"0\",\"limit\":\"10\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"18446744073709551616\",\"start\":\"0\",\"limit\":\"10\"}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"2\",\"start\":\"0\",\"limit\":\"10\",\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"2\",\"start\":\"0\",\"limit\":\"10\",\"limit\":\"20\"}"), WireDecodeError.DuplicateField)
+
+    // playlist.create & rename: wrong type, missing, unknown, duplicate.
+    assert wire_error(wire_cmd_with("playlist.create", "{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.create", "{\"name\":123}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.create", "{\"name\":\"Mix\",\"extra\":true}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("playlist.create", "{\"name\":\"A\",\"name\":\"B\"}"), WireDecodeError.DuplicateField)
+    assert wire_error(wire_cmd_with("playlist.rename", "{\"playlist\":\"1\",\"name\":\"Mix\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.rename", "{\"playlist\":\"1\",\"name\":\"Mix\",\"revision\":\"-1\"}"), WireDecodeError.Malformed)
+
+    // playlist.add / remove / move: strict u64 and entry shapes.
+    assert wire_error(wire_cmd_with("playlist.add", "{\"playlist\":\"1\",\"track_id\":42,\"revision\":\"1\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.add", "{\"playlist\":\"1\",\"track_id\":\"18446744073709551616\",\"revision\":\"1\"}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\"},\"revision\":\"1\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"01\"},\"revision\":\"1\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":\"2\",\"revision\":\"1\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":{\"session\":\"6\",\"serial\":\"2\",\"extra\":0},\"revision\":\"1\"}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":null,\"before\":null,\"revision\":\"1\"}"), WireDecodeError.DuplicateField)
+}
+
+test "wire command rejects malformed queue.move queue.mode and bookmark args" {
+    // queue.move
+    assert wire_error(wire_cmd_with("queue.move", "{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":1}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"18446744073709551616\"}}"), WireDecodeError.Overflow)
+
+    // queue.mode: empty rejected, invalid types/values rejected, unknown/duplicate rejected.
+    assert wire_error(wire_cmd_with("queue.mode", "{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"shuffle\":1}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"shuffle\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"repeat\":\"none\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"repeat\":\"ALL\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"repeat\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"shuffle\":true,\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("queue.mode", "{\"shuffle\":true,\"shuffle\":false}"), WireDecodeError.DuplicateField)
+
+    // bookmark.list
+    assert wire_error(wire_cmd_with("bookmark.list", "{\"edition\":\"01\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.list", "{\"edition\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.list", "{\"edition\":\"18446744073709551616\"}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("bookmark.list", "{\"extra\":0}"), WireDecodeError.UnknownField)
+
+    // bookmark.add: mixed/missing coordinates, noncanonical u64, overflow, duplicate, unknown.
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"section\":\"1\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"offset\":\"2\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"section\":\"1\",\"offset\":\"2\",\"page\":\"3\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"section\":\"1\",\"page\":\"3\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":5,\"edition\":\"7\",\"page\":\"3\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"03\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"18446744073709551616\"}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"page\":\"4\"}"), WireDecodeError.DuplicateField)
+
+    // bookmark.remove
+    assert wire_error(wire_cmd_with("bookmark.remove", "{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.remove", "{\"id\":\"00\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("bookmark.remove", "{\"id\":\"18446744073709551616\"}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("bookmark.remove", "{\"id\":\"1\",\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("bookmark.remove", "{\"id\":\"1\",\"id\":\"2\"}"), WireDecodeError.DuplicateField)
+}
+
+test "wire command requires client and rejects unknown ops for playlist queue and bookmark ops" {
+    let cases: Vec<str> = [
+        wire_cmd_with("playlist.list", "{}"),
+        wire_cmd_with("playlist.page", "{\"playlist\":\"1\",\"revision\":\"1\",\"start\":\"0\",\"limit\":\"10\"}"),
+        wire_cmd_with("playlist.create", "{\"name\":\"Mix\"}"),
+        wire_cmd_with("playlist.rename", "{\"playlist\":\"1\",\"name\":\"Mix\",\"revision\":\"1\"}"),
+        wire_cmd_with("playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"1\"}"),
+        wire_cmd_with("playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"),
+        wire_cmd_with("playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"),
+        wire_cmd_with("queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"),
+        wire_cmd_with("queue.mode", "{\"shuffle\":true}"),
+        wire_cmd_with("bookmark.list", "{}"),
+        wire_cmd_with("bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"0\"}"),
+        wire_cmd_with("bookmark.remove", "{\"id\":\"1\"}")
+    ]
+    for cmd in cases {
+        assert wire_error(cmd.replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+    }
+    assert wire_error(wire_cmd_with("playlist.delete", "{}"), WireDecodeError.UnknownOp)
+    assert wire_error(wire_cmd_with("queue.shuffle", "{}"), WireDecodeError.UnknownOp)
+    assert wire_error(wire_cmd_with("bookmark.rename", "{}"), WireDecodeError.UnknownOp)
+}
+

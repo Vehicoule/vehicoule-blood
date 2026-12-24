@@ -95,8 +95,106 @@ pub struct WireSavedPage {
     pub revision: Option<u64>
 }
 
-/// A decoded API v1 operation and its typed arguments.
+/// The playlist page window carried by playlist.page.
 @derive(Copy, Eq)
+pub struct WirePlaylistPage {
+    pub playlist: u64
+    pub revision: u64
+    pub start: u64
+    pub limit: u64
+}
+
+/// The playlist name carried by playlist.create.
+@derive(Eq)
+pub struct WirePlaylistCreate {
+    pub name: str
+}
+
+/// The checked playlist rename carried by playlist.rename.
+@derive(Eq)
+pub struct WirePlaylistRename {
+    pub playlist: u64
+    pub name: str
+    pub revision: u64
+}
+
+/// The checked playlist append carried by playlist.add.
+@derive(Copy, Eq)
+pub struct WirePlaylistAdd {
+    pub playlist: u64
+    pub track_id: u64
+    pub revision: u64
+}
+
+/// The checked playlist removal carried by playlist.remove.
+@derive(Copy, Eq)
+pub struct WirePlaylistRemove {
+    pub playlist: u64
+    pub entry: WireLoad
+    pub revision: u64
+}
+
+/// The checked playlist reorder carried by playlist.move.
+@derive(Copy, Eq)
+pub struct WirePlaylistMove {
+    pub playlist: u64
+    pub entry: WireLoad
+    pub before: Option<WireLoad>
+    pub revision: u64
+}
+
+/// The queue reorder carried by queue.move.
+@derive(Copy, Eq)
+pub struct WireQueueMove {
+    pub entry: WireLoad
+    pub before: Option<WireLoad>
+}
+
+/// The repeat mode carried by queue.mode.
+@derive(Copy, Eq)
+pub enum WireRepeat {
+    Off
+    All
+    One
+}
+
+/// The playback mode update carried by queue.mode.
+@derive(Copy, Eq)
+pub struct WireQueueMode {
+    pub shuffle: Option<bool>
+    pub repeat: Option<WireRepeat>
+}
+
+/// The optional edition filter carried by bookmark.list.
+@derive(Copy, Eq)
+pub struct WireBookmarkList {
+    pub edition: Option<u64>
+}
+
+/// The coordinate carried by bookmark.add.
+@derive(Copy, Eq)
+pub enum WireBookmarkLocation {
+    Passage { section: u64, offset: u64 }
+    Page { page: u64 }
+}
+
+/// The named bookmark carried by bookmark.add.
+@derive(Eq)
+pub struct WireBookmarkAdd {
+    pub id: u64
+    pub name: str
+    pub edition: u64
+    pub location: WireBookmarkLocation
+}
+
+/// The bookmark identity carried by bookmark.remove.
+@derive(Copy, Eq)
+pub struct WireBookmarkRemove {
+    pub id: u64
+}
+
+/// A decoded API v1 operation and its typed arguments.
+@derive(Eq)
 pub enum WireOp {
     Hello
     Attach
@@ -111,7 +209,19 @@ pub enum WireOp {
     QueueList
     QueueEnqueue { args: WireQueueEnqueue }
     QueueRemove { args: WireQueueRemove }
+    QueueMove { args: WireQueueMove }
+    QueueMode { args: WireQueueMode }
     LibrarySavedPage { args: WireSavedPage }
+    PlaylistList
+    PlaylistPage { args: WirePlaylistPage }
+    PlaylistCreate { args: WirePlaylistCreate }
+    PlaylistRename { args: WirePlaylistRename }
+    PlaylistAdd { args: WirePlaylistAdd }
+    PlaylistRemove { args: WirePlaylistRemove }
+    PlaylistMove { args: WirePlaylistMove }
+    BookmarkList { args: WireBookmarkList }
+    BookmarkAdd { args: WireBookmarkAdd }
+    BookmarkRemove { args: WireBookmarkRemove }
 }
 
 /// A strictly decoded API v1 command. The version is always 1.
@@ -296,6 +406,46 @@ priv fn wire_queue_remove(c: std.json.Cursor) -> WireQueueRemove fails { std.jso
     WireQueueRemove { entry: wire_load(wire_required(c, "entry")?)? }
 }
 
+priv fn wire_optional_load(c: std.json.Cursor, key: str) -> Option<WireLoad> fails { std.json.Bad, WireDecodeError } {
+    match c.get_field(key)? {
+        .None => .None
+        .Some(value) => {
+            if value.kind()? == .Null { return .None }
+            .Some(wire_load(value)?)
+        }
+    }
+}
+
+priv fn wire_decode_queue_move(c: std.json.Cursor) -> WireQueueMove fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["entry", "before"])?
+    WireQueueMove {
+        entry: wire_load(wire_required(c, "entry")?)?,
+        before: wire_optional_load(c, "before")?
+    }
+}
+
+priv fn wire_decode_queue_mode(c: std.json.Cursor) -> WireQueueMode fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["shuffle", "repeat"])?
+    let shuffle: Option<bool> = match c.get_field("shuffle")? {
+        .Some(value) => .Some(wire_bool(value)?)
+        .None => .None
+    }
+    let repeat: Option<WireRepeat> = match c.get_field("repeat")? {
+        .Some(value) => {
+            let mode: WireRepeat = match wire_string(value)? {
+                "off" => .Off
+                "all" => .All
+                "one" => .One
+                _ => fail WireDecodeError.Malformed
+            }
+            .Some(mode)
+        }
+        .None => .None
+    }
+    if shuffle.is_none() && repeat.is_none() { fail WireDecodeError.Malformed }
+    WireQueueMode { shuffle, repeat }
+}
+
 priv fn wire_library_saved_page(c: std.json.Cursor) -> WireSavedPage fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["start", "limit", "revision"])?
     let revision_cursor = c.get_field("revision")?
@@ -310,6 +460,123 @@ priv fn wire_library_saved_page(c: std.json.Cursor) -> WireSavedPage fails { std
     }
 }
 
+priv fn wire_decode_playlist_page(c: std.json.Cursor) -> WirePlaylistPage fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["playlist", "revision", "start", "limit"])?
+    WirePlaylistPage {
+        playlist: wire_u64(wire_required(c, "playlist")?)?,
+        revision: wire_u64(wire_required(c, "revision")?)?,
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?
+    }
+}
+
+priv fn wire_decode_playlist_create(c: std.json.Cursor) -> WirePlaylistCreate fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["name"])?
+    WirePlaylistCreate { name: wire_string(wire_required(c, "name")?)? }
+}
+
+priv fn wire_decode_playlist_rename(c: std.json.Cursor) -> WirePlaylistRename fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["playlist", "name", "revision"])?
+    WirePlaylistRename {
+        playlist: wire_u64(wire_required(c, "playlist")?)?,
+        name: wire_string(wire_required(c, "name")?)?,
+        revision: wire_u64(wire_required(c, "revision")?)?
+    }
+}
+
+priv fn wire_decode_playlist_add(c: std.json.Cursor) -> WirePlaylistAdd fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["playlist", "track_id", "revision"])?
+    WirePlaylistAdd {
+        playlist: wire_u64(wire_required(c, "playlist")?)?,
+        track_id: wire_u64(wire_required(c, "track_id")?)?,
+        revision: wire_u64(wire_required(c, "revision")?)?
+    }
+}
+
+priv fn wire_decode_playlist_remove(c: std.json.Cursor) -> WirePlaylistRemove fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["playlist", "entry", "revision"])?
+    WirePlaylistRemove {
+        playlist: wire_u64(wire_required(c, "playlist")?)?,
+        entry: wire_load(wire_required(c, "entry")?)?,
+        revision: wire_u64(wire_required(c, "revision")?)?
+    }
+}
+
+priv fn wire_decode_playlist_move(c: std.json.Cursor) -> WirePlaylistMove fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["playlist", "entry", "before", "revision"])?
+    WirePlaylistMove {
+        playlist: wire_u64(wire_required(c, "playlist")?)?,
+        entry: wire_load(wire_required(c, "entry")?)?,
+        before: wire_optional_load(c, "before")?,
+        revision: wire_u64(wire_required(c, "revision")?)?
+    }
+}
+
+priv fn wire_decode_bookmark_list(c: std.json.Cursor) -> WireBookmarkList fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["edition"])?
+    let edition: Option<u64> = match c.get_field("edition")? {
+        .Some(value) => .Some(wire_u64(value)?)
+        .None => .None
+    }
+    WireBookmarkList { edition }
+}
+
+priv fn wire_decode_bookmark_add(c: std.json.Cursor) -> WireBookmarkAdd fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["id", "name", "edition", "section", "offset", "page"])?
+    let id = wire_u64(wire_required(c, "id")?)?
+    let name = wire_string(wire_required(c, "name")?)?
+    let edition = wire_u64(wire_required(c, "edition")?)?
+    let section_c = c.get_field("section")?
+    let offset_c = c.get_field("offset")?
+    let page_c = c.get_field("page")?
+    let location: WireBookmarkLocation = if page_c is .Some(page_v) {
+        if section_c.is_some() || offset_c.is_some() { fail WireDecodeError.Malformed }
+        .Page { page: wire_u64(page_v)? }
+    } else {
+        let .Some(sec_v) = section_c else { fail WireDecodeError.Malformed }
+        let .Some(off_v) = offset_c else { fail WireDecodeError.Malformed }
+        .Passage { section: wire_u64(sec_v)?, offset: wire_u64(off_v)? }
+    }
+    WireBookmarkAdd { id, name: move name, edition, location }
+}
+
+priv fn wire_decode_bookmark_remove(c: std.json.Cursor) -> WireBookmarkRemove fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["id"])?
+    WireBookmarkRemove { id: wire_u64(wire_required(c, "id")?)? }
+}
+
+priv fn wire_known_op(op: str) -> bool {
+    match op {
+        "hello" => true
+        "attach" => true
+        "favorite.set" => true
+        "save.set" => true
+        "playback.play" => true
+        "playback.pause" => true
+        "playback.next" => true
+        "playback.previous" => true
+        "seek" => true
+        "position" => true
+        "queue.list" => true
+        "queue.enqueue" => true
+        "queue.remove" => true
+        "queue.move" => true
+        "queue.mode" => true
+        "library.saved_page" => true
+        "playlist.list" => true
+        "playlist.page" => true
+        "playlist.create" => true
+        "playlist.rename" => true
+        "playlist.add" => true
+        "playlist.remove" => true
+        "playlist.move" => true
+        "bookmark.list" => true
+        "bookmark.add" => true
+        "bookmark.remove" => true
+        _ => false
+    }
+}
+
 priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
     let version = wire_version(wire_required(c, "v")?)?
@@ -321,7 +588,7 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
     let args = wire_required(c, "args")?
     let client_cursor = c.get_field("client")?
 
-    if op != "hello" && op != "attach" && op != "favorite.set" && op != "save.set" && op != "playback.play" && op != "playback.pause" && op != "playback.next" && op != "playback.previous" && op != "seek" && op != "position" && op != "queue.list" && op != "queue.enqueue" && op != "queue.remove" && op != "library.saved_page" {
+    if !wire_known_op(op) {
         fail WireDecodeError.UnknownOp
     }
     let client: Option<WireClient> = if op == "hello" || op == "attach" {
@@ -355,10 +622,25 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         }
         "queue.enqueue" => .QueueEnqueue { args: wire_queue_enqueue(args)? },
         "queue.remove" => .QueueRemove { args: wire_queue_remove(args)? },
+        "queue.move" => .QueueMove { args: wire_decode_queue_move(args)? },
+        "queue.mode" => .QueueMode { args: wire_decode_queue_mode(args)? },
         "library.saved_page" => .LibrarySavedPage { args: wire_library_saved_page(args)? },
+        "playlist.list" => {
+            wire_empty_object(args)?
+            .PlaylistList
+        }
+        "playlist.page" => .PlaylistPage { args: wire_decode_playlist_page(args)? },
+        "playlist.create" => .PlaylistCreate { args: wire_decode_playlist_create(args)? },
+        "playlist.rename" => .PlaylistRename { args: wire_decode_playlist_rename(args)? },
+        "playlist.add" => .PlaylistAdd { args: wire_decode_playlist_add(args)? },
+        "playlist.remove" => .PlaylistRemove { args: wire_decode_playlist_remove(args)? },
+        "playlist.move" => .PlaylistMove { args: wire_decode_playlist_move(args)? },
+        "bookmark.list" => .BookmarkList { args: wire_decode_bookmark_list(args)? },
+        "bookmark.add" => .BookmarkAdd { args: wire_decode_bookmark_add(args)? },
+        "bookmark.remove" => .BookmarkRemove { args: wire_decode_bookmark_remove(args)? },
         _ => fail WireDecodeError.UnknownOp
     }
-    WireCommand { v: version, id, session, client, op: operation }
+    WireCommand { v: version, id, session, client, op: move operation }
 }
 
 /// Decode one complete strict API v1 command without performing I/O or mutation.
