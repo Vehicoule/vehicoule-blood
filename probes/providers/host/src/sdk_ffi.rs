@@ -353,6 +353,7 @@ fn map_host_error(err: &HostError) -> i32 {
         HostError::NotInstalled(_) => VCP_ERR_NOT_ACTIVE,
         HostError::Revoked => VCP_ERR_REVOKED,
         HostError::Domain(e) if e.code == ErrorCode::RateLimited => VCP_ERR_RATE_LIMITED,
+        HostError::Domain(e) if e.code == ErrorCode::UnsupportedFormat => VCP_ERR_UNSUPPORTED,
         HostError::Offline(_) => VCP_ERR_OFFLINE,
         HostError::Timeout | HostError::UpstreamTimeout(_) => VCP_ERR_TIMEOUT,
         HostError::PolicyDenied(_) => VCP_ERR_POLICY_DENIED,
@@ -1025,15 +1026,29 @@ fn search_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Resul
         return Err(VCP_ERR_INVALID_ARGS);
     }
 
-    let contract_input = SearchInput {
-        query: parsed.query,
-        universe: parsed.universe.or_else(|| Some("music".into())),
-        kind: normalize_search_kind(parsed.kind),
+    #[derive(Serialize)]
+    struct WireSearchInput<'a> {
+        query: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        universe: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<&'a str>,
+        limit: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<&'a str>,
+    }
+
+    let universe = parsed.universe.or_else(|| Some("music".into()));
+    let kind = normalize_search_kind(parsed.kind);
+    let wire_input = WireSearchInput {
+        query: &parsed.query,
+        universe: universe.as_deref(),
+        kind: kind.as_deref(),
         limit,
-        locale: parsed.locale,
+        locale: parsed.locale.as_deref(),
     };
 
-    let output: SearchOutput = invoke_plugin(session, plugin_id, "search", &contract_input)?;
+    let output: SearchOutput = invoke_plugin(session, plugin_id, "search", &wire_input)?;
 
     let sanitized = SdkSearchOutput {
         query: output.query,
