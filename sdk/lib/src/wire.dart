@@ -195,6 +195,16 @@ const Set<String> _settingsValueKeys = <String>{
   'region',
   'disabled_providers',
 };
+const Set<String> _lyricsProjectValueKeys = <String>{
+  'lyrics_status',
+  'received_bytes',
+};
+const Set<String> _lyricsStatuses = <String>{
+  'pending',
+  'synced',
+  'plain',
+  'unavailable',
+};
 const Set<String> _favoriteChangeKeys = <String>{'kind', 'item'};
 const Set<String> _saveChangeKeys = <String>{'kind', 'item'};
 const Set<String> _playbackChangeKeys = <String>{'kind', 'playing', 'active'};
@@ -496,7 +506,9 @@ void _value(Object? value, String path) {
     }
     return;
   }
-  if (object.containsKey('entries')) {
+  if (object.containsKey('lyrics_status')) {
+    _lyricsProjectValue(object, path);
+  } else if (object.containsKey('entries')) {
     _queueListValue(object, path);
   } else if (object.containsKey('playlists')) {
     _playlistListValue(object, path);
@@ -769,6 +781,18 @@ void _savedPageValue(Map<String, Object?> value, String path) {
       _invalid('$path.rows[$i].favorite must be a boolean');
     }
   }
+}
+
+/// Validates a `lyrics.project` reply value: the projection status and the
+/// cumulative UTF-8 bytes the host accepted so far. Both fields are required
+/// and no others are allowed.
+void _lyricsProjectValue(Map<String, Object?> value, String path) {
+  _keys(value, _lyricsProjectValueKeys, _lyricsProjectValueKeys, path);
+  final status = _string(value, 'lyrics_status', path);
+  if (!_lyricsStatuses.contains(status)) {
+    _invalid('unsupported lyrics_status "$status"');
+  }
+  _u64(value['received_bytes'], '$path.received_bytes');
 }
 
 void _attachValue(Map<String, Object?> value, String path) {

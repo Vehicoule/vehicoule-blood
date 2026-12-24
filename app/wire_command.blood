@@ -261,6 +261,25 @@ pub struct WireHistoryRecent {
     pub limit: u64
 }
 
+/// The lyrics format carried by lyrics.project.
+@derive(Copy, Eq)
+pub enum WireLyricsFormat {
+    Synced
+    Plain
+}
+
+/// One ordered lyrics chunk carried by lyrics.project. start is the UTF-8
+/// byte offset this chunk continues at; start 0 resets the transfer and any
+/// other start must match the staged byte count exactly.
+@derive(Eq)
+pub struct WireLyricsProject {
+    pub load: WireLoad
+    pub text: str
+    pub format: WireLyricsFormat
+    pub start: u64
+    pub final: bool
+}
+
 /// A decoded API v1 operation and its typed arguments.
 @derive(Eq)
 pub enum WireOp {
@@ -299,6 +318,7 @@ pub enum WireOp {
     SettingsGet
     SettingsSet { args: WireSettingsSet }
     HistoryRecent { args: WireHistoryRecent }
+    LyricsProject { args: WireLyricsProject }
 }
 
 /// A strictly decoded API v1 command. The version is always 1.
@@ -710,6 +730,22 @@ priv fn wire_decode_history_recent(c: std.json.Cursor) -> WireHistoryRecent fail
     WireHistoryRecent { limit: wire_u64(wire_required(c, "limit")?)? }
 }
 
+priv fn wire_decode_lyrics_project(c: std.json.Cursor) -> WireLyricsProject fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["load", "text", "format", "start", "final"])?
+    let format: WireLyricsFormat = match wire_string(wire_required(c, "format")?)? {
+        "synced" => .Synced
+        "plain" => .Plain
+        _ => fail WireDecodeError.Malformed
+    }
+    WireLyricsProject {
+        load: wire_load(wire_required(c, "load")?)?,
+        text: wire_string(wire_required(c, "text")?)?,
+        format,
+        start: wire_u64(wire_required(c, "start")?)?,
+        final: wire_bool(wire_required(c, "final")?)?
+    }
+}
+
 priv fn wire_decode_settings_set(c: std.json.Cursor) -> WireSettingsSet fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["language", "theme", "region", "provider_id", "disabled"])?
     let language: Option<str> = match c.get_field("language")? {
@@ -783,6 +819,7 @@ priv fn wire_known_op(op: str) -> bool {
         "settings.get" => true
         "settings.set" => true
         "history.recent" => true
+        "lyrics.project" => true
         _ => false
     }
 }
@@ -858,6 +895,7 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         }
         "settings.set" => .SettingsSet { args: wire_decode_settings_set(args)? },
         "history.recent" => .HistoryRecent { args: wire_decode_history_recent(args)? },
+        "lyrics.project" => .LyricsProject { args: wire_decode_lyrics_project(args)? },
         _ => fail WireDecodeError.UnknownOp
     }
     WireCommand { v: version, id, session, client, op: move operation }

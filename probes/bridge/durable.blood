@@ -118,6 +118,9 @@ priv fn is_mutating_command(text: str) -> bool {
         .BookmarkPage(_) => false
         .SettingsGet => false
         .HistoryRecent(_) => false
+        // lyrics.project stages chunks in the session and applies them to the
+        // in-memory projection only; the checkpoint is never written for it.
+        .LyricsProject(_) => false
         .PlaybackEnded(_) => true
         _ => true
     }

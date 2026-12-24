@@ -1,0 +1,338 @@
+namespace app
+
+// Tests for the bounded, chunked lyrics.project API v1 operation
+// (app/wire_lyrics.blood). Covers strict decode, ordered chunk staging with
+// UTF-8 byte offsets, the 256 KiB transfer bound, stale-load and
+// stale-request refusals, attachment-generation fencing, replay fences,
+// projection finalization for both formats, and the read-only wire contract
+// (null change, no event, no seq consumed, no raw text echo).
+
+priv fn wl_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn wl_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn wl_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+/// One lyrics.project args object. text is interpolated raw, so callers pass
+/// JSON-escaped content (for example \\n for a newline inside an LRC source).
+priv fn wl_args(serial: u64, text: str, format: str, start: u64, final: bool) -> str {
+    let serial_str = ""
+    serial_str.push_u64(serial)
+    let start_str = ""
+    start_str.push_u64(start)
+    let final_str = if final { "true" } else { "false" }
+    "{\"load\":{\"session\":\"6\",\"serial\":\"${serial_str}\"},\"text\":\"${text}\",\"format\":\"${format}\",\"start\":\"${start_str}\",\"final\":${final_str}}"
+}
+
+priv fn wl_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(wl_hello(1))
+    let _ = w.dispatch(wl_attach(2))
+    w
+}
+
+/// Session 6 with client generation 1 attached and track 42 playing on load 1.
+priv fn wl_playing_session() -> WireSession fails { vehicoule.QueueExhausted, NotFound } {
+    let w = wl_session()
+    let entry = w.model.enqueue(vehicoule.Recording { id: 42 })?
+    let .Some(_) = w.model.play_music(entry) else { fail NotFound {} }
+    w
+}
+
+// ---------------------------------------------------------------------------
+// Strict decode
+// ---------------------------------------------------------------------------
+
+test "lyrics.project decodes a valid synced chunk with every field" {
+    let text = wl_cmd(3, "lyrics.project", wl_args(1, "[00:01.00]Hi", "synced", 0, true))
+    let .Ok(cmd) = try WireCommand.decode(text) else { assert false; return }
+    let .LyricsProject(args) = cmd.op else { assert false; return }
+    assert args.load == WireLoad { session: 6, serial: 1 }
+    assert args.text == "[00:01.00]Hi"
+    assert args.format == .Synced
+    assert args.start == 0
+    assert args.final
+}
+
+test "lyrics.project decodes a valid plain continuation chunk" {
+    let text = wl_cmd(3, "lyrics.project", wl_args(7, "line two", "plain", 42, false))
+    let .Ok(cmd) = try WireCommand.decode(text) else { assert false; return }
+    let .LyricsProject(args) = cmd.op else { assert false; return }
+    assert args.load == WireLoad { session: 6, serial: 7 }
+    assert args.format == .Plain
+    assert args.start == 42
+    assert !args.final
+}
+
+test "lyrics.project decode rejects malformed args" {
+    // Unknown args field.
+    let extra = wl_cmd(3, "lyrics.project", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"text\":\"x\",\"format\":\"plain\",\"start\":\"0\",\"final\":true,\"offset\":\"0\"}")
+    let extra_result = try WireCommand.decode(extra)
+    assert extra_result.is_err()
+    // Missing text.
+    let missing = wl_cmd(3, "lyrics.project", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"format\":\"plain\",\"start\":\"0\",\"final\":true}")
+    let missing_result = try WireCommand.decode(missing)
+    assert missing_result.is_err()
+    // Unknown format string.
+    let bad_format = wl_cmd(3, "lyrics.project", wl_args(1, "x", "word", 0, true))
+    let format_result = try WireCommand.decode(bad_format)
+    assert format_result.is_err()
+    // start as a JSON number instead of a canonical decimal string.
+    let numeric_start = wl_cmd(3, "lyrics.project", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"text\":\"x\",\"format\":\"plain\",\"start\":0,\"final\":true}")
+    let numeric_result = try WireCommand.decode(numeric_start)
+    assert numeric_result.is_err()
+    // Leading-zero start.
+    let leading_zero = wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true).replace("\"start\":\"0\"", "\"start\":\"00\""))
+    let zero_result = try WireCommand.decode(leading_zero)
+    assert zero_result.is_err()
+    // Negative start.
+    let negative = wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true).replace("\"start\":\"0\"", "\"start\":\"-1\""))
+    let negative_result = try WireCommand.decode(negative)
+    assert negative_result.is_err()
+    // final as a string instead of a bool.
+    let string_final = wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true).replace("\"final\":true", "\"final\":\"yes\""))
+    let final_result = try WireCommand.decode(string_final)
+    assert final_result.is_err()
+    // Load without serial.
+    let bad_load = wl_cmd(3, "lyrics.project", "{\"load\":{\"session\":\"6\"},\"text\":\"x\",\"format\":\"plain\",\"start\":\"0\",\"final\":true}")
+    let load_result = try WireCommand.decode(bad_load)
+    assert load_result.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Staging and ordering
+// ---------------------------------------------------------------------------
+
+test "lyrics.project stages ordered chunks and reports pending bytes" {
+    let w = wl_playing_session()?
+    let first = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "Hello ", "plain", 0, false)))
+    assert first.len() == 1
+    assert first[0].contains("\"status\":\"applied\"")
+    assert first[0].contains("\"change\":null")
+    assert first[0].contains("\"lyrics_status\":\"pending\"")
+    assert first[0].contains("\"received_bytes\":\"6\"")
+    // No raw text echo.
+    assert !first[0].contains("Hello")
+    let second = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "world", "plain", 6, false)))
+    assert second.len() == 1
+    assert second[0].contains("\"received_bytes\":\"11\"")
+    // Pending chunks apply nothing.
+    assert w.model.lyrics().is_none()
+}
+
+test "lyrics.project counts UTF-8 bytes across Unicode chunk boundaries" {
+    let w = wl_playing_session()?
+    // "é" is 2 UTF-8 bytes, "世界" 6 bytes, "🎵" 4 bytes.
+    let a = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "é", "plain", 0, false)))
+    assert a[0].contains("\"received_bytes\":\"2\"")
+    let b = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "世界", "plain", 2, false)))
+    assert b[0].contains("\"received_bytes\":\"8\"")
+    let c = w.dispatch(wl_cmd(5, "lyrics.project", wl_args(1, "🎵", "plain", 8, true)))
+    assert c.len() == 1
+    assert c[0].contains("\"lyrics_status\":\"plain\"")
+    assert c[0].contains("\"received_bytes\":\"12\"")
+    assert !c[0].contains("🎵")
+    let .Some(.Plain { text, .. }) = w.lyrics_projection.project(w.model) else { assert false; return }
+    assert text == "é世界🎵"
+}
+
+test "lyrics.project refuses out-of-order chunks and resets on start zero" {
+    let w = wl_playing_session()?
+    // Non-zero start with no staging in flight.
+    let orphan = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 5, false)))
+    assert orphan[0].contains("\"status\":\"refused\"")
+    assert orphan[0].contains("\"refusal\":\"stale_request\"")
+    // Stage "abc".
+    let a = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "abc", "plain", 0, false)))
+    assert a[0].contains("\"received_bytes\":\"3\"")
+    // Wrong offset refuses and leaves the staging untouched.
+    let wrong = w.dispatch(wl_cmd(5, "lyrics.project", wl_args(1, "d", "plain", 2, false)))
+    assert wrong[0].contains("\"refusal\":\"stale_request\"")
+    // Format change mid-transfer refuses.
+    let fmt = w.dispatch(wl_cmd(6, "lyrics.project", wl_args(1, "d", "synced", 3, false)))
+    assert fmt[0].contains("\"refusal\":\"stale_request\"")
+    // The correct offset is still accepted after both refusals.
+    let b = w.dispatch(wl_cmd(7, "lyrics.project", wl_args(1, "d", "plain", 3, false)))
+    assert b[0].contains("\"received_bytes\":\"4\"")
+    // start 0 resets the transfer.
+    let reset = w.dispatch(wl_cmd(8, "lyrics.project", wl_args(1, "xy", "plain", 0, false)))
+    assert reset[0].contains("\"received_bytes\":\"2\"")
+    let fin = w.dispatch(wl_cmd(9, "lyrics.project", wl_args(1, "z", "plain", 2, true)))
+    assert fin[0].contains("\"lyrics_status\":\"plain\"")
+    assert fin[0].contains("\"received_bytes\":\"3\"")
+    let .Some(.Plain { text, .. }) = w.lyrics_projection.project(w.model) else { assert false; return }
+    assert text == "xyz"
+}
+
+// ---------------------------------------------------------------------------
+// Finalization through the projection
+// ---------------------------------------------------------------------------
+
+test "lyrics.project applies a synced final chunk through the projection" {
+    let w = wl_playing_session()?
+    let lrc = "[00:01.00]First line\\n[00:02.00]Second line\\n"
+    let replies = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, lrc, "synced", 0, true)))
+    assert replies.len() == 1
+    assert replies[0].contains("\"lyrics_status\":\"synced\"")
+    assert replies[0].contains("\"received_bytes\":\"43\"")
+    assert !replies[0].contains("First line")
+    let .Some(timeline) = w.model.lyrics() else { assert false; return }
+    let .Some(line) = timeline.line_at(1000) else { assert false; return }
+    assert line.text == "First line"
+    let .Some(line2) = timeline.line_at(2000) else { assert false; return }
+    assert line2.text == "Second line"
+    let .Some(.Synced { .. }) = w.lyrics_projection.project(w.model) else { assert false; return }
+}
+
+test "lyrics.project reports unavailable when the source has no usable lyrics" {
+    let w = wl_playing_session()?
+    // Synced format without any timestamp produces no timeline.
+    let no_tags = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "no timestamps here", "synced", 0, true)))
+    assert no_tags[0].contains("\"lyrics_status\":\"unavailable\"")
+    assert w.model.lyrics().is_none()
+    // Blank plain text is out of the projection bounds.
+    let blank = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "   ", "plain", 0, true)))
+    assert blank[0].contains("\"lyrics_status\":\"unavailable\"")
+}
+
+test "lyrics.project pending chunks settle nothing before the final chunk" {
+    let w = wl_playing_session()?
+    let _ = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "[00:01.00]Hi", "synced", 0, false)))
+    assert w.model.lyrics().is_none()
+    let projected = w.lyrics_projection.project(w.model)
+    assert projected is .Some(.Empty { .. })
+}
+
+// ---------------------------------------------------------------------------
+// Load and client fences
+// ---------------------------------------------------------------------------
+
+test "lyrics.project refuses when no active music load exists" {
+    let w = wl_session()
+    let replies = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true)))
+    assert replies.len() == 1
+    assert replies[0].contains("\"status\":\"refused\"")
+    assert replies[0].contains("\"refusal\":\"stale_load\"")
+}
+
+test "lyrics.project refuses a stale load serial and video playback" {
+    let w = wl_playing_session()?
+    let wrong_serial = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(99, "x", "plain", 0, true)))
+    assert wrong_serial[0].contains("\"refusal\":\"stale_load\"")
+    let video = wl_session()
+    let .Some(_) = video.model.play_video(vehicoule.Cut { id: 7 }) else { assert false; return }
+    let on_video = video.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true)))
+    assert on_video[0].contains("\"refusal\":\"stale_load\"")
+}
+
+test "lyrics.project refuses chunks for a retired load after replacement" {
+    let w = wl_playing_session()?
+    let _ = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "abc", "plain", 0, false)))
+    let .Some(entry) = w.model.selected() else { assert false; return }
+    let .Some(playback) = w.model.play_music(entry) else { assert false; return }
+    assert playback.load.serial_number() == 2
+    // A chunk for the retired load is stale.
+    let stale = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "d", "plain", 3, false)))
+    assert stale[0].contains("\"refusal\":\"stale_load\"")
+    // The staging is still bound to the retired load: a non-zero start on the
+    // new load refuses, while start 0 resets onto the new load.
+    let bound = w.dispatch(wl_cmd(5, "lyrics.project", wl_args(2, "d", "plain", 3, false)))
+    assert bound[0].contains("\"refusal\":\"stale_request\"")
+    let fresh = w.dispatch(wl_cmd(6, "lyrics.project", wl_args(2, "d", "plain", 0, false)))
+    assert fresh[0].contains("\"lyrics_status\":\"pending\"")
+    assert fresh[0].contains("\"received_bytes\":\"1\"")
+}
+
+test "lyrics.project refuses a retired client generation" {
+    let w = wl_playing_session()?
+    let stale = wl_cmd(3, "lyrics.project", wl_args(1, "x", "plain", 0, true))
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    let replies = w.dispatch(stale)
+    assert replies[0].contains("\"refusal\":\"stale_client\"")
+}
+
+// ---------------------------------------------------------------------------
+// Bound, replay and read-only contract
+// ---------------------------------------------------------------------------
+
+test "lyrics.project refuses chunks beyond the 256KiB transfer bound" {
+    let w = wl_playing_session()?
+    let big = std.text.repeat("x", MAX_WIRE_LYRICS_BYTES)
+    let at_bound = WireLyricsProject {
+        load: WireLoad { session: 6, serial: 1 },
+        text: move big, format: .Plain, start: 0, final: false
+    }
+    let accepted = w.dispatch_lyrics_project(3, 6, at_bound)
+    assert accepted[0].contains("\"received_bytes\":\"262144\"")
+    let one_more = WireLyricsProject {
+        load: WireLoad { session: 6, serial: 1 },
+        text: "x", format: .Plain, start: MAX_WIRE_LYRICS_BYTES, final: false
+    }
+    let refused = w.dispatch_lyrics_project(4, 6, one_more)
+    assert refused[0].contains("\"status\":\"refused\"")
+    assert refused[0].contains("\"refusal\":\"lyrics_too_large\"")
+    // The refused chunk did not advance the staging: the offset it would have
+    // reached is stale, and the staged offset still accepts an empty chunk.
+    let probe = WireLyricsProject {
+        load: WireLoad { session: 6, serial: 1 },
+        text: "", format: .Plain, start: MAX_WIRE_LYRICS_BYTES + 1, final: false
+    }
+    let stale_probe = w.dispatch_lyrics_project(5, 6, probe)
+    assert stale_probe[0].contains("\"refusal\":\"stale_request\"")
+}
+
+test "lyrics.project commands stay within the 4096-byte decoder bound" {
+    let w = wl_playing_session()?
+    let big = std.text.repeat("x", 4200)
+    let replies = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, big, "plain", 0, false)))
+    assert replies.len() == 1
+    assert replies[0].contains("\"error\":\"malformed\"")
+}
+
+test "lyrics.project replays are fenced by request ids and chunk offsets" {
+    let w = wl_playing_session()?
+    let cmd = wl_cmd(3, "lyrics.project", wl_args(1, "abc", "plain", 0, false))
+    let first = w.dispatch(cmd)
+    assert first[0].contains("\"lyrics_status\":\"pending\"")
+    // Identical replay with the same request id.
+    let dup = w.dispatch(cmd)
+    assert dup[0].contains("duplicate_request")
+    // The transfer moves on; replaying the second chunk with a fresh id but a
+    // stale offset refuses.
+    let _ = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "def", "plain", 3, false)))
+    let replay = w.dispatch(wl_cmd(5, "lyrics.project", wl_args(1, "def", "plain", 3, false)))
+    assert replay[0].contains("\"refusal\":\"stale_request\"")
+    // After the final chunk the staging is discarded, so replaying the final
+    // chunk with a fresh id refuses as well.
+    let fin = w.dispatch(wl_cmd(6, "lyrics.project", wl_args(1, "g", "plain", 6, true)))
+    assert fin[0].contains("\"lyrics_status\":\"plain\"")
+    let fin_replay = w.dispatch(wl_cmd(7, "lyrics.project", wl_args(1, "g", "plain", 6, true)))
+    assert fin_replay[0].contains("\"refusal\":\"stale_request\"")
+}
+
+test "lyrics.project emits no event and consumes no sequence" {
+    let w = wl_playing_session()?
+    let _ = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "abc", "plain", 0, false)))
+    let _ = w.dispatch(wl_cmd(4, "lyrics.project", wl_args(1, "d", "plain", 3, true)))
+    // A subsequent mutation still sees the first event sequence.
+    let save = w.dispatch(wl_cmd(5, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert save.len() == 2
+    assert save[1].contains("\"kind\":\"event\"")
+    assert save[1].contains("\"seq\":\"1\"")
+}
+
+test "lyrics.project malformed args are protocol errors" {
+    let w = wl_playing_session()?
+    let bad_format = w.dispatch(wl_cmd(3, "lyrics.project", wl_args(1, "x", "word", 0, true)))
+    assert bad_format[0].contains("\"error\":\"malformed\"")
+    let extra = w.dispatch(wl_cmd(4, "lyrics.project", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"text\":\"x\",\"format\":\"plain\",\"start\":\"0\",\"final\":true,\"offset\":\"0\"}"))
+    assert extra[0].contains("\"error\":\"unknown_field\"")
+    let numeric_start = w.dispatch(wl_cmd(5, "lyrics.project", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"text\":\"x\",\"format\":\"plain\",\"start\":0,\"final\":true}"))
+    assert numeric_start[0].contains("\"error\":\"malformed\"")
+}

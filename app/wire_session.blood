@@ -22,13 +22,20 @@ pub struct WireSession {
     priv queue_revision: u64
     priv playlist_dir_revision: u64
     priv bookmark_revision: u64
+    // Wave-6 lyrics state: the projection that applies finalized lyrics and
+    // the one-load chunk staging for lyrics.project. Session-local like
+    // search_history: WireSession has no snapshot format, so no existing
+    // checkpoint bytes change.
+    priv lyrics_projection: LyricsProjection
+    priv lyrics_staging: Option<WireLyricsStaging>
 }
 
 pub fn WireSession.new(move model: Application) -> WireSession {
     WireSession {
         model: move model, ready: false, last: .None, seq: 0, next_playlist_id: 1,
         search_history: vehicoule.SearchHistory.new(),
-        queue_revision: 0, playlist_dir_revision: 0, bookmark_revision: 0
+        queue_revision: 0, playlist_dir_revision: 0, bookmark_revision: 0,
+        lyrics_projection: LyricsProjection.new(), lyrics_staging: .None
     }
 }
 
@@ -311,6 +318,9 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     }
     if cmd.op is .SettingsSet(args) {
         return w.dispatch_settings_set(id, s, args)
+    }
+    if cmd.op is .LyricsProject(args) {
+        return w.dispatch_lyrics_project(id, s, args)
     }
     let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
     let serial = p.load.serial_number()

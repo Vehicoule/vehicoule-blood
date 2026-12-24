@@ -10,6 +10,8 @@ pub enum ReplyRefusal {
     MissingOccurrence
     InvalidName
     InvalidSetting
+    /// A lyrics.project chunk would push the transfer past its byte bound.
+    LyricsTooLarge
 }
 
 @derive(Copy, Eq)
@@ -238,6 +240,7 @@ priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
         .MissingOccurrence => "missing_occurrence"
         .InvalidName => "invalid_name"
         .InvalidSetting => "invalid_setting"
+        .LyricsTooLarge => "lyrics_too_large"
     }
 }
 
@@ -1691,6 +1694,37 @@ pub fn wire_history_recent(id: u64, session: u64, total: u64, items: [vehicoule.
         value: ReplyHistoryRecentValue {
             total: reply_u64(total),
             items: move wire_items
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyLyricsValue {
+    lyrics_status: str
+    received_bytes: str
+}
+
+@derive(std.Json)
+priv struct ReplyLyricsResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyLyricsValue
+}
+
+/// Encode a lyrics.project reply: the transfer status and the total received
+/// UTF-8 bytes as decimal strings. The reply never echoes the lyrics text,
+/// carries a null change and emits no event.
+pub fn wire_lyrics_project(id: u64, session: u64, move lyrics_status: str, received_bytes: u64) -> str {
+    std.json.encode(ReplyLyricsResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyLyricsValue {
+            lyrics_status: move lyrics_status,
+            received_bytes: reply_u64(received_bytes)
         }
     })
 }

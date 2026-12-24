@@ -1,0 +1,303 @@
+namespace bridgeprobe
+
+// Tests for the bounded, chunked lyrics.project API v1 operation over the
+// durable wire bridge (app/wire_lyrics.blood). These prove: read-only
+// classification for persistence, ordered Unicode chunk staging with UTF-8
+// byte offsets, projection finalization for both formats, stale-load and
+// stale-client fences, malformed and oversized command refusal, the 256 KiB
+// transfer bound, replay fences, and that the checkpoint file is never
+// written by lyrics.project and stays restartable.
+
+priv fn wl_cmd(id: u64, session: u64, gen: u64, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"lyrics.project\",\"args\":${args}}"
+}
+
+/// One lyrics.project args object. text is interpolated raw, so callers pass
+/// JSON-escaped content (for example \\n for a newline inside an LRC source).
+priv fn wl_args(session: u64, serial: u64, text: str, format: str, start: u64, final: bool) -> str {
+    let session_str = ""
+    session_str.push_u64(session)
+    let serial_str = ""
+    serial_str.push_u64(serial)
+    let start_str = ""
+    start_str.push_u64(start)
+    let final_str = if final { "true" } else { "false" }
+    "{\"load\":{\"session\":\"${session_str}\",\"serial\":\"${serial_str}\"},\"text\":\"${text}\",\"format\":\"${format}\",\"start\":\"${start_str}\",\"final\":${final_str}}"
+}
+
+/// Enqueue one track and start playing it on a fresh app checkpoint, which
+/// puts the active music load at serial 1.
+priv fn wl_enqueue_play(handle: u64, session: u64, track_id: u64, id: u64) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    let track_str = ""
+    track_str.push_u64(track_id)
+    let session_str = ""
+    session_str.push_u64(session)
+    let _ = bridge_send_ok(handle, bridge_cmd(id, session, 1, "queue.enqueue", "{\"track_id\":\"${track_str}\"}"))?
+    bridge_send_ok(handle, bridge_cmd(id + 1, session, 1, "playback.play", "{\"entry\":{\"session\":\"${session_str}\",\"serial\":\"1\"}}"))?
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+test "lyrics project is classified read-only for persistence" {
+    let cmd = wl_cmd(1, 6, 1, wl_args(6, 1, "x", "plain", 0, true))
+    assert !is_mutating_command(cmd)
+    // Sanity: a mutating op still classifies as mutating.
+    assert is_mutating_command(bridge_cmd(2, 6, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))
+}
+
+// ---------------------------------------------------------------------------
+// Unicode staging and the read-only checkpoint contract
+// ---------------------------------------------------------------------------
+
+test "lyrics project stages Unicode chunks and never writes the checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-unicode-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(90, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 90)?
+        let _ = wl_enqueue_play(h, 90, 42, 3)?
+
+        // Capture the checkpoint bytes after the mutating setup settles.
+        let before = std.sys.Fs.read(db)?
+
+        // "é" is 2 UTF-8 bytes, "世界" 6 bytes, "🎵" 4 bytes.
+        let a = bridge_send_ok(h, wl_cmd(5, 90, 1, wl_args(90, 1, "é", "plain", 0, false)))?
+        assert a.contains("\"status\":\"applied\"")
+        assert a.contains("\"change\":null")
+        assert a.contains("\"lyrics_status\":\"pending\"")
+        assert a.contains("\"received_bytes\":\"2\"")
+        assert !a.contains("é")
+        assert !a.contains("\"kind\":\"event\"")
+        let b = bridge_send_ok(h, wl_cmd(6, 90, 1, wl_args(90, 1, "世界", "plain", 2, false)))?
+        assert b.contains("\"received_bytes\":\"8\"")
+        let c = bridge_send_ok(h, wl_cmd(7, 90, 1, wl_args(90, 1, "🎵", "plain", 8, true)))?
+        assert c.contains("\"lyrics_status\":\"plain\"")
+        assert c.contains("\"received_bytes\":\"12\"")
+        assert !c.contains("🎵")
+        assert !c.contains("\"kind\":\"event\"")
+
+        // Read-only for the checkpoint: the database file is byte-identical.
+        let after = std.sys.Fs.read(db)?
+        assert before.len() == after.len()
+        for i in 0..before.len() {
+            assert before[i] == after[i]
+        }
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finalization
+// ---------------------------------------------------------------------------
+
+test "lyrics project applies synced lyrics on the durable bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-synced-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(91, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 91)?
+        let _ = wl_enqueue_play(h, 91, 42, 3)?
+        let lrc = "[00:01.00]First line\\n[00:02.00]Second line\\n"
+        let reply = bridge_send_ok(h, wl_cmd(5, 91, 1, wl_args(91, 1, lrc, "synced", 0, true)))?
+        assert reply.contains("\"lyrics_status\":\"synced\"")
+        assert reply.contains("\"received_bytes\":\"43\"")
+        assert reply.contains("\"change\":null")
+        assert !reply.contains("First line")
+        assert !reply.contains("\"kind\":\"event\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Load and client fences
+// ---------------------------------------------------------------------------
+
+test "lyrics project refuses stale loads over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-stale-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(92, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 92)?
+        let _ = wl_enqueue_play(h, 92, 42, 3)?
+
+        // Wrong load serial.
+        let wrong = bridge_send_ok(h, wl_cmd(5, 92, 1, wl_args(92, 99, "x", "plain", 0, true)))?
+        assert wrong.contains("\"status\":\"refused\"")
+        assert wrong.contains("\"refusal\":\"stale_load\"")
+
+        // Stage on load 1, then replace the active load.
+        let _ = bridge_send_ok(h, wl_cmd(6, 92, 1, wl_args(92, 1, "abc", "plain", 0, false)))?
+        let new_serial = wire_replace_load(h)
+        assert new_serial == 2
+        let stale = bridge_send_ok(h, wl_cmd(7, 92, 1, wl_args(92, 1, "d", "plain", 3, false)))?
+        assert stale.contains("\"refusal\":\"stale_load\"")
+        // The staging is still bound to the retired load: a non-zero start on
+        // the new load refuses, while start 0 resets onto the new load.
+        let bound = bridge_send_ok(h, wl_cmd(8, 92, 1, wl_args(92, 2, "d", "plain", 3, false)))?
+        assert bound.contains("\"refusal\":\"stale_request\"")
+        let fresh = bridge_send_ok(h, wl_cmd(9, 92, 1, wl_args(92, 2, "d", "plain", 0, false)))?
+        assert fresh.contains("\"lyrics_status\":\"pending\"")
+        assert fresh.contains("\"received_bytes\":\"1\"")
+        assert wire_close(h)
+    }
+}
+
+test "lyrics project refuses a retired client generation over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-gen-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(93, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 93)?
+        let _ = wl_enqueue_play(h, 93, 42, 3)?
+        let stale = bridge_send_ok(h, wl_cmd(5, 93, 99, wl_args(93, 1, "x", "plain", 0, true)))?
+        assert stale.contains("\"refusal\":\"stale_client\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Malformed and oversized commands
+// ---------------------------------------------------------------------------
+
+test "lyrics project rejects malformed and oversized commands over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-malformed-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(94, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 94)?
+        let _ = wl_enqueue_play(h, 94, 42, 3)?
+
+        let bad_format = bridge_send_ok(h, wl_cmd(5, 94, 1, wl_args(94, 1, "x", "word", 0, true)))?
+        assert bad_format.contains("\"error\":\"malformed\"")
+        let extra = bridge_send_ok(h, wl_cmd(6, 94, 1, "{\"load\":{\"session\":\"94\",\"serial\":\"1\"},\"text\":\"x\",\"format\":\"plain\",\"start\":\"0\",\"final\":true,\"offset\":\"0\"}"))?
+        assert extra.contains("\"error\":\"unknown_field\"")
+
+        // The wire decoder stays at 4096 bytes per command: an oversized
+        // envelope is refused before dispatch with no pending response.
+        let big = std.text.repeat("x", 4200)
+        assert wire_send(h, std.bytes.of_str(wl_cmd(7, 94, 1, wl_args(94, 1, big, "plain", 0, false)))) == -1
+        // The handle stays usable afterwards.
+        let ok = bridge_send_ok(h, wl_cmd(8, 94, 1, wl_args(94, 1, "x", "plain", 0, true)))?
+        assert ok.contains("\"lyrics_status\":\"plain\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer bound
+// ---------------------------------------------------------------------------
+
+test "lyrics project refuses chunks beyond the 256KiB bound over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-overflow-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(95, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 95)?
+        let _ = wl_enqueue_play(h, 95, 42, 3)?
+
+        // 3800-byte chunks keep every command inside the 4096-byte decoder
+        // bound; 69 chunks would pass 262144 bytes in total.
+        let chunk = std.text.repeat("x", 3800)
+        let start: u64 = 0
+        let id: u64 = 5
+        let refused = false
+        loop {
+            let reply = bridge_send_ok(h, wl_cmd(id, 95, 1, wl_args(95, 1, chunk, "plain", start, false)))?
+            if reply.contains("\"refusal\":\"lyrics_too_large\"") {
+                refused = true
+                break
+            }
+            assert reply.contains("\"lyrics_status\":\"pending\"")
+            start += 3800
+            id += 1
+            if id > 200 { break }
+        }
+        assert refused
+        assert start == 258400
+
+        // The refused chunk did not advance the staging: the offset it would
+        // have reached is stale, and the staged offset still accepts a chunk.
+        // Fresh request ids: the refused chunk already consumed its own id.
+        let advanced: u64 = start + 3800
+        let probe = bridge_send_ok(h, wl_cmd(id + 1, 95, 1, wl_args(95, 1, "y", "plain", advanced, false)))?
+        assert probe.contains("\"refusal\":\"stale_request\"")
+        let fits = bridge_send_ok(h, wl_cmd(id + 2, 95, 1, wl_args(95, 1, "y", "plain", start, false)))?
+        assert fits.contains("\"lyrics_status\":\"pending\"")
+        let fits_str = ""
+        fits_str.push_u64(start + 1)
+        assert fits.contains("\"received_bytes\":\"${fits_str}\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay fences
+// ---------------------------------------------------------------------------
+
+test "lyrics project replays are fenced over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-replay-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(96, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 96)?
+        let _ = wl_enqueue_play(h, 96, 42, 3)?
+
+        let cmd = wl_cmd(5, 96, 1, wl_args(96, 1, "abc", "plain", 0, false))
+        let first = bridge_send_ok(h, cmd)?
+        assert first.contains("\"lyrics_status\":\"pending\"")
+        // Identical replay with the same request id.
+        let dup = bridge_send_ok(h, cmd)?
+        assert dup.contains("duplicate_request")
+        // After the final chunk the staging is discarded, so replaying the
+        // final chunk with a fresh id refuses.
+        let fin = bridge_send_ok(h, wl_cmd(6, 96, 1, wl_args(96, 1, "d", "plain", 3, true)))?
+        assert fin.contains("\"lyrics_status\":\"plain\"")
+        let fin_replay = bridge_send_ok(h, wl_cmd(7, 96, 1, wl_args(96, 1, "d", "plain", 3, true)))?
+        assert fin_replay.contains("\"refusal\":\"stale_request\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold restart
+// ---------------------------------------------------------------------------
+
+test "lyrics project leaves the durable checkpoint restartable" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wl-restart-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "lyrics.db")
+        let h = app_open(97, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 97)?
+        let _ = wl_enqueue_play(h, 97, 42, 3)?
+        let lrc = "[00:01.00]First line\\n"
+        let reply = bridge_send_ok(h, wl_cmd(5, 97, 1, wl_args(97, 1, lrc, "synced", 0, true)))?
+        assert reply.contains("\"lyrics_status\":\"synced\"")
+        assert wire_close(h)
+
+        // Cold restart on a fresh session: the persisted queue is intact.
+        let again = app_open(98, std.bytes.of_str(db))
+        assert again != 0
+        bridge_hello_attach(again, 98)?
+        let queue = bridge_send_ok(again, bridge_cmd(3, 98, 1, "queue.list", "{}"))?
+        assert queue.contains("\"track_id\":\"42\"")
+        assert wire_close(again)
+    }
+}

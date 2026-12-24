@@ -6,4 +6,5 @@ trap 'rm -rf "$out"' EXIT
 (cd ../compat && blood build --dev -o "$out/compat")
 "${DART:-dart}" wire_test.dart
 "${DART:-dart}" client_test.dart
+"${DART:-dart}" lyrics_project_test.dart
 "${DART:-dart}" replay.dart "$out/compat"

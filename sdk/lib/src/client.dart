@@ -893,6 +893,10 @@ class BridgeClient {
   String? _generation;
   BigInt? _lastEventSeq;
 
+  /// Whether a [projectLyrics] call is currently streaming chunks; a second
+  /// call while one is in flight is rejected with [StateError].
+  bool _lyricsProjectInFlight = false;
+
   /// Broadcasts every validated event belonging to the current attachment
   /// generation. Events tagged with a retired generation are silently dropped
   /// and never emitted. Closed by [close].
@@ -1211,6 +1215,234 @@ class BridgeClient {
       },
     );
     return result;
+  }
+
+  /// Maximum UTF-8 bytes accepted for one lyrics projection, matching the
+  /// Blood `MAX_PLAIN_BYTES` cap of 256 KiB.
+  static const int _maxLyricsBytes = 262144;
+
+  /// API v1 commands are limited to 4096 UTF-8 bytes on the wire.
+  static const int _maxCommandBytes = 4096;
+
+  /// Streams [text] to the host as a `lyrics.project` projection on [load],
+  /// chunked so every command fits the 4096-byte API v1 limit even under a
+  /// maximal envelope. [synced] selects the `synced` format (timed lyrics)
+  /// instead of `plain`. Returns true when the host accepted the final chunk
+  /// with the requested format; false when the final chunk settled as
+  /// `unavailable`.
+  ///
+  /// The text is capped at 256 KiB of UTF-8 and must be well-formed UTF-16
+  /// (no unpaired surrogates), so every chunk boundary lands on a Unicode
+  /// code point boundary and every `start` offset is an exact UTF-8 byte
+  /// offset. Chunks carry the cumulative byte offset in `start` and only the
+  /// last carries `final: true`. Every reply must arrive with `change: null`
+  /// and no events, report the expected cumulative `received_bytes`, answer
+  /// `pending` on non-final chunks, and answer the requested format or
+  /// `unavailable` on the final chunk; anything else raises
+  /// [BridgeProtocolException]. A second call while one is in flight raises
+  /// [StateError]; transport, refusal and failure errors propagate.
+  /// Requires a prior [attach].
+  Future<bool> projectLyrics(
+    LoadRef load,
+    String text, {
+    required bool synced,
+  }) async {
+    _validateWellFormed(text);
+    if (utf8.encode(text).length > _maxLyricsBytes) {
+      throw ArgumentError.value(
+        text.length,
+        'text',
+        'exceeds the $_maxLyricsBytes-byte UTF-8 lyrics cap',
+      );
+    }
+    if (_lyricsProjectInFlight) {
+      throw StateError('a lyrics projection is already in flight');
+    }
+    _lyricsProjectInFlight = true;
+    try {
+      _requireSession();
+      if (_generation == null) {
+        throw StateError('attach before sending client-scoped commands');
+      }
+      final format = synced ? 'synced' : 'plain';
+      final chunks = _chunkLyricsProject(text);
+      var start = 0;
+      var accepted = false;
+      for (var index = 0; index < chunks.length; index++) {
+        final chunk = chunks[index];
+        final isFinal = index == chunks.length - 1;
+        final expected = start + utf8.encode(chunk).length;
+        await _send(
+          'lyrics.project',
+          <String, Object?>{
+            'load': <String, Object?>{
+              'session': load.session,
+              'serial': load.serial,
+            },
+            'text': chunk,
+            'format': format,
+            'start': '$start',
+            'final': isFinal,
+          },
+          withClient: true,
+          check: (reply, events) {
+            if (events.isNotEmpty) {
+              throw BridgeProtocolException(
+                'lyrics.project returned ${events.length} unexpected events',
+              );
+            }
+            final applied = _expectApplied(reply);
+            if (applied['change'] != null) {
+              throw BridgeProtocolException(
+                'lyrics.project returned unexpected change ${applied['change']}',
+              );
+            }
+            final value = applied['value'];
+            if (value is! Map) {
+              throw BridgeProtocolException(
+                'lyrics.project reply carries no value',
+              );
+            }
+            final map = value.cast<String, Object?>();
+            final status = map['lyrics_status'];
+            final received = map['received_bytes'];
+            if (status is! String || received is! String) {
+              throw BridgeProtocolException(
+                'lyrics.project value has bad fields',
+              );
+            }
+            if (received != '$expected') {
+              throw BridgeProtocolException(
+                'lyrics.project received_bytes $received does not match '
+                'the expected cumulative $expected',
+              );
+            }
+            if (isFinal) {
+              if (status != format && status != 'unavailable') {
+                throw BridgeProtocolException(
+                  'lyrics.project final status $status is neither $format '
+                  'nor unavailable',
+                );
+              }
+              accepted = status == format;
+            } else if (status != 'pending') {
+              throw BridgeProtocolException(
+                'lyrics.project non-final status $status is not pending',
+              );
+            }
+          },
+        );
+        start = expected;
+      }
+      return accepted;
+    } finally {
+      _lyricsProjectInFlight = false;
+    }
+  }
+
+  /// Throws [ArgumentError] when [text] holds an unpaired surrogate, which
+  /// has no faithful UTF-8 byte offset on the wire.
+  static void _validateWellFormed(String text) {
+    for (var index = 0; index < text.length; index++) {
+      final unit = text.codeUnitAt(index);
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (index + 1 >= text.length) {
+          throw ArgumentError.value(
+            text,
+            'text',
+            'contains an unpaired surrogate at $index',
+          );
+        }
+        final low = text.codeUnitAt(index + 1);
+        if (low < 0xdc00 || low > 0xdfff) {
+          throw ArgumentError.value(
+            text,
+            'text',
+            'contains an unpaired surrogate at $index',
+          );
+        }
+        index++;
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        throw ArgumentError.value(
+          text,
+          'text',
+          'contains an unpaired surrogate at $index',
+        );
+      }
+    }
+  }
+
+  /// Splits [text] into `lyrics.project` chunks whose JSON-escaped content
+  /// keeps each whole command within 4096 UTF-8 bytes under a maximal
+  /// envelope: every decimal field (request id, session, generation, load
+  /// and start) at its 20-digit u64 width, the longer `synced` format word
+  /// and `final: false`. Chunks split only at Unicode code point boundaries,
+  /// so no surrogate pair is ever divided. Empty text yields one empty
+  /// final chunk.
+  List<String> _chunkLyricsProject(String text) {
+    const wide = '18446744073709551615';
+    final template = <String, Object?>{
+      'v': 1,
+      'kind': 'command',
+      'id': wide,
+      'session': wide,
+      'client': <String, Object?>{'session': wide, 'generation': wide},
+      'op': 'lyrics.project',
+      'args': <String, Object?>{
+        'load': <String, Object?>{'session': wide, 'serial': wide},
+        'text': '',
+        'format': 'synced',
+        'start': wide,
+        'final': false,
+      },
+    };
+    // The template carries an empty text; a real command replaces those two
+    // quote bytes with the escaped chunk between them, so the escaped
+    // content budget is what remains of the 4096-byte command limit. Every
+    // real envelope field is no wider than its template counterpart.
+    final budget = _maxCommandBytes - utf8.encode(jsonEncode(template)).length;
+    if (budget < 6) {
+      throw StateError('lyrics.project envelope leaves no room for text');
+    }
+    // Code-unit offsets of every Unicode code point boundary.
+    final boundaries = <int>[0];
+    var index = 0;
+    while (index < text.length) {
+      final unit = text.codeUnitAt(index);
+      if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length) {
+        final low = text.codeUnitAt(index + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          index += 2;
+          boundaries.add(index);
+          continue;
+        }
+      }
+      index += 1;
+      boundaries.add(index);
+    }
+    int escapedSize(int from, int to) =>
+        utf8.encode(jsonEncode(text.substring(from, to))).length - 2;
+    final chunks = <String>[];
+    var start = 0;
+    while (start < boundaries.length - 1) {
+      // Largest code-point prefix whose escaped size fits the budget;
+      // escaped size never shrinks as the prefix grows, so binary search
+      // applies. One code point escapes to at most 6 bytes, within budget.
+      var low = start + 1;
+      var high = boundaries.length - 1;
+      while (low < high) {
+        final mid = (low + high + 1) ~/ 2;
+        if (escapedSize(boundaries[start], boundaries[mid]) <= budget) {
+          low = mid;
+        } else {
+          high = mid - 1;
+        }
+      }
+      chunks.add(text.substring(boundaries[start], boundaries[low]));
+      start = low;
+    }
+    if (chunks.isEmpty) chunks.add('');
+    return chunks;
   }
 
   /// Reads all queue occurrences, the selected entry, and active playback
