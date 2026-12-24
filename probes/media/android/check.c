@@ -400,3 +400,125 @@ JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_QueueMediaSessionCheck_run
     blood_thread_leave();
     return trap ? -1 : (jlong)code;
 }
+
+// Album browse refresh with repeated occurrences and credits runs the whole
+// three-session scenario synchronously on the media-check worker thread.
+// Returns 0 on full pass, the Blood step code on failure, -1 on trap or bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_AlbumRefreshCheck_albumRefreshCheck(
+        JNIEnv *env, jclass type, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) return -1;
+    int64_t code = vc_album_refresh_check((const uint8_t *)db, strlen(db));
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}
+
+// SAF URI grant revocation + relink session runs strictly on the media-check
+// worker thread. Mirrors the LocalFileRelinkCheck pattern but for
+// ContentProvider URI grants enforced by ProbeDocumentsProvider.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safOpen(
+        JNIEnv *env, jclass type, jlong session) {
+    (void)env; (void)type;
+    if (session <= 0 || blood_thread_enter() != 0) return 0;
+    uint64_t handle = vc_saf_open((uint64_t)session);
+    if (!handle || blood_last_trap_code()) {
+        blood_thread_leave();
+        return 0;
+    }
+    return (jlong)handle;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safVerify(
+        JNIEnv *env, jclass type, jlong handle, jlong fileId, jlong kind) {
+    (void)env; (void)type;
+    if (handle == 0 || fileId <= 0 || kind <= 0) return JNI_FALSE;
+    bool ok = vc_saf_verify((uint64_t)handle, (uint64_t)fileId, (uint64_t)kind);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safRevoke(
+        JNIEnv *env, jclass type, jlong handle, jlong fileId, jlong kind) {
+    (void)env; (void)type;
+    if (handle == 0 || fileId <= 0 || kind <= 0) return JNI_FALSE;
+    bool ok = vc_saf_revoke((uint64_t)handle, (uint64_t)fileId, (uint64_t)kind);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safResolved(
+        JNIEnv *env, jclass type, jlong handle, jlong kind) {
+    (void)env; (void)type;
+    if (handle == 0 || kind <= 0) return 0;
+    uint64_t id = vc_saf_resolved((uint64_t)handle, (uint64_t)kind);
+    return blood_last_trap_code() ? 0 : (jlong)id;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safIsFavorite(
+        JNIEnv *env, jclass type, jlong handle, jlong kind) {
+    (void)env; (void)type;
+    if (handle == 0 || kind <= 0) return JNI_FALSE;
+    bool fav = vc_saf_is_favorite((uint64_t)handle, (uint64_t)kind);
+    return (fav && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safSetPosition(
+        JNIEnv *env, jclass type, jlong handle, jlong ms) {
+    (void)env; (void)type;
+    if (handle == 0 || ms < 0) return JNI_FALSE;
+    bool ok = vc_saf_set_position((uint64_t)handle, (uint64_t)ms);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safSetBookmark(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    if (handle == 0) return JNI_FALSE;
+    bool ok = vc_saf_set_bookmark((uint64_t)handle);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safCheckBookmark(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    if (handle == 0) return JNI_FALSE;
+    bool ok = vc_saf_check_bookmark((uint64_t)handle);
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safPosition(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    if (handle == 0) return 0;
+    uint64_t pos = vc_saf_position((uint64_t)handle);
+    return blood_last_trap_code() ? 0 : (jlong)pos;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safSave(
+        JNIEnv *env, jclass type, jlong handle, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (handle == 0 || !copy_path(env, path, db, sizeof(db))) return JNI_FALSE;
+    bool ok = vc_saf_save((uint64_t)handle, (const uint8_t *)db, strlen(db));
+    return (ok && !blood_last_trap_code()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safRestoreCheck(
+        JNIEnv *env, jclass type, jbyteArray path) {
+    (void)type;
+    char db[4096];
+    if (!copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) return JNI_FALSE;
+    bool ok = vc_saf_restore_check((const uint8_t *)db, strlen(db));
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_vehicoule_mediacheck_SafUriGrantCheck_safClose(
+        JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    bool ok = handle != 0 && vc_saf_close((uint64_t)handle);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return (ok && !trap) ? JNI_TRUE : JNI_FALSE;
+}

@@ -18,7 +18,7 @@ blood build mediaprobe.android_resume --emit cdylib --emit-header "$work/media.h
     --target aarch64-linux-android -o "$lib/libmediaresume.so"
 "$ndk/aarch64-linux-android30-clang" -shared -fPIC -Wall -Werror -I"$work" android/check.c \
     -L"$lib" -lmediaresume -Wl,-z,defs,-z,max-page-size=16384 -o "$lib/libmediacheck.so"
-"$JAVA_HOME/bin/javac" --release 11 -encoding UTF-8 -classpath "$platform" -d "$work/classes" android/Check.java android/BookCheck.java android/AudioCheck.java android/VideoCheck.java android/OfflineCopy.java android/FocusAudioCheck.java android/LocalFileRelinkCheck.java android/ReadWhileListeningCheck.java android/QueueRestoreCheck.java android/VideoTracksCheck.java android/DownloadFallbackCheck.java android/DecoderDeadlineCheck.java android/QueueMediaSessionCheck.java
+"$JAVA_HOME/bin/javac" --release 11 -encoding UTF-8 -classpath "$platform" -d "$work/classes" android/Check.java android/BookCheck.java android/AudioCheck.java android/VideoCheck.java android/OfflineCopy.java android/FocusAudioCheck.java android/LocalFileRelinkCheck.java android/ReadWhileListeningCheck.java android/QueueRestoreCheck.java android/VideoTracksCheck.java android/DownloadFallbackCheck.java android/DecoderDeadlineCheck.java android/QueueMediaSessionCheck.java android/AlbumRefreshCheck.java android/ProbeDocumentsProvider.java android/SafUriGrantCheck.java
 "$tools/d8" --min-api 30 --lib "$platform" --output "$work" "$work/classes/org/vehicoule/mediacheck/"*.class
 "$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml --min-sdk-version 30 \
     --target-sdk-version 36 --version-code 1 --version-name 1.0 -o "$work/base.apk"

@@ -92,7 +92,9 @@ public final class Check extends Activity {
                     + "\n" + check("Video tracks and alternate cuts", VideoTracksCheck::run)
                     + "\n" + check("HTTP download fallback", DownloadFallbackCheck::run)
                     + "\n" + check("Decoder cancellation deadline", DecoderDeadlineCheck::run)
-                    + "\n" + check("Queue MediaSession skip", dir -> QueueMediaSessionCheck.run(this, dir));
+                    + "\n" + check("Queue MediaSession skip", dir -> QueueMediaSessionCheck.run(this, dir))
+                    + "\n" + check("Album refresh with repeated occurrences", AlbumRefreshCheck::run)
+                    + "\n" + check("SAF URI grant revoke and relink", dir -> SafUriGrantCheck.run(this, dir));
             android.util.Log.i("MediaCheck", "Result:\n" + result);
             runOnUiThread(() -> status.setText(result));
         }, "media-check").start();

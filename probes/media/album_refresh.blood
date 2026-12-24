@@ -1,0 +1,230 @@
+namespace mediaprobe
+
+// Album browse refresh with repeated occurrences and credits across SQLite v5.
+// Three host sessions share only a checkpoint, never live loads. Session 1
+// builds a two-disc album whose Disc 2 track 1 repeats Recording 42 from
+// Disc 1 track 1, saves and favorites Recording 42, plays it to 850 ms and
+// persists. Session 2 restores, refreshes the album credits and adds a bonus
+// track (Recording 44 on Disc 2 track 2) while keeping both repeated
+// occurrences of Recording 42, then persists again. Session 3 cold-restarts
+// and asserts every refreshed fact survived. Returns 0 on full pass,
+// otherwise the non-zero step code of the first failure.
+
+priv const ALBUM_ID: u64 = 700
+
+priv fn build_session1_music() -> vehicoule.Music {
+    let music = vehicoule.Music.new()
+    let artist_a = vehicoule.Artist { id: 1 }
+    let artist_b = vehicoule.Artist { id: 2 }
+    music.put_artist(artist_a, vehicoule.ArtistInfo { name: "Artist Alpha" })
+    music.put_artist(artist_b, vehicoule.ArtistInfo { name: "Artist Beta" })
+    music.put_album(ALBUM_ID, vehicoule.AlbumInfo {
+        title: "Album 700",
+        artist: artist_a,
+        credits: [
+            vehicoule.ArtistCredit { name: "Artist Alpha", artist: .Some(artist_a) },
+            vehicoule.ArtistCredit { name: "Artist Beta", artist: .Some(artist_b) },
+        ],
+        artwork: .None
+    })
+    let rec42 = vehicoule.Recording { id: 42 }
+    let rec43 = vehicoule.Recording { id: 43 }
+    let _ = music.set_occurrences(ALBUM_ID, [
+        vehicoule.TrackOccurrence { recording: rec42, disc_number: .Some(1), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: rec43, disc_number: .Some(1), track_number: .Some(2) },
+        vehicoule.TrackOccurrence { recording: rec42, disc_number: .Some(2), track_number: .Some(1) },
+    ])
+    move music
+}
+
+priv fn verify_session1_pages(model: app.Application, music: vehicoule.Music) -> i64 {
+    let rec42 = vehicoule.Recording { id: 42 }
+    let rec43 = vehicoule.Recording { id: 43 }
+
+    // disc_page sees both discs.
+    let discs = app.disc_page(music, ALBUM_ID, 0, 10)
+    if discs.status != .Ready { return 1 }
+    if discs.total != 2 || discs.discs.len() != 2 { return 2 }
+    if discs.discs[0] != .Some(1) || discs.discs[1] != .Some(2) { return 3 }
+
+    // Disc 1 track page sees Recording 42 at track 1 and Recording 43 at track 2.
+    let disc1 = app.disc_track_page(model, music, ALBUM_ID, .Some(1), 0, 10)
+    if disc1.status != .Ready { return 4 }
+    if disc1.total != 2 || disc1.rows.len() != 2 { return 5 }
+    if disc1.rows[0].occurrence.recording != rec42 { return 6 }
+    if disc1.rows[0].occurrence.track_number != .Some(1) { return 7 }
+    if disc1.rows[1].occurrence.recording != rec43 { return 8 }
+    if disc1.rows[1].occurrence.track_number != .Some(2) { return 9 }
+
+    // Disc 2 track page sees the repeated occurrence of Recording 42 at track 1.
+    let disc2 = app.disc_track_page(model, music, ALBUM_ID, .Some(2), 0, 10)
+    if disc2.status != .Ready { return 10 }
+    if disc2.total != 1 || disc2.rows.len() != 1 { return 11 }
+    if disc2.rows[0].occurrence.recording != rec42 { return 12 }
+    if disc2.rows[0].occurrence.track_number != .Some(1) { return 13 }
+
+    // Both occurrences of Recording 42 are distinct rows.
+    if disc1.rows[0].occurrence == disc2.rows[0].occurrence { return 14 }
+    0
+}
+
+priv fn album_refresh_scenario(path: str) -> i64 needs { std.sys.Fs } {
+    let rec42 = vehicoule.Recording { id: 42 }
+    let rec43 = vehicoule.Recording { id: 43 }
+    let rec44 = vehicoule.Recording { id: 44 }
+    let track_item: vehicoule.Item = .Track(rec42)
+
+    // Session 1: build the album, save & favorite Recording 42, play to 850 ms.
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let resources = storage.Resources.new()
+    resources.music = build_session1_music()
+
+    if model.save(track_item) != .Saved(track_item) { return 20 }
+    if model.set_favorite(track_item, true) != .Favorite(track_item) { return 21 }
+
+    let entry = model.enqueue(rec42) catch { vehicoule.QueueExhausted { .. } => return 22 }
+    let .Some(playback) = model.play_music(entry) else { return 23 }
+    let load1 = playback.load
+    if model.position(load1, 850) != .Position(load1) { return 24 }
+    if !model.pause(load1) { return 25 }
+
+    // Verify disc_page and track_page see both discs and both occurrences.
+    let page_code = verify_session1_pages(model, resources.music)
+    if page_code != 0 { return 30 + page_code }
+
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), resources)
+    if !saved.is_ok() { return 50 }
+
+    // Session 2: restore, refresh album credits, add bonus track Recording 44.
+    let .Ok(state) = try storage.load(path, 2) else { return 51 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 52 }
+    if !restored.is_favorite(track_item) { return 53 }
+    if restored.items().len() != 1 || restored.items()[0] != track_item { return 54 }
+
+    // Refresh: update album title/artist credit and add bonus track on Disc 2.
+    let refreshed_music = state.resources.music
+    let artist_a = vehicoule.Artist { id: 1 }
+    let artist_b = vehicoule.Artist { id: 2 }
+    let artist_c = vehicoule.Artist { id: 3 }
+    refreshed_music.put_artist(artist_c, vehicoule.ArtistInfo { name: "Artist Gamma" })
+    refreshed_music.put_album(ALBUM_ID, vehicoule.AlbumInfo {
+        title: "Album 700 (Remastered)",
+        artist: artist_a,
+        credits: [
+            vehicoule.ArtistCredit { name: "Artist Alpha", artist: .Some(artist_a) },
+            vehicoule.ArtistCredit { name: "Artist Beta", artist: .Some(artist_b) },
+            vehicoule.ArtistCredit { name: "Artist Gamma", artist: .Some(artist_c) },
+        ],
+        artwork: .None
+    })
+    let _ = refreshed_music.set_occurrences(ALBUM_ID, [
+        vehicoule.TrackOccurrence { recording: rec42, disc_number: .Some(1), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: rec43, disc_number: .Some(1), track_number: .Some(2) },
+        vehicoule.TrackOccurrence { recording: rec42, disc_number: .Some(2), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: rec44, disc_number: .Some(2), track_number: .Some(2) },
+    ])
+
+    // Verify refreshed disc_page and track_page.
+    let discs2 = app.disc_page(refreshed_music, ALBUM_ID, 0, 10)
+    if discs2.status != .Ready { return 60 }
+    if discs2.total != 2 || discs2.discs.len() != 2 { return 61 }
+    if discs2.discs[0] != .Some(1) || discs2.discs[1] != .Some(2) { return 62 }
+
+    let disc1_v2 = app.disc_track_page(restored, refreshed_music, ALBUM_ID, .Some(1), 0, 10)
+    if disc1_v2.status != .Ready { return 63 }
+    if disc1_v2.total != 2 || disc1_v2.rows.len() != 2 { return 64 }
+    if disc1_v2.rows[0].occurrence.recording != rec42 { return 65 }
+    if disc1_v2.rows[1].occurrence.recording != rec43 { return 66 }
+
+    let disc2_v2 = app.disc_track_page(restored, refreshed_music, ALBUM_ID, .Some(2), 0, 10)
+    if disc2_v2.status != .Ready { return 67 }
+    if disc2_v2.total != 2 || disc2_v2.rows.len() != 2 { return 68 }
+    // Both repeated occurrences of Recording 42 survive the refresh.
+    if disc2_v2.rows[0].occurrence.recording != rec42 { return 69 }
+    if disc2_v2.rows[0].occurrence.track_number != .Some(1) { return 70 }
+    // Bonus track Recording 44 appears on Disc 2 track 2.
+    if disc2_v2.rows[1].occurrence.recording != rec44 { return 71 }
+    if disc2_v2.rows[1].occurrence.track_number != .Some(2) { return 72 }
+
+    // Recording 42 remains saved, favorited and at 850 ms.
+    if !restored.is_favorite(track_item) { return 73 }
+    let .Some(selected) = restored.selected() else { return 74 }
+    let .Some(resumed) = restored.play_music(selected) else { return 75 }
+    if resumed.position_ms != 850 { return 76 }
+    if !restored.pause(resumed.load) { return 77 }
+
+    // Verify refreshed album metadata is visible.
+    let .Some(album_info) = refreshed_music.album(ALBUM_ID) else { return 78 }
+    if album_info.title != "Album 700 (Remastered)" { return 79 }
+    if album_info.credits.len() != 3 { return 80 }
+
+    let refreshed_resources = storage.Resources {
+        music: move refreshed_music,
+        books: state.resources.books,
+        video: state.resources.video,
+        streams: state.resources.streams,
+        settings: state.resources.settings,
+        provider_refs: state.resources.provider_refs
+    }
+    let saved2 = try storage.save(path, restored.library_view(), restored.sessions_view(),
+        restored.metadata_view(), vehicoule.History.new(0), refreshed_resources)
+    if !saved2.is_ok() { return 81 }
+
+    // Session 3: cold restart, assert everything survived.
+    let .Ok(state3) = try storage.load(path, 3) else { return 82 }
+    let third = app.Application.restore(move state3.library, move state3.sessions, move state3.metadata)
+    if !third.active().is_none() { return 83 }
+    if !third.is_favorite(track_item) { return 84 }
+    if third.items().len() != 1 || third.items()[0] != track_item { return 85 }
+
+    let music3 = state3.resources.music
+    let .Some(album3) = music3.album(ALBUM_ID) else { return 86 }
+    if album3.title != "Album 700 (Remastered)" { return 87 }
+    if album3.credits.len() != 3 { return 88 }
+    if album3.credits[2].name != "Artist Gamma" { return 89 }
+
+    let discs3 = app.disc_page(music3, ALBUM_ID, 0, 10)
+    if discs3.status != .Ready { return 90 }
+    if discs3.total != 2 || discs3.discs.len() != 2 { return 91 }
+
+    let disc1_v3 = app.disc_track_page(third, music3, ALBUM_ID, .Some(1), 0, 10)
+    if disc1_v3.status != .Ready { return 92 }
+    if disc1_v3.total != 2 || disc1_v3.rows.len() != 2 { return 93 }
+    if disc1_v3.rows[0].occurrence.recording != rec42 { return 94 }
+    if disc1_v3.rows[0].occurrence.track_number != .Some(1) { return 95 }
+    if disc1_v3.rows[1].occurrence.recording != rec43 { return 96 }
+
+    let disc2_v3 = app.disc_track_page(third, music3, ALBUM_ID, .Some(2), 0, 10)
+    if disc2_v3.status != .Ready { return 97 }
+    if disc2_v3.total != 2 || disc2_v3.rows.len() != 2 { return 98 }
+    // Both repeated occurrences of Recording 42 at Disc 1 Track 1 and Disc 2 Track 1.
+    if disc2_v3.rows[0].occurrence.recording != rec42 { return 99 }
+    if disc2_v3.rows[0].occurrence.track_number != .Some(1) { return 100 }
+    // Bonus track Recording 44 at Disc 2 Track 2.
+    if disc2_v3.rows[1].occurrence.recording != rec44 { return 101 }
+    if disc2_v3.rows[1].occurrence.track_number != .Some(2) { return 102 }
+
+    // 850 ms resume point survived.
+    let .Some(final_selected) = third.selected() else { return 103 }
+    let .Some(final_resumed) = third.play_music(final_selected) else { return 104 }
+    if final_resumed.position_ms != 850 { return 105 }
+    0
+}
+
+@export("vc_album_refresh_check")
+pub fn android_album_refresh_check(input: [u8]) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { album_refresh_scenario(path) }
+}
+
+test "album refresh keeps repeated occurrences, credits and resume position across SQLite v5 restarts" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-album-refresh-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "album-refresh.db")
+        assert album_refresh_scenario(db) == 0
+    }
+}
