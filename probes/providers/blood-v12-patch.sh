@@ -20,7 +20,8 @@ root=${1:-}
 [ -n "$root" ] || fail "usage: blood-v12-patch.sh <scratch_root>"
 [ -d "$root" ] || fail "scratch root not found: $root"
 
-BLOOD_PLUGINS_REPO="${BLOOD_PLUGINS_REPO:-/Users/btw/Developer/vehicoule-plugins-blood}"
+here=$(cd "$(dirname "$0")" && pwd)
+BLOOD_PLUGINS_REPO="${BLOOD_PLUGINS_REPO:-$here/../../../vehicoule-plugins-blood}"
 STAGE_MJS="$BLOOD_PLUGINS_REPO/catalog/stage.mjs"
 YTM_WASM="$BLOOD_PLUGINS_REPO/plugins/ytm/ytm.wasm"
 LRCLIB_WASM="$BLOOD_PLUGINS_REPO/plugins/lrclib/lrclib.wasm"
@@ -48,10 +49,12 @@ host_sdk_ffi="$root/blood/probes/providers/host/src/sdk_ffi.rs"
 
 # ---- Step 1: Stage & dev-sign Blood WASM plugins with ephemeral keys ---------
 
-stage_dir=$(mktemp -d)
-catalog_out=$(mktemp -d)
-cleanup() { rm -rf "$stage_dir" "$catalog_out"; }
-trap cleanup EXIT
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 1' HUP INT TERM
+stage_dir="$scratch/stage"
+catalog_out="$scratch/catalog"
+mkdir "$stage_dir" "$catalog_out" "$scratch/signing"
 
 # Subset-check allowlist: WASM imports must be <= this set (preflight.rs L117).
 IMPORTS="extism:host/env/alloc,extism:host/env/free,extism:host/env/length,extism:host/env/length_unsafe,extism:host/env/load_u8,extism:host/env/load_u64,extism:host/env/store_u8,extism:host/env/store_u64,extism:host/env/input_length,extism:host/env/input_load_u8,extism:host/env/input_load_u64,extism:host/env/output_set,extism:host/env/error_set,extism:host/env/http_request,extism:host/env/http_status_code,extism:host/env/http_headers"
@@ -88,7 +91,7 @@ node "$STAGE_MJS" stage \
     --required-host-imports "$IMPORTS"
 
 echo "blood-v12-patch: dev-signing combined catalog (ephemeral keys in mktemp)..."
-node "$STAGE_MJS" dev-sign \
+TMPDIR="$scratch/signing" node "$STAGE_MJS" dev-sign \
     --stage "$stage_dir" \
     --out "$catalog_out" \
     --repository vehicule-plugins-blood \
