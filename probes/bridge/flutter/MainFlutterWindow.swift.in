@@ -1,0 +1,452 @@
+import Cocoa
+import FlutterMacOS
+import AVFoundation
+import MediaPlayer
+
+/// Runner window hosting the Flutter view controller and the native audio
+/// bridge. The bridge registers the same bloodprobe/audio method channel and
+/// bloodprobe/audio_events event channel as the Android MainActivity, backed
+/// by a real AVAudioEngine source node and MPNowPlayingInfoCenter /
+/// MPRemoteCommandCenter, so the Dart shell drives identical contracts on
+/// both platforms. Pure Apple frameworks; no dependencies.
+class MainFlutterWindow: NSWindow {
+  private var audioBridge: BloodAudioBridge?
+
+  override func awakeFromNib() {
+    let flutterViewController = FlutterViewController()
+    let windowFrame = self.frame
+    self.contentViewController = flutterViewController
+    self.setFrame(windowFrame, display: true)
+
+    RegisterGeneratedPlugins(registry: flutterViewController)
+
+    audioBridge = BloodAudioBridge(messenger: flutterViewController.engine.binaryMessenger)
+
+    super.awakeFromNib()
+  }
+
+  override func close() {
+    audioBridge?.release()
+    audioBridge = nil
+    super.close()
+  }
+}
+
+/// Real macOS audio bridge: an AVAudioEngine source node streaming a quiet
+/// 440 Hz sine wave, MPNowPlayingInfoCenter metadata, and MPRemoteCommandCenter
+/// handlers whose events round-trip to Dart over bloodprobe/audio_events.
+/// State shared with the real-time render block is lock-guarded.
+private class BloodAudioBridge: NSObject, FlutterStreamHandler {
+  static let sampleRate = 44100.0
+  static let sineFrequency = 440.0
+  static let sineAmplitude = 0.08
+
+  private let methodChannel: FlutterMethodChannel
+  private let eventChannel: FlutterEventChannel
+  private let lock = NSLock()
+  private var eventSink: FlutterEventSink?
+
+  // Render-thread state (guarded by lock).
+  private var engine: AVAudioEngine?
+  private var sourceNode: AVAudioSourceNode?
+  private var engineError: String?
+  private var phase = 0.0
+  private var framesWritten: Int64 = 0
+  private var positionMs: Int64 = 0
+  private var seekBaseMs: Int64 = 0
+  private var seekBaseFrames: Int64 = 0
+  private var playing = false
+  private var gain: Float = 1.0
+  private var title = ""
+  private var artist = ""
+  private var durationMs: Int64 = 0
+  private var sessionActive = false
+  private var remoteCommandsInstalled = false
+
+  init(messenger: FlutterBinaryMessenger) {
+    methodChannel = FlutterMethodChannel(
+      name: "bloodprobe/audio", binaryMessenger: messenger)
+    eventChannel = FlutterEventChannel(
+      name: "bloodprobe/audio_events", binaryMessenger: messenger)
+    super.init()
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handle(call, result: result)
+    }
+    eventChannel.setStreamHandler(self)
+    installRemoteCommands()
+  }
+
+  // MARK: - FlutterStreamHandler
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    lock.lock()
+    eventSink = events
+    lock.unlock()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    lock.lock()
+    eventSink = nil
+    lock.unlock()
+    return nil
+  }
+
+  // MARK: - Method channel
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    switch call.method {
+    case "start":
+      result(doStart(args))
+    case "pause":
+      result(doPause(args))
+    case "seek":
+      result(doSeek(args))
+    case "status":
+      result(doStatus())
+    case "dispatchSessionEvent":
+      result(doDispatchSessionEvent(args))
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func int64(_ value: Any?) -> Int64? {
+    if let number = value as? NSNumber {
+      return number.int64Value
+    }
+    return nil
+  }
+
+  // MARK: - Method implementations (main thread)
+
+  private func doStart(_ args: [String: Any]?) -> [String: Any] {
+    lock.lock()
+    title = args?["title"] as? String ?? ""
+    artist = args?["artist"] as? String ?? ""
+    durationMs = int64(args?["durationMs"]) ?? 0
+    positionMs = int64(args?["positionMs"]) ?? 0
+    seekBaseMs = positionMs
+    seekBaseFrames = framesWritten
+    playing = true
+    sessionActive = true
+    lock.unlock()
+    ensureEngine()
+    updateNowPlaying()
+    return statusMap()
+  }
+
+  private func doPause(_ args: [String: Any]?) -> [String: Any] {
+    lock.lock()
+    if let pos = int64(args?["positionMs"]) {
+      positionMs = pos
+      seekBaseMs = pos
+      seekBaseFrames = framesWritten
+    }
+    playing = false
+    let snapshot = statusMapLocked()
+    lock.unlock()
+    updateNowPlaying()
+    return snapshot
+  }
+
+  private func doSeek(_ args: [String: Any]?) -> [String: Any] {
+    let pos = int64(args?["positionMs"]) ?? 0
+    doSeekInternal(pos)
+    lock.lock()
+    let result: [String: Any] = ["positionMs": positionMs]
+    lock.unlock()
+    return result
+  }
+
+  private func doStatus() -> [String: Any] {
+    let map = statusMap()
+    updateNowPlaying()
+    return map
+  }
+
+  private func doDispatchSessionEvent(_ args: [String: Any]?) -> [String: Any] {
+    let action = args?["action"] as? String ?? ""
+    switch action {
+    case "play":
+      doPlayInternal()
+      sendEvent(["action": "play"])
+    case "pause":
+      doPauseInternal()
+      sendEvent(["action": "pause"])
+    case "seek":
+      let pos = int64(args?["positionMs"]) ?? 0
+      doSeekInternal(pos)
+      sendEvent(["action": "seek", "positionMs": pos])
+    case "skip_next":
+      sendEvent(["action": "skip_next"])
+    case "skip_previous":
+      sendEvent(["action": "skip_previous"])
+    case "focus_duck":
+      setGain(0.2)
+      sendEvent(["action": "focus_duck", "gain": 0.2])
+    case "focus_gain":
+      setGain(1.0)
+      sendEvent(["action": "focus_gain", "gain": 1.0])
+    default:
+      return ["ok": false]
+    }
+    return ["ok": true]
+  }
+
+  // MARK: - Transport internals
+
+  private func doPlayInternal() {
+    lock.lock()
+    if playing {
+      lock.unlock()
+      return
+    }
+    playing = true
+    sessionActive = true
+    lock.unlock()
+    ensureEngine()
+    updateNowPlaying()
+  }
+
+  private func doPauseInternal() {
+    lock.lock()
+    if !playing {
+      lock.unlock()
+      return
+    }
+    playing = false
+    lock.unlock()
+    updateNowPlaying()
+  }
+
+  private func doSeekInternal(_ pos: Int64) {
+    lock.lock()
+    let duration = durationMs
+    positionMs = duration > 0 ? min(max(pos, 0), duration) : max(pos, 0)
+    seekBaseMs = positionMs
+    seekBaseFrames = framesWritten
+    lock.unlock()
+    updateNowPlaying()
+  }
+
+  private func setGain(_ value: Float) {
+    lock.lock()
+    gain = value
+    lock.unlock()
+    updateNowPlaying()
+  }
+
+  // MARK: - AVAudioEngine
+
+  /// Starts the engine on first use. A headless host without an audio device
+  /// makes engine.start() throw; the error is reported through status() as
+  /// engineError and framesWritten stays 0 instead of crashing the probe.
+  private func ensureEngine() {
+    lock.lock()
+    let existing = engine
+    lock.unlock()
+    if existing != nil { return }
+    let format = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: BloodAudioBridge.sampleRate,
+      channels: 2,
+      interleaved: false)
+    guard let format = format else {
+      lock.lock()
+      engineError = "no float32 format"
+      lock.unlock()
+      return
+    }
+    let node = AVAudioSourceNode(format: format) { [weak self] isSilence, _, frameCount, outputData in
+      guard let self = self else { return noErr }
+      return self.render(isSilence: isSilence, frameCount: frameCount, outputData: outputData)
+    }
+    let engine = AVAudioEngine()
+    engine.attach(node)
+    engine.connect(node, to: engine.mainMixerNode, format: format)
+    engine.prepare()
+    do {
+      try engine.start()
+      lock.lock()
+      self.engine = engine
+      self.sourceNode = node
+      self.engineError = nil
+      lock.unlock()
+    } catch {
+      lock.lock()
+      self.engineError = error.localizedDescription
+      lock.unlock()
+    }
+  }
+
+  /// Real-time render callback (audio thread). Streams a quiet stereo 440 Hz
+  /// sine scaled by the lock-guarded gain (focus duck/restore) while playing,
+  /// silence otherwise; counts frames and advances the position only while
+  /// playing, mirroring the Android AudioTrack bridge.
+  private func render(
+    isSilence: UnsafeMutablePointer<ObjCBool>,
+    frameCount: AVAudioFrameCount,
+    outputData: UnsafeMutablePointer<AudioBufferList>
+  ) -> OSStatus {
+    let buffers = UnsafeMutableAudioBufferListPointer(outputData)
+    let frames = Int(frameCount)
+    lock.lock()
+    let running = playing
+    let currentGain = gain
+    var localPhase = phase
+    lock.unlock()
+    if !running {
+      for buffer in buffers {
+        memset(buffer.mData, 0, Int(buffer.mDataByteSize))
+      }
+      isSilence.pointee = true
+      return noErr
+    }
+    let amplitude = Float(BloodAudioBridge.sineAmplitude) * currentGain
+    let step = 2.0 * Double.pi * BloodAudioBridge.sineFrequency / BloodAudioBridge.sampleRate
+    for frame in 0..<frames {
+      let sample = Float(sin(localPhase)) * amplitude
+      localPhase += step
+      if localPhase > 2.0 * Double.pi { localPhase -= 2.0 * Double.pi }
+      for buffer in buffers {
+        buffer.mData?.assumingMemoryBound(to: Float.self)[frame] = sample
+      }
+    }
+    lock.lock()
+    phase = localPhase
+    framesWritten += Int64(frames)
+    positionMs = seekBaseMs + (framesWritten - seekBaseFrames) * 1000 / Int64(BloodAudioBridge.sampleRate)
+    lock.unlock()
+    isSilence.pointee = false
+    return noErr
+  }
+
+  // MARK: - Now playing and remote commands
+
+  private func updateNowPlaying() {
+    lock.lock()
+    let currentTitle = title
+    let currentArtist = artist
+    let currentDuration = durationMs
+    let currentPosition = positionMs
+    let currentPlaying = playing
+    let active = sessionActive
+    lock.unlock()
+    guard active else { return }
+    var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
+    info[MPMediaItemPropertyTitle] = currentTitle
+    info[MPMediaItemPropertyArtist] = currentArtist
+    info[MPMediaItemPropertyPlaybackDuration] = Double(currentDuration) / 1000.0
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPosition) / 1000.0
+    info[MPNowPlayingInfoPropertyPlaybackRate] = currentPlaying ? 1.0 : 0.0
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+  }
+
+  private func installRemoteCommands() {
+    lock.lock()
+    let installed = remoteCommandsInstalled
+    remoteCommandsInstalled = true
+    lock.unlock()
+    guard !installed else { return }
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.isEnabled = true
+    center.playCommand.addTarget { [weak self] _ in
+      self?.doPlayInternal()
+      self?.sendEvent(["action": "play"])
+      return .success
+    }
+    center.pauseCommand.isEnabled = true
+    center.pauseCommand.addTarget { [weak self] _ in
+      self?.doPauseInternal()
+      self?.sendEvent(["action": "pause"])
+      return .success
+    }
+    center.changePlaybackPositionCommand.isEnabled = true
+    center.changePlaybackPositionCommand.addTarget { [weak self] event in
+      guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
+      }
+      let pos = Int64(positionEvent.positionTime * 1000.0)
+      self?.doSeekInternal(pos)
+      self?.sendEvent(["action": "seek", "positionMs": pos])
+      return .success
+    }
+    center.nextTrackCommand.isEnabled = true
+    center.nextTrackCommand.addTarget { [weak self] _ in
+      self?.sendEvent(["action": "skip_next"])
+      return .success
+    }
+    center.previousTrackCommand.isEnabled = true
+    center.previousTrackCommand.addTarget { [weak self] _ in
+      self?.sendEvent(["action": "skip_previous"])
+      return .success
+    }
+  }
+
+  // MARK: - Status and events
+
+  /// Status contract shared with the Android bridge: playbackState 3 playing /
+  /// 2 paused; playState 3 playing / 2 paused / 1 stopped (no engine yet).
+  private func statusMap() -> [String: Any] {
+    lock.lock()
+    let map = statusMapLocked()
+    lock.unlock()
+    return map
+  }
+
+  private func statusMapLocked() -> [String: Any] {
+    let nowPlayingTitle =
+      MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String ?? ""
+    var map: [String: Any] = [
+      "playing": playing,
+      "sessionActive": sessionActive,
+      "playbackState": playing ? 3 : 2,
+      "playState": playing ? 3 : (engine != nil ? 2 : 1),
+      "framesWritten": framesWritten,
+      "positionMs": positionMs,
+      "gain": Double(gain),
+      "nowPlayingTitle": nowPlayingTitle,
+    ]
+    if let engineError = engineError {
+      map["engineError"] = engineError
+    }
+    return map
+  }
+
+  private func sendEvent(_ event: [String: Any]) {
+    lock.lock()
+    let sink = eventSink
+    lock.unlock()
+    guard let sink = sink else { return }
+    DispatchQueue.main.async {
+      sink(event)
+    }
+  }
+
+  // MARK: - Lifecycle
+
+  func release() {
+    lock.lock()
+    playing = false
+    sessionActive = false
+    let engine = self.engine
+    self.engine = nil
+    self.sourceNode = nil
+    eventSink = nil
+    lock.unlock()
+    engine?.stop()
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.removeTarget(nil)
+    center.pauseCommand.removeTarget(nil)
+    center.changePlaybackPositionCommand.removeTarget(nil)
+    center.nextTrackCommand.removeTarget(nil)
+    center.previousTrackCommand.removeTarget(nil)
+  }
+}

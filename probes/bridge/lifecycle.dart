@@ -58,6 +58,51 @@ class ShellLifecycle {
     }
   });
 
+  /// Saves or unsaves the fixture item through API v1 `save.set`, recovering
+  /// via reattach on `stale_client` exactly like [setFavorite].
+  Future<SaveResult> setSaved(bool target) => _queue(() async {
+    try {
+      return await client.setSaved(item, target);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return client.setSaved(item, target);
+    }
+  });
+
+  /// Walks the queue forward through API v1 `playback.next`, recovering via
+  /// reattach on `stale_client` or `stale_load` exactly like [seek]. A
+  /// boundary no-op leaves the active load untouched; a real transition
+  /// adopts the new load reported by the host.
+  Future<PlaybackResult> next() => _queue(() => _skip(next: true));
+
+  /// Walks the queue backward through API v1 `playback.previous`, with the
+  /// same recovery and load adoption as [next].
+  Future<PlaybackResult> previous() => _queue(() => _skip(next: false));
+
+  Future<PlaybackResult> _skip({required bool next}) async {
+    final load = _activeLoad ?? (await _attach()).active!.load;
+    try {
+      return _adopt(next ? await client.next(load) : await client.previous(load));
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client' && error.refusal != 'stale_load') {
+        rethrow;
+      }
+      final state = await _attach();
+      return _adopt(
+        next
+            ? await client.next(state.active!.load)
+            : await client.previous(state.active!.load),
+      );
+    }
+  }
+
+  PlaybackResult _adopt(PlaybackResult result) {
+    final active = result.active;
+    if (result.changed && active != null) _activeLoad = active.load;
+    return result;
+  }
+
   /// Reports a backend position sample for the active load, recovering via
   /// reattach on stale_client or stale_load exactly like [seek].
   Future<PositionResult> reportPosition(String ms) => _queue(() async {

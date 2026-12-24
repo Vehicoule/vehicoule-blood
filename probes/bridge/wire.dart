@@ -104,6 +104,9 @@ const Set<String> _attachValueKeys = <String>{
   'favorite',
 };
 const Set<String> _favoriteChangeKeys = <String>{'kind', 'item'};
+const Set<String> _saveChangeKeys = <String>{'kind', 'item'};
+const Set<String> _playbackChangeKeys = <String>{'kind', 'playing', 'active'};
+const Set<String> _activeKeys = <String>{'load', 'position_ms'};
 const Set<String> _positionChangeKeys = <String>{'kind', 'load'};
 const Set<String> _positionEventKeys = <String>{'kind', 'load', 'seek_serial'};
 const Set<String> _positionRequired = <String>{'kind', 'load'};
@@ -198,6 +201,18 @@ void _change(Object? value, String path, {required bool allowSeekSerial}) {
       _keys(change, _favoriteChangeKeys, _favoriteChangeKeys, path);
       _item(change['item'], '$path.item');
       break;
+    case 'saved':
+    case 'unsaved':
+      _keys(change, _saveChangeKeys, _saveChangeKeys, path);
+      _item(change['item'], '$path.item');
+      break;
+    case 'playback':
+      _keys(change, _playbackChangeKeys, _playbackChangeKeys, path);
+      final playing = change['playing'];
+      if (playing != null) _item(playing, '$path.playing');
+      final active = change['active'];
+      if (active != null) _active(active, '$path.active');
+      break;
     case 'position':
       _keys(
         change,
@@ -230,6 +245,15 @@ void _load(Object? value, String path) {
   _u64(load['serial'], '$path.serial');
 }
 
+/// An active playback load with its position, shared by attach snapshots and
+/// playback change notifications.
+void _active(Object? value, String path) {
+  final current = _object(value, path);
+  _keys(current, _activeKeys, _activeKeys, path);
+  _load(current['load'], '$path.load');
+  _u64(current['position_ms'], '$path.position_ms');
+}
+
 void _seek(Map<String, Object?> seek, String path) {
   _keys(seek, _seekKeys, _seekKeys, path);
   _load(seek['load'], '$path.load');
@@ -256,13 +280,7 @@ void _attachValue(Map<String, Object?> value, String path) {
   _u64(client['generation'], '$path.client.generation');
 
   final active = value['active'];
-  if (active != null) {
-    final current = _object(active, '$path.active');
-    const keys = {'load', 'position_ms'};
-    _keys(current, keys, keys, '$path.active');
-    _load(current['load'], '$path.active.load');
-    _u64(current['position_ms'], '$path.active.position_ms');
-  }
+  if (active != null) _active(active, '$path.active');
   final playing = value['playing'];
   if (playing != null) _item(playing, '$path.playing');
   if (value['favorite'] is! bool) {

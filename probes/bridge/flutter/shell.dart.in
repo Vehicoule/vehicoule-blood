@@ -91,12 +91,18 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   int? lastOsSeekTarget;
   bool osSeekConfirmed = false;
   bool osPauseReceived = false;
+  bool osSkipNextReceived = false;
+  bool osSkipPreviousReceived = false;
   Timer? positionTimer;
   StreamSubscription<dynamic>? audioEventsSub;
   static const id = 'vehicoule-sillage';
   static const durationMs = 180000;
   static const audioChannel = MethodChannel('bloodprobe/audio');
   static const audioEvents = EventChannel('bloodprobe/audio_events');
+
+  /// Both mobile and desktop shells drive the real native audio bridge
+  /// (Android AudioTrack + MediaSession, macOS AVAudioEngine + NowPlaying).
+  static bool get hasAudioBridge => Platform.isAndroid || Platform.isMacOS;
 
   @override
   void initState() {
@@ -108,7 +114,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       widget.session,
       item,
     );
-    if (Platform.isAndroid) {
+    if (hasAudioBridge) {
       audioEventsSub = audioEvents.receiveBroadcastStream().listen(
         onAudioEvent,
         onError: (Object error) {
@@ -119,9 +125,9 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
     unawaited(attach());
   }
 
-  /// Handles OS MediaSession and AudioManager focus events pushed from the
-  /// Android audio bridge. Play/pause update local state; seeks are confirmed
-  /// through Blood so the wire stays the source of truth.
+  /// Handles OS media session and audio focus events pushed from the native
+  /// audio bridge. Play/pause update local state; seeks and queue skips are
+  /// confirmed through Blood so the wire stays the source of truth.
   void onAudioEvent(dynamic event) {
     if (!mounted || event is! Map) return;
     final map = event.cast<String, dynamic>();
@@ -144,6 +150,12 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       case 'seek':
         final target = map['positionMs'] as int?;
         if (target != null) unawaited(confirmOsSeek(target));
+      case 'skip_next':
+        osSkipNextReceived = true;
+        unawaited(confirmOsSkip(next: true));
+      case 'skip_previous':
+        osSkipPreviousReceived = true;
+        unawaited(confirmOsSkip(next: false));
       case 'focus_duck':
       case 'focus_gain':
       case 'focus_transient':
@@ -153,6 +165,34 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         break;
       default:
         break;
+    }
+  }
+
+  /// Confirms an OS-initiated queue skip through Blood API v1 playback.next /
+  /// playback.previous. The fixture queue holds a single entry, so the
+  /// boundary no-op keeps Blood state intact; a real transition adopts the
+  /// new load and position reported by the host.
+  Future<void> confirmOsSkip({required bool next}) async {
+    if (busy) return;
+    busy = true;
+    try {
+      final result = next ? await lifecycle.next() : await lifecycle.previous();
+      if (!mounted) return;
+      final active = result.active;
+      if (result.changed && active != null) {
+        loadId = int.parse(active.load.serial);
+        positionMs = int.parse(active.positionMs);
+        debugPrint(
+          'Blood OS skip confirmed load=$loadId pos=$positionMs',
+        );
+        publish();
+      } else {
+        debugPrint('Blood OS skip ${next ? 'next' : 'previous'} boundary no-op');
+      }
+    } catch (error) {
+      debugPrint('Blood OS skip failed: $error');
+    } finally {
+      busy = false;
     }
   }
 
@@ -230,15 +270,15 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
     );
   }
 
-  /// Starts or pauses audible playback. On Android this drives the real
-    /// AudioTrack + MediaSession bridge; on macOS a periodic timer advances
-    /// the position so the same Blood position reports flow.
+  /// Starts or pauses audible playback. On Android and macOS this drives the
+  /// real native audio bridge (AudioTrack + MediaSession, AVAudioEngine +
+  /// NowPlaying); the bridge owns the playback clock.
   Future<PlaybackProblem?> togglePlayback() async {
     if (busy) return PlaybackProblem.unavailable;
     busy = true;
     try {
       if (playing) {
-        if (Platform.isAndroid) {
+        if (hasAudioBridge) {
           await audioChannel.invokeMethod<void>('pause', {
             'positionMs': positionMs,
           });
@@ -247,7 +287,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         stopPositionTimer();
         debugPrint('Blood pause at pos=$positionMs');
       } else {
-        if (Platform.isAndroid) {
+        if (hasAudioBridge) {
           final result = await audioChannel.invokeMethod<Map>('start', {
             'title': 'Sillage',
             'artist': 'A & B',
@@ -282,12 +322,13 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
     positionTimer = null;
   }
 
-  /// Advances the local position and reports it to Blood. On Android the
-  /// AudioTrack thread owns the clock; we poll status() for the authoritative
-  /// position. On macOS the timer advances positionMs directly.
+  /// Advances the local position and reports it to Blood. With the native
+  /// audio bridge the render thread owns the clock; we poll status() for the
+  /// authoritative position. Without a bridge a periodic timer advances
+  /// positionMs directly.
   Future<void> pushPositionSample() async {
     if (!playing || !mounted || busy) return;
-    if (Platform.isAndroid) {
+    if (hasAudioBridge) {
       try {
         final status = await audioChannel.invokeMethod<Map>('status');
         final serverPos = status?['positionMs'] as int?;
@@ -353,8 +394,8 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         }
         loadId = int.parse(result.load.serial);
         positionMs = int.parse(result.targetMs);
-        // Keep the Android AudioTrack position in sync with the Blood seek.
-        if (Platform.isAndroid && playing) {
+        // Keep the native audio bridge position in sync with the Blood seek.
+        if (hasAudioBridge && playing) {
           try {
             await audioChannel.invokeMethod<void>('seek', {
               'positionMs': positionMs,

@@ -78,6 +78,46 @@ void _validExamples() {
   final eventChange = _object(event['change']);
   _check(eventChange['seek_serial'] == '5', 'event seek serial');
 
+  final saved = decodeReply(
+    '{"v":1,"kind":"result","id":"17","session":"6","status":"applied","change":{"kind":"saved","item":{"kind":"track","id":"42"}}}',
+  );
+  _check(_object(saved['change'])['kind'] == 'saved', 'saved change kind');
+  _check(
+    _object(_object(saved['change'])['item'])['id'] == '42',
+    'saved change item',
+  );
+
+  final unsavedEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"8","change":{"kind":"unsaved","item":{"kind":"track","id":"42"}}}',
+  );
+  _check(
+    _object(unsavedEvent['change'])['kind'] == 'unsaved',
+    'unsaved event kind',
+  );
+
+  final playback = decodeReply(
+    '{"v":1,"kind":"result","id":"20","session":"6","status":"applied","change":{"kind":"playback","playing":{"kind":"track","id":"42"},"active":{"load":{"session":"6","serial":"13"},"position_ms":"95000"}}}',
+  );
+  final playbackChange = _object(playback['change']);
+  _check(playbackChange['kind'] == 'playback', 'playback change kind');
+  _check(
+    _object(playbackChange['playing'])['id'] == '42',
+    'playback playing item',
+  );
+  final playbackActive = _object(playbackChange['active']);
+  _check(
+    _object(playbackActive['load'])['serial'] == '13',
+    'playback active load',
+  );
+  _check(playbackActive['position_ms'] == '95000', 'playback active position');
+
+  final playbackPaused = decodeReply(
+    '{"v":1,"kind":"result","id":"19","session":"6","status":"applied","change":{"kind":"playback","playing":null,"active":null}}',
+  );
+  final pausedChange = _object(playbackPaused['change']);
+  _check(pausedChange['playing'] == null, 'playback pause null playing');
+  _check(pausedChange['active'] == null, 'playback pause null active');
+
   const max = '18446744073709551615';
   final maximum = decodeReply(
     '{"v":1,"kind":"event","session":"$max","seq":"$max","change":{"kind":"position","load":{"session":"$max","serial":"$max"},"seek_serial":"$max"}}',
@@ -203,6 +243,34 @@ void _invalidNestedValues() {
   _rejects(
     '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"mystery"}}',
     'unknown change kind',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"saved","item":{"kind":"track","id":"42"},"extra":0}}',
+    'unknown save change field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"saved"}}',
+    'save change requires item',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"playback","playing":null}}',
+    'playback change requires active',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"playback","playing":null,"active":null,"extra":0}}',
+    'unknown playback change field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"playback","playing":{"kind":"track"},"active":null}}',
+    'playback playing item id required',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"playback","playing":null,"active":{"load":{"session":"6","serial":"13"}}}}',
+    'playback active position_ms required',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"playback","playing":null,"active":{"load":{"session":"6","serial":"13"},"position_ms":95000}}}',
+    'playback active numeric position_ms',
   );
   _rejects(
     '{"v":1,"kind":"result","id":"7","session":"6","status":"applied","change":{"kind":"favorite"}}',

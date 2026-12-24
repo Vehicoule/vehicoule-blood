@@ -36,6 +36,9 @@ Future<void> main() async {
   await _seekAndPosition();
   await _seekAndPositionValidation();
   await _reconnectDuringLiveLoadChangeRejectsPreviousEvents();
+  await _saveAndPlaybackOps();
+  await _saveAndPlaybackValidation();
+  await _sharedIdCounter();
   print('client tests passed');
 }
 
@@ -1718,6 +1721,352 @@ Future<void> _reconnectDuringLiveLoadChangeRejectsPreviousEvents() async {
     _check(load['serial'] == '2', 'event load serial must be 2');
   }
   client.detach();
+}
+
+/// save.set and the playback transport ops: command shapes, applied changes,
+/// boundary no-ops, refusals and event correlation.
+Future<void> _saveAndPlaybackOps() async {
+  final item = ItemRef('track', '42');
+  final load = LoadRef('6', '12');
+  final events = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    final args = (command['args'] as Map).cast<String, Object?>();
+    step += 1;
+    if (op == 'save.set' && step == 1) {
+      _check(
+        _sameJson(args, {
+          'item': {'kind': 'track', 'id': '42'},
+          'value': true,
+        }),
+        'save.set args shape',
+      );
+      return [
+        _result(id, session, 'applied', change: {
+          'kind': 'saved',
+          'item': {'kind': 'track', 'id': '42'},
+        }),
+        _eventLine(session, '1', {
+          'kind': 'saved',
+          'item': {'kind': 'track', 'id': '42'},
+        }),
+      ];
+    }
+    if (op == 'save.set' && step == 2) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'save.set' && step == 3) {
+      return [
+        _result(id, session, 'applied', change: {
+          'kind': 'unsaved',
+          'item': {'kind': 'track', 'id': '42'},
+        }),
+        _eventLine(session, '2', {
+          'kind': 'unsaved',
+          'item': {'kind': 'track', 'id': '42'},
+        }),
+      ];
+    }
+    if (op == 'playback.play' && step == 4) {
+      _check(
+        _sameJson(args, {
+          'entry': {'session': '6', 'serial': '12'},
+        }),
+        'playback.play args shape',
+      );
+      return [
+        _result(id, session, 'applied', change: {
+          'kind': 'playback',
+          'playing': {'kind': 'track', 'id': '42'},
+          'active': {
+            'load': {'session': '6', 'serial': '13'},
+            'position_ms': '0',
+          },
+        }),
+        _eventLine(session, '3', {
+          'kind': 'playback',
+          'playing': {'kind': 'track', 'id': '42'},
+          'active': {
+            'load': {'session': '6', 'serial': '13'},
+            'position_ms': '0',
+          },
+        }),
+      ];
+    }
+    if (op == 'playback.pause' && step == 5) {
+      _check(
+        _sameJson(args, {
+          'load': {'session': '6', 'serial': '13'},
+        }),
+        'playback.pause args shape',
+      );
+      return [
+        _result(id, session, 'applied', change: {
+          'kind': 'playback',
+          'playing': null,
+          'active': null,
+        }),
+        _eventLine(session, '4', {
+          'kind': 'playback',
+          'playing': null,
+          'active': null,
+        }),
+      ];
+    }
+    if (op == 'playback.next' && step == 6) {
+      // Boundary no-op: null change, no event.
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'playback.previous' && step == 7) {
+      return [
+        _result(id, session, 'applied', change: {
+          'kind': 'playback',
+          'playing': {'kind': 'track', 'id': '42'},
+          'active': {
+            'load': {'session': '6', 'serial': '14'},
+            'position_ms': '1000',
+          },
+        }),
+        _eventLine(session, '5', {
+          'kind': 'playback',
+          'playing': {'kind': 'track', 'id': '42'},
+          'active': {
+            'load': {'session': '6', 'serial': '14'},
+            'position_ms': '1000',
+          },
+        }),
+      ];
+    }
+    if (op == 'save.set' && step == 8) {
+      return [_result(id, session, 'refused', refusal: 'stale_client')];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+
+  final saved = await client.setSaved(item, true);
+  _check(saved.changed && saved.saved == true, 'save.set applied saved');
+  _check(saved.item?.id == '42', 'save.set result item');
+
+  final noop = await client.setSaved(item, true);
+  _check(!noop.changed && noop.saved == null, 'save.set no-op');
+
+  final unsaved = await client.setSaved(item, false);
+  _check(unsaved.changed && unsaved.saved == false, 'save.set applied unsaved');
+
+  final played = await client.play(load);
+  _check(played.changed, 'playback.play applied');
+  _check(played.playing?.id == '42', 'playback.play playing item');
+  _check(played.active?.load.serial == '13', 'playback.play fresh load');
+  _check(played.active?.positionMs == '0', 'playback.play position');
+
+  final paused = await client.pause(LoadRef('6', '13'));
+  _check(
+    paused.changed && paused.playing == null && paused.active == null,
+    'playback.pause applied with null playing/active',
+  );
+
+  final boundary = await client.next(LoadRef('6', '13'));
+  _check(!boundary.changed, 'playback.next boundary no-op');
+
+  final previous = await client.previous(LoadRef('6', '13'));
+  _check(previous.changed, 'playback.previous applied');
+  _check(previous.active?.load.serial == '14', 'playback.previous new load');
+
+  final refused = await _expectThrows<BridgeRefusedException>(
+    () => client.setSaved(item, true),
+    'stale client save.set',
+  );
+  _check(refused.refusal == 'stale_client', 'save.set stale_client refusal');
+
+  _check(events.length == 5, 'five correlated events emitted');
+  _check(events[0].change['kind'] == 'saved', 'event 0 saved');
+  _check(events[1].change['kind'] == 'unsaved', 'event 1 unsaved');
+  _check(events[2].change['kind'] == 'playback', 'event 2 playback');
+  _check(events[3].change['kind'] == 'playback', 'event 3 playback');
+  _check(events[4].change['kind'] == 'playback', 'event 4 playback');
+  client.detach();
+}
+
+/// Strict validation of save.set and playback replies and their events.
+Future<void> _saveAndPlaybackValidation() async {
+  final item = ItemRef('track', '42');
+  final load = LoadRef('6', '12');
+
+  Future<BridgeClient> clientReturning(
+    Future<List<String>> Function(Map<String, Object?> command) onOther,
+  ) async {
+    final client = BridgeClient(_scriptedHost(onOther).exchange);
+    await client.connect('6');
+    await client.attach();
+    return client;
+  }
+
+  // A save event carrying a different item fails the request.
+  final wrongItem = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: {
+        'kind': 'saved',
+        'item': {'kind': 'track', 'id': '42'},
+      }),
+      _eventLine(session, '1', {
+        'kind': 'saved',
+        'item': {'kind': 'track', 'id': '99'},
+      }),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => wrongItem.setSaved(item, true),
+    'save event with a different item',
+  );
+  wrongItem.detach();
+
+  // A save change carrying a different item fails the request.
+  final wrongChange = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: {
+        'kind': 'saved',
+        'item': {'kind': 'track', 'id': '99'},
+      }),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => wrongChange.setSaved(item, true),
+    'save change with a different item',
+  );
+  wrongChange.detach();
+
+  // A playback event that contradicts the reply transition fails the request.
+  final wrongEvent = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: {
+        'kind': 'playback',
+        'playing': null,
+        'active': null,
+      }),
+      _eventLine(session, '1', {
+        'kind': 'playback',
+        'playing': {'kind': 'track', 'id': '42'},
+        'active': {
+          'load': {'session': '6', 'serial': '13'},
+          'position_ms': '0',
+        },
+      }),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => wrongEvent.pause(load),
+    'playback event contradicting the reply',
+  );
+  wrongEvent.detach();
+
+  // A playback active load on a foreign session fails the request.
+  final wrongSession = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(id, session, 'applied', change: {
+        'kind': 'playback',
+        'playing': {'kind': 'track', 'id': '42'},
+        'active': {
+          'load': {'session': '99', 'serial': '13'},
+          'position_ms': '0',
+        },
+      }),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => wrongSession.play(load),
+    'playback active load on a foreign session',
+  );
+  wrongSession.detach();
+
+  // Playback ops require a prior attach.
+  final detached = BridgeClient(_scriptedHost((command) async {
+    throw StateError('unexpected command');
+  }).exchange);
+  await detached.connect('6');
+  await _expectThrows<StateError>(
+    () => detached.next(load),
+    'next before attach',
+  );
+  await _expectThrows<StateError>(
+    () => detached.setSaved(item, true),
+    'setSaved before attach',
+  );
+  detached.detach();
+}
+
+/// Two clients multiplexed onto one session draw strictly increasing request
+/// ids from one shared BridgeIdCounter; independent counters would collide.
+Future<void> _sharedIdCounter() async {
+  final ids = BridgeIdCounter();
+  final sentA = <String>[];
+  final sentB = <String>[];
+  FakeTransport hostFor(List<String> sent) => FakeTransport((command) async {
+    sent.add(command['id'] as String);
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    if (op == 'hello') {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'attach') {
+      return [
+        _result(id, session, 'applied',
+            change: null, value: _attachValue(session, '1')),
+      ];
+    }
+    return [
+      _result(id, session, 'applied', change: {
+        'kind': command['args'] is Map &&
+                (command['args'] as Map)['value'] == true
+            ? 'saved'
+            : 'unsaved',
+        'item': {'kind': 'track', 'id': '42'},
+      }),
+    ];
+  });
+  final transportA = hostFor(sentA);
+  final transportB = hostFor(sentB);
+  final clientA = BridgeClient(transportA.exchange, ids: ids);
+  final clientB = BridgeClient(transportB.exchange, ids: ids);
+  final item = ItemRef('track', '42');
+  await clientA.connect('6');
+  await clientB.connect('6');
+  await clientA.attach();
+  await clientB.attach();
+  await clientA.setSaved(item, true);
+  await clientB.setSaved(item, true);
+  await clientA.setSaved(item, false);
+  final all = [...sentA, ...sentB].map(BigInt.parse).toList();
+  _check(all.toSet().length == all.length, 'shared counter ids unique');
+  final sorted = [...all]..sort();
+  _check(sorted.first == BigInt.one, 'shared counter starts at 1');
+  _check(
+    sorted.last == BigInt.from(all.length),
+    'shared counter ids contiguous',
+  );
+  for (final sent in [sentA, sentB]) {
+    final parsed = sent.map(BigInt.parse).toList();
+    for (var i = 1; i < parsed.length; i++) {
+      _check(parsed[i] > parsed[i - 1], 'per-client ids strictly increasing');
+    }
+  }
+  _check(sentA.first == '1', 'first id is 1');
+  clientA.detach();
+  clientB.detach();
 }
 
 Future<T> _expectThrows<T>(

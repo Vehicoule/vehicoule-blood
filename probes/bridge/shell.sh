@@ -21,12 +21,31 @@ mkdir -p "$dest"
 (cd "$out/app" && flutter pub get --offline --enforce-lockfile)
 if [ "$platform" = android ]; then
     sed "s/^package org.vehicoule.bloodprobe/package org.vehicoule.$project/" flutter/MainActivity.kt.in > "$out/app/android/app/src/main/kotlin/org/vehicoule/$project/MainActivity.kt"
+    sed "s/^package org.vehicoule.bloodprobe/package org.vehicoule.$project/" flutter/BloodAudioService.kt.in > "$out/app/android/app/src/main/kotlin/org/vehicoule/$project/BloodAudioService.kt"
+    manifest="$out/app/android/app/src/main/AndroidManifest.xml"
+    awk '
+        /^<manifest/ {
+            print
+            print "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />"
+            print "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />"
+            print "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />"
+            next
+        }
+        /<\/application>/ {
+            print "        <service android:name=\".BloodAudioService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
+            print
+            next
+        }
+        { print }
+    ' "$manifest" > "$manifest.injected"
+    mv "$manifest.injected" "$manifest"
     sh android.sh "$out/app/android/app/src/main/jniLibs"
     sed -i '' 's/minSdk = flutter.minSdkVersion/minSdk = 28/;s/ndkVersion = flutter.ndkVersion/ndkVersion = "30.0.16248370"/' "$out/app/android/app/build.gradle.kts"
     (cd "$out/app" && flutter build apk --debug --no-pub --target-platform android-arm64 --dart-define=BLOOD_ACCEPTANCE=$acceptance -t lib/blood_probe.dart)
     cp "$out/app/build/app/outputs/flutter-apk/app-debug.apk" "$dest/$project.apk"
     unzip -Z1 "$dest/$project.apk" | grep 'arm64-v8a/libvehicoule'
 else
+    cp flutter/MainFlutterWindow.swift.in "$out/app/macos/Runner/MainFlutterWindow.swift"
     (cd "$out/app" && flutter build macos --debug --no-pub --dart-define=BLOOD_ACCEPTANCE=$acceptance -t lib/blood_probe.dart)
     app="$out/app/build/macos/Build/Products/Debug/$project.app"
     libs="$app/Contents/Frameworks"

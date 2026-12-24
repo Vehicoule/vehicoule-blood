@@ -1,6 +1,7 @@
 package org.vehicoule.bloodprobe
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -187,6 +188,33 @@ class AudioBridge(
         }
     }
 
+    // −− Foreground service −−
+
+    /// Promotes the playback to a mediaPlayback foreground service so frame
+    /// streaming survives activity backgrounding. Called whenever audible
+    /// playback starts; refuses cleanly when the system denies the start.
+    private fun startForegroundService() {
+        val session = synchronized(stateLock) { mediaSession } ?: return
+        val intent = Intent(appContext, BloodAudioService::class.java).apply {
+            putExtra(BloodAudioService.EXTRA_SESSION_TOKEN, session.sessionToken)
+            putExtra(BloodAudioService.EXTRA_TITLE, synchronized(stateLock) { title })
+            putExtra(BloodAudioService.EXTRA_ARTIST, synchronized(stateLock) { artist })
+        }
+        try {
+            appContext.startForegroundService(intent)
+        } catch (_: Throwable) {
+            // Background start restrictions: playback continues in-process and
+            // status() keeps reporting foregroundActive false.
+        }
+    }
+
+    private fun stopForegroundService() {
+        try {
+            appContext.stopService(Intent(appContext, BloodAudioService::class.java))
+        } catch (_: Throwable) {
+        }
+    }
+
     // −− AudioTrack −−
 
     private fun ensureAudioTrackLocked() {
@@ -286,6 +314,18 @@ class AudioBridge(
                     sendEvent(mapOf("action" to "seek", "positionMs" to pos))
                 }
             }
+
+            override fun onSkipToNext() {
+                mainHandler.post {
+                    sendEvent(mapOf("action" to "skip_next"))
+                }
+            }
+
+            override fun onSkipToPrevious() {
+                mainHandler.post {
+                    sendEvent(mapOf("action" to "skip_previous"))
+                }
+            }
         }, mainHandler)
         session.setFlags(
             MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
@@ -310,7 +350,9 @@ class AudioBridge(
         val actions = PlaybackState.ACTION_PLAY or
             PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_SEEK_TO
+            PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS
         val playbackState = PlaybackState.Builder()
             .setActions(actions)
             .setState(state, positionMs, 1.0f)
@@ -332,6 +374,7 @@ class AudioBridge(
             mediaSession?.isActive = true
             updatePlaybackStateLocked()
         }
+        startForegroundService()
     }
 
     private fun doPauseInternal() {
@@ -374,6 +417,9 @@ class AudioBridge(
             audioTrack?.play()
             startStreamThreadLocked()
             updatePlaybackStateLocked()
+        }
+        startForegroundService()
+        synchronized(stateLock) {
             return mapOf(
                 "playing" to true,
                 "focusGranted" to granted,
@@ -426,6 +472,7 @@ class AudioBridge(
                 "framesWritten" to framesWritten,
                 "positionMs" to positionMs,
                 "gain" to gain.toDouble(),
+                "foregroundActive" to BloodAudioService.foregroundActive,
             )
         }
     }
@@ -450,6 +497,12 @@ class AudioBridge(
             "seek" -> {
                 val pos = (args["positionMs"] as? Number)?.toLong() ?: 0L
                 session?.controller?.transportControls?.seekTo(pos)
+            }
+            "skip_next" -> {
+                session?.controller?.transportControls?.skipToNext()
+            }
+            "skip_previous" -> {
+                session?.controller?.transportControls?.skipToPrevious()
             }
             "focus_duck" -> {
                 mainHandler.post {
@@ -503,6 +556,7 @@ class AudioBridge(
             mediaSession = null
             sessionActive = false
         }
+        stopForegroundService()
         abandonFocus()
         eventSink = null
     }

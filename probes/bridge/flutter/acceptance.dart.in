@@ -218,10 +218,11 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
   );
 }
 
-/// Audible playback & MediaSession acceptance phase. On Android this drives
-/// the real AudioTrack + AudioManager + MediaSession bridge and verifies OS
-/// media session controller → callback → Dart → Blood round-trips. On macOS
-/// it exercises the periodic-timer fallback without any Android channel.
+/// Audible playback & media session acceptance phase. On Android this drives
+/// the real AudioTrack + AudioManager + MediaSession + foreground service
+/// bridge; on macOS the real AVAudioEngine + MPNowPlayingInfoCenter +
+/// MPRemoteCommandCenter bridge. Both verify OS media controller → callback →
+/// Dart → Blood round-trips over the same bloodprobe/audio channels.
 Future<void> runAudioPhase(_BloodShellState state) async {
   if (Platform.isAndroid) {
     await runAndroidAudioPhase(state);
@@ -278,6 +279,77 @@ Future<void> runAndroidAudioPhase(_BloodShellState state) async {
   final pos2 = status2?['positionMs'] as int?;
   if (pos1 == null || pos2 == null || pos2 <= pos1) {
     throw StateError('Position did not advance: $pos1 -> $pos2');
+  }
+
+  // Verify the foreground service is active while playing, then simulate the
+  // activity backgrounding: the AudioTrack frame stream must continue
+  // uninterrupted under the mediaPlayback foreground service.
+  final statusForeground = await audio.invokeMethod<Map>('status');
+  if (statusForeground?['foregroundActive'] != true) {
+    throw StateError(
+      'Foreground service not active while playing: ${statusForeground?['foregroundActive']}',
+    );
+  }
+  state.didChangeAppLifecycleState(AppLifecycleState.paused);
+  final framesBefore = status2?['framesWritten'] as int?;
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final statusBackground = await audio.invokeMethod<Map>('status');
+  final framesAfter = statusBackground?['framesWritten'] as int?;
+  if (framesBefore == null || framesAfter == null || framesAfter <= framesBefore) {
+    throw StateError(
+      'AudioTrack frames stalled while backgrounded: $framesBefore -> $framesAfter',
+    );
+  }
+  if (statusBackground?['foregroundActive'] != true) {
+    throw StateError('Foreground service dropped while backgrounded');
+  }
+  if (statusBackground?['playing'] != true) {
+    throw StateError('Playback stopped while backgrounded');
+  }
+
+  // Verify the MediaSession queue skip round-trips: transportControls
+  // skipToNext/skipToPrevious reach the session callback, forward
+  // skip_next/skip_previous over the event channel, and the Blood API v1
+  // playback.next/playback.previous dispatch stays clean (boundary no-op on
+  // the single-entry fixture queue).
+  state.osSkipNextReceived = false;
+  state.osSkipPreviousReceived = false;
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'skip_next'});
+  var skipNextOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSkipNextReceived) {
+      skipNextOk = true;
+      break;
+    }
+  }
+  if (!skipNextOk) {
+    throw StateError('OS skip_next not received over the event channel');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'skip_previous',
+  });
+  var skipPreviousOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSkipPreviousReceived) {
+      skipPreviousOk = true;
+      break;
+    }
+  }
+  if (!skipPreviousOk) {
+    throw StateError('OS skip_previous not received over the event channel');
+  }
+  // Let the Blood-side skip confirmations settle; the single-entry fixture
+  // queue must keep the current load and playing state intact.
+  for (var i = 0; i < 100 && state.busy; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  if (state.busy) {
+    throw StateError('Blood skip confirmation did not settle');
+  }
+  if (!state.mounted || !state.playing) {
+    throw StateError('Skip round-trip broke Blood shell state');
   }
 
   // Trigger a real MediaSession transportControls.seekTo(95000) round-trip.
@@ -358,7 +430,15 @@ Future<void> runAndroidAudioPhase(_BloodShellState state) async {
 }
 
 Future<void> runMacosAudioPhase(_BloodShellState state) async {
-  // Start playback via the periodic-timer fallback (no Android channel).
+  const audio = MethodChannel('bloodprobe/audio');
+
+  // Start audible playback through the shell's toggle command; the macOS
+  // bridge starts a real AVAudioEngine source node.
+  state.osSeekConfirmed = false;
+  state.osPauseReceived = false;
+  state.osSkipNextReceived = false;
+  state.osSkipPreviousReceived = false;
+  state.lastOsSeekTarget = null;
   final toggled = await state.send(
     PlaybackCommand(
       action: PlaybackAction.toggle,
@@ -369,44 +449,153 @@ Future<void> runMacosAudioPhase(_BloodShellState state) async {
     ),
   );
   if (toggled != null || !state.playing) {
-    throw StateError('macOS toggle play failed: $toggled');
+    throw StateError('macOS toggle play failed: $toggled playing=${state.playing}');
   }
-  final posBefore = state.positionMs;
-  await Future<void>.delayed(const Duration(milliseconds: 700));
-  if (state.positionMs <= posBefore) {
+
+  // Verify real AVAudioEngine + MPNowPlayingInfoCenter state after frames flowed.
+  await Future<void>.delayed(const Duration(milliseconds: 600));
+  final status = await audio.invokeMethod<Map>('status');
+  if (status == null) throw StateError('macOS audio status returned null');
+  final playState = status['playState'] as int?;
+  final framesWritten = status['framesWritten'] as int?;
+  final sessionActive = status['sessionActive'] as bool?;
+  final playbackState = status['playbackState'] as int?;
+  final nowPlayingTitle = status['nowPlayingTitle'] as String?;
+  final pos1 = status['positionMs'] as int?;
+  final engineError = status['engineError'];
+  if (playState != 3) {
+    throw StateError('AVAudioEngine not playing(3): $playState $engineError');
+  }
+  if (framesWritten == null || framesWritten <= 0) {
+    throw StateError('AVAudioEngine framesWritten not positive: $framesWritten $engineError');
+  }
+  if (sessionActive != true) {
+    throw StateError('macOS now-playing session not active: $sessionActive');
+  }
+  if (playbackState != 3) {
+    throw StateError('macOS playbackState not playing(3): $playbackState');
+  }
+  if (nowPlayingTitle != 'Sillage') {
+    throw StateError('MPNowPlayingInfoCenter title missing: $nowPlayingTitle');
+  }
+
+  // Verify the position advances while playing.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final status2 = await audio.invokeMethod<Map>('status');
+  final pos2 = status2?['positionMs'] as int?;
+  if (pos1 == null || pos2 == null || pos2 <= pos1) {
+    throw StateError('macOS position did not advance: $pos1 -> $pos2');
+  }
+
+  // Trigger a real changePlaybackPosition(95000) round-trip through Blood.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'seek',
+    'positionMs': 95000,
+  });
+  var seekOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSeekConfirmed && state.lastOsSeekTarget == 95000) {
+      seekOk = true;
+      break;
+    }
+  }
+  if (!seekOk) {
     throw StateError(
-      'macOS position did not advance: $posBefore -> ${state.positionMs}',
+      'macOS seek(95000) not confirmed by Blood: '
+      'confirmed=${state.osSeekConfirmed} target=${state.lastOsSeekTarget} '
+      'pos=${state.positionMs}',
     );
   }
-  final posAdvanced = state.positionMs;
-  final paused = await state.send(
-    PlaybackCommand(
-      action: PlaybackAction.toggle,
-      mediaId: 'vehicoule-sillage',
-      loadId: state.loadId,
-      playing: true,
-      liked: state.liked,
-    ),
-  );
-  if (paused != null || state.playing) {
-    throw StateError('macOS toggle pause failed: $paused');
+
+  // Trigger a real pauseCommand round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'pause'});
+  var pauseOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osPauseReceived && !state.playing) {
+      pauseOk = true;
+      break;
+    }
   }
-  // A seek while paused still works cleanly without any Android channel.
-  final sought = await state.send(
-    PlaybackCommand(
-      action: PlaybackAction.seek,
-      mediaId: 'vehicoule-sillage',
-      loadId: state.loadId,
-      playing: false,
-      liked: state.liked,
-      positionMs: 90000,
-    ),
-  );
-  if (sought != null || state.positionMs != 90000) {
-    throw StateError('macOS seek after pause failed: $sought');
+  if (!pauseOk) {
+    throw StateError(
+      'macOS pause not reflected: received=${state.osPauseReceived} '
+      'playing=${state.playing}',
+    );
   }
+  final statusPaused = await audio.invokeMethod<Map>('status');
+  if (statusPaused?['playbackState'] != 2) {
+    throw StateError(
+      'macOS playbackState not paused(2): ${statusPaused?['playbackState']}',
+    );
+  }
+  if (statusPaused?['playing'] == true) {
+    throw StateError('AVAudioEngine still playing after OS pause');
+  }
+
+  // Verify focus duck (gain 0.2) and restore (gain 1.0).
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_duck',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusDuck = await audio.invokeMethod<Map>('status');
+  final duckGain = statusDuck?['gain'] as double?;
+  if (duckGain == null || (duckGain - 0.2).abs() > 0.001) {
+    throw StateError('Focus duck gain expected 0.2, got $duckGain');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_gain',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusGain = await audio.invokeMethod<Map>('status');
+  final restoredGain = statusGain?['gain'] as double?;
+  if (restoredGain == null || (restoredGain - 1.0).abs() > 0.001) {
+    throw StateError('Focus restore gain expected 1.0, got $restoredGain');
+  }
+
+  // Verify the nextTrack/previousTrack skip round-trips stay clean on the
+  // single-entry fixture queue.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'skip_next'});
+  var skipNextOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSkipNextReceived) {
+      skipNextOk = true;
+      break;
+    }
+  }
+  if (!skipNextOk) {
+    throw StateError('macOS skip_next not received over the event channel');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'skip_previous',
+  });
+  var skipPreviousOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSkipPreviousReceived) {
+      skipPreviousOk = true;
+      break;
+    }
+  }
+  if (!skipPreviousOk) {
+    throw StateError('macOS skip_previous not received over the event channel');
+  }
+  for (var i = 0; i < 100 && state.busy; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  if (state.busy) {
+    throw StateError('macOS Blood skip confirmation did not settle');
+  }
+
+  final finalStatus = await audio.invokeMethod<Map>('status');
   debugPrint(
-    'macOS audio timer verified: pos $posBefore -> $posAdvanced -> paused, '
-    'seek restored to ${state.positionMs}',
+    'macOS audio verified: framesWritten=${finalStatus?['framesWritten']} '
+    'playState=${finalStatus?['playState']} '
+    'sessionActive=${finalStatus?['sessionActive']} '
+    'playbackState=${finalStatus?['playbackState']} '
+    'nowPlayingTitle=${finalStatus?['nowPlayingTitle']} '
+    'pos=${state.positionMs} gain=${finalStatus?['gain']}',
   );
 }

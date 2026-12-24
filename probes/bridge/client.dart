@@ -72,6 +72,25 @@ class BridgeRetiredException extends BridgeException {
   BridgeRetiredException(super.message);
 }
 
+/// A monotonic request-id source shared by several [BridgeClient]s
+/// multiplexed onto one host session.
+///
+/// The host refuses any command whose id does not increase past every id
+/// previously seen on the session, so clients sharing one session must draw
+/// request ids from a single counter; independent per-client counters would
+/// collide and be refused as `duplicate_request`.
+class BridgeIdCounter {
+  BigInt _next = BigInt.one;
+
+  /// Returns the next request id, strictly increasing across every client
+  /// sharing this counter.
+  BigInt take() {
+    final id = _next;
+    _next = _next + BigInt.one;
+    return id;
+  }
+}
+
 /// A library item identity as carried on the wire.
 class ItemRef {
   ItemRef(this.kind, this.id) {
@@ -154,6 +173,36 @@ class FavoriteResult {
   final ItemRef? item;
 }
 
+/// Outcome of a `save.set` request.
+class SaveResult {
+  const SaveResult({required this.changed, this.item, this.saved});
+
+  /// Whether the saved flag actually changed.
+  final bool changed;
+
+  /// The changed item; null for a no-op.
+  final ItemRef? item;
+
+  /// The applied saved flag; null for a no-op.
+  final bool? saved;
+}
+
+/// Outcome of a playback transport request (`playback.play`,
+/// `playback.pause`, `playback.next`, `playback.previous`).
+class PlaybackResult {
+  const PlaybackResult({required this.changed, this.playing, this.active});
+
+  /// Whether the host applied a playback transition; false for a boundary
+  /// no-op (`playback.next` / `playback.previous` at the queue edge).
+  final bool changed;
+
+  /// The now-playing item; null when playback stopped or for a no-op.
+  final ItemRef? playing;
+
+  /// The active load and position; null when playback stopped or for a no-op.
+  final ActivePlayback? active;
+}
+
 /// Outcome of a `seek` request.
 class SeekResult {
   const SeekResult({
@@ -214,7 +263,9 @@ class _Pending {
 /// Correlation is strict: every response line must carry the request session,
 /// exactly one reply must carry the request id, and event sequence values
 /// must strictly increase within one connection. Request ids increase
-/// monotonically for the whole client lifetime, including across reconnects.
+/// monotonically for the whole client lifetime, including across reconnects;
+/// clients multiplexed onto one host session share a [BridgeIdCounter] so
+/// their ids never collide on the host.
 /// Every wait is bounded by [timeout]. [reconnect] and [detach] retire all
 /// pending requests with [BridgeRetiredException]; late responses for retired
 /// or timed-out requests are dropped. Events are emitted only after the reply
@@ -227,8 +278,10 @@ class BridgeClient {
     this._exchange, {
     Duration timeout = _defaultTimeout,
     void Function(BridgeEvent event)? onEvent,
+    BridgeIdCounter? ids,
   }) : _timeout = timeout,
-       _onEvent = onEvent {
+       _onEvent = onEvent,
+       _ids = ids {
     if (timeout <= Duration.zero) {
       throw ArgumentError.value(timeout, 'timeout', 'must be positive');
     }
@@ -236,6 +289,9 @@ class BridgeClient {
 
   final BridgeExchange _exchange;
   final Duration _timeout;
+
+  /// Shared request-id source; null keeps the private per-client counter.
+  final BridgeIdCounter? _ids;
 
   /// Receives every validated event. Must not throw; a throwing handler
   /// fails the in-flight request with that error.
@@ -385,6 +441,83 @@ class BridgeClient {
     return result!;
   }
 
+  /// Sets the saved flag of [item] through `save.set`. Requires a prior
+  /// [attach]; a `stale_client` refusal raises [BridgeRefusedException].
+  ///
+  /// The reply change and every save event arriving with the reply must carry
+  /// [item]; a mismatch raises [BridgeProtocolException] and no event is
+  /// emitted.
+  Future<SaveResult> setSaved(ItemRef item, bool value) async {
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    SaveResult? result;
+    await _send(
+      'save.set',
+      <String, Object?>{
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+        'value': value,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedSaveResult(reply, events, item, value);
+      },
+    );
+    return result!;
+  }
+
+  /// Starts playback of the queue occurrence [load] through `playback.play`.
+  /// The load identity selects the exact queue entry; the host allocates a
+  /// fresh active load and reports it in the result. Requires a prior
+  /// [attach].
+  Future<PlaybackResult> play(LoadRef load) => _playbackOp('playback.play', {
+    'entry': <String, Object?>{'session': load.session, 'serial': load.serial},
+  });
+
+  /// Pauses the active load [load] through `playback.pause`. Requires a prior
+  /// [attach]; a load that is not the active one is refused `stale_load`.
+  Future<PlaybackResult> pause(LoadRef load) => _playbackOp('playback.pause', {
+    'load': <String, Object?>{'session': load.session, 'serial': load.serial},
+  });
+
+  /// Advances to the next queue entry through `playback.next`. A boundary
+  /// no-op (repeat off, single entry) returns `changed: false`. Requires a
+  /// prior [attach].
+  Future<PlaybackResult> next(LoadRef load) => _playbackOp('playback.next', {
+    'load': <String, Object?>{'session': load.session, 'serial': load.serial},
+  });
+
+  /// Walks back to the previous queue entry through `playback.previous`. A
+  /// boundary no-op returns `changed: false`. Requires a prior [attach].
+  Future<PlaybackResult> previous(LoadRef load) =>
+      _playbackOp('playback.previous', {
+        'load': <String, Object?>{
+          'session': load.session,
+          'serial': load.serial,
+        },
+      });
+
+  Future<PlaybackResult> _playbackOp(
+    String op,
+    Map<String, Object?> args,
+  ) async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaybackResult? result;
+    await _send(
+      op,
+      args,
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaybackResult(reply, events, session);
+      },
+    );
+    return result!;
+  }
+
   /// Requests a seek on [load] to [targetMs]. Requires a prior [attach].
   ///
   /// The reply must carry `change: null` and a matching seek token value. Any
@@ -483,6 +616,18 @@ class BridgeClient {
     return session;
   }
 
+  /// Allocates the next request id from the shared counter when one was
+  /// provided, else from the private per-client counter. Allocation and the
+  /// subsequent transport call happen in one synchronous segment, so id order
+  /// matches the host's arrival order.
+  BigInt _takeId() {
+    final shared = _ids;
+    if (shared != null) return shared.take();
+    final id = _nextId;
+    _nextId = _nextId + BigInt.one;
+    return id;
+  }
+
   Future<Map<String, Object?>> _send(
     String op,
     Map<String, Object?> args, {
@@ -495,8 +640,7 @@ class BridgeClient {
     if (withClient && generation == null) {
       throw StateError('client is not attached');
     }
-    final id = _nextId;
-    _nextId = _nextId + BigInt.one;
+    final id = _takeId();
     final command = <String, Object?>{
       'v': 1,
       'kind': 'command',
@@ -763,6 +907,136 @@ class BridgeClient {
       }
     }
     return result;
+  }
+
+  /// Validates a save.set reply and the events arriving with it. The reply
+  /// change and every save event must carry [item], and an applied change
+  /// kind must match the requested [value]; anything else fails the request
+  /// before any event is emitted.
+  SaveResult _checkedSaveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    ItemRef item,
+    bool value,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    var result = const SaveResult(changed: false);
+    if (change != null) {
+      if (change is! Map) {
+        throw BridgeProtocolException('save.set change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      final kind = changeMap['kind'];
+      final expected = value ? 'saved' : 'unsaved';
+      if (kind != expected) {
+        throw BridgeProtocolException(
+          'save.set returned change kind $kind, expected $expected',
+        );
+      }
+      final changed = _parseItem(changeMap['item'], 'save.set.change.item');
+      if (changed.kind != item.kind || changed.id != item.id) {
+        throw BridgeProtocolException('save.set changed $changed, expected $item');
+      }
+      result = SaveResult(changed: true, item: changed, saved: kind == 'saved');
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      final kind = eventMap['kind'];
+      if (kind != 'saved' && kind != 'unsaved') continue;
+      if (kind != (value ? 'saved' : 'unsaved')) {
+        throw BridgeProtocolException(
+          'save event kind $kind does not match the requested value',
+        );
+      }
+      final changed = _parseItem(eventMap['item'], 'event.change.item');
+      if (changed.kind != item.kind || changed.id != item.id) {
+        throw BridgeProtocolException(
+          'save event changed $changed, expected $item',
+        );
+      }
+    }
+    return result;
+  }
+
+  /// Validates a playback transport reply and the events arriving with it.
+  /// Every playback event must carry the same transition as the reply change;
+  /// a mismatch fails the request before any event is emitted. Active loads
+  /// must belong to the connection [session].
+  PlaybackResult _checkedPlaybackResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    PlaybackResult? expected;
+    if (change != null) {
+      expected = _parsePlaybackChange(change, 'playback.change', session);
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playback') continue;
+      final parsed = _parsePlaybackChange(eventMap, 'event.change', session);
+      if (expected != null && !_playbackEquals(parsed, expected)) {
+        throw BridgeProtocolException(
+          'playback event does not match the reply transition',
+        );
+      }
+    }
+    return expected ?? const PlaybackResult(changed: false);
+  }
+
+  /// Parses one `playback` change object: `playing` is null or an item,
+  /// `active` is null or a load with its position on the connection session.
+  PlaybackResult _parsePlaybackChange(
+    Object? value,
+    String path,
+    String session,
+  ) {
+    if (value is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    if (map['kind'] != 'playback') {
+      throw BridgeProtocolException('$path has kind ${map['kind']}');
+    }
+    final playingRaw = map['playing'];
+    final activeRaw = map['active'];
+    ItemRef? playing;
+    ActivePlayback? active;
+    if (playingRaw != null) {
+      playing = _parseItem(playingRaw, '$path.playing');
+    }
+    if (activeRaw != null) {
+      if (activeRaw is! Map) {
+        throw BridgeProtocolException('$path.active is not an object');
+      }
+      final activeMap = activeRaw.cast<String, Object?>();
+      final load = _parseLoad(activeMap['load'], '$path.active.load');
+      if (load.session != session) {
+        throw BridgeProtocolException(
+          '$path.active load session ${load.session} does not match $session',
+        );
+      }
+      final positionMs = activeMap['position_ms'];
+      if (positionMs is! String) {
+        throw BridgeProtocolException(
+          '$path.active position_ms is not a string',
+        );
+      }
+      active = ActivePlayback(load, positionMs);
+    }
+    return PlaybackResult(changed: true, playing: playing, active: active);
+  }
+
+  bool _playbackEquals(PlaybackResult a, PlaybackResult b) {
+    if (a.playing?.kind != b.playing?.kind || a.playing?.id != b.playing?.id) {
+      return false;
+    }
+    if (a.active?.load != b.active?.load) return false;
+    if (a.active?.positionMs != b.active?.positionMs) return false;
+    return true;
   }
 
   /// Validates a seek reply and any position events arriving with it.

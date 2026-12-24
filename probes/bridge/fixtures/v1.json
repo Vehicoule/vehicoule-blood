@@ -570,5 +570,418 @@
       "error": "unsupported_version"
     },
     "events": []
+  },
+  {
+    "name": "save-set-changed",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "17",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "42"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "17",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "saved",
+        "item": {
+          "kind": "track",
+          "id": "42"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "5",
+        "change": {
+          "kind": "saved",
+          "item": {
+            "kind": "track",
+            "id": "42"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "save-set-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "18",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "42"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "18",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "playback-pause",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "19",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.pause",
+      "args": {
+        "load": {
+          "session": "6",
+          "serial": "12"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "19",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playback",
+        "playing": null,
+        "active": null
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "6",
+        "change": {
+          "kind": "playback",
+          "playing": null,
+          "active": null
+        }
+      }
+    ]
+  },
+  {
+    "name": "playback-play-selection",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "20",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.play",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "20",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playback",
+        "playing": {
+          "kind": "track",
+          "id": "42"
+        },
+        "active": {
+          "load": {
+            "session": "6",
+            "serial": "13"
+          },
+          "position_ms": "95000"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "7",
+        "change": {
+          "kind": "playback",
+          "playing": {
+            "kind": "track",
+            "id": "42"
+          },
+          "active": {
+            "load": {
+              "session": "6",
+              "serial": "13"
+            },
+            "position_ms": "95000"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "playback-next-boundary",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "21",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.next",
+      "args": {
+        "load": {
+          "session": "6",
+          "serial": "13"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "21",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "playback-previous-boundary",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "22",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.previous",
+      "args": {
+        "load": {
+          "session": "6",
+          "serial": "13"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "22",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "save-set-unsave",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "23",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "42"
+        },
+        "value": false
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "23",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "unsaved",
+        "item": {
+          "kind": "track",
+          "id": "42"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "8",
+        "change": {
+          "kind": "unsaved",
+          "item": {
+            "kind": "track",
+            "id": "42"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "playback-play-entry",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "24",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.play",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "1"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "24",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playback",
+        "playing": {
+          "kind": "track",
+          "id": "42"
+        },
+        "active": {
+          "load": {
+            "session": "6",
+            "serial": "14"
+          },
+          "position_ms": "95000"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "9",
+        "change": {
+          "kind": "playback",
+          "playing": {
+            "kind": "track",
+            "id": "42"
+          },
+          "active": {
+            "load": {
+              "session": "6",
+              "serial": "14"
+            },
+            "position_ms": "95000"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "playback-play-stale-entry",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "25",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playback.play",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "99"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "25",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_load"
+    },
+    "events": []
+  },
+  {
+    "name": "save-set-stale-client",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "26",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "1"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "42"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "26",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_client"
+    },
+    "events": []
   }
 ]
