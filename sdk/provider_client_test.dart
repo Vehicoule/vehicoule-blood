@@ -54,6 +54,10 @@ void main(List<String> args) {
     final host1 = ProviderHost.open(lib, trustDir: trustDir.path);
     try {
       _expect(host1.handle > 0, 'open must yield non-zero handle');
+      _expect(
+        host1.nativeHandle == host1.handle,
+        'nativeHandle must expose the session handle id',
+      );
       _expect(!host1.isClosed, 'fresh host must not be closed');
 
       final initialStatus = host1.status();
@@ -78,6 +82,35 @@ void main(List<String> args) {
         ProviderHostException.notActive,
         'search before activate',
       );
+      _expectErrorCode(
+        () => host1.catalogHome(ProviderHost.ytmPluginId),
+        ProviderHostException.notActive,
+        'catalogHome before activate',
+      );
+      _expectErrorCode(
+        () => host1.catalogAlbum(
+          ProviderHost.ytmPluginId,
+          providerId: 'MPREb_test',
+        ),
+        ProviderHostException.notActive,
+        'catalogAlbum before activate',
+      );
+      _expectErrorCode(
+        () => host1.catalogArtist(
+          ProviderHost.ytmPluginId,
+          providerId: 'UCtest',
+        ),
+        ProviderHostException.notActive,
+        'catalogArtist before activate',
+      );
+      _expectErrorCode(
+        () => host1.catalogPlaylist(
+          ProviderHost.ytmPluginId,
+          providerId: 'VLPL_test',
+        ),
+        ProviderHostException.notActive,
+        'catalogPlaylist before activate',
+      );
 
       // ---------------------------------------------------------------------
       // 2. Activate both YTM & LRCLIB and verify status
@@ -94,7 +127,7 @@ void main(List<String> args) {
       _expect(lrc1.capabilities.contains('lyrics'), 'LRCLIB advertises lyrics capability');
 
       // ---------------------------------------------------------------------
-      // 3. Search via YTM Wasm guest
+      // 3. Search via YTM Wasm guest & opaque artwork token verification
       // ---------------------------------------------------------------------
       final search = host1.search(
         ProviderHost.ytmPluginId,
@@ -111,6 +144,29 @@ void main(List<String> args) {
       _expect(first.kind == 'track', 'item kind normalized to track');
       _expect(first.title.contains('Bohemian Rhapsody'), 'item title matches');
       _expect(first.artists.contains('Queen'), 'item artists contain Queen');
+      _expect(
+        first.artworkAsset != null &&
+            first.artworkAsset!.startsWith('media:remote:') &&
+            !first.artworkAsset!.contains('https://'),
+        'search item exposes opaque artworkAsset token without raw URL',
+      );
+      _expectErrorCode(
+        () => host1.fetchArtwork(first.artworkAsset!),
+        ProviderHostException.unsupported,
+        'fetchArtwork in offline session fails closed with unsupported',
+      );
+      _expectErrorCode(
+        () => host1.fetchArtwork('https://lh3.googleusercontent.com/raw'),
+        ProviderHostException.invalidArgs,
+        'fetchArtwork rejects raw HTTPS URL',
+      );
+      _expectErrorCode(
+        () => host1.fetchArtwork(
+          'media:remote:00000000000000000000000000000000',
+        ),
+        ProviderHostException.hostError,
+        'fetchArtwork reports miss for unregistered token',
+      );
 
       // ---------------------------------------------------------------------
       // 4. Resolve via YTM Wasm guest (sanitized metadata, HTTPS validated)
@@ -262,18 +318,35 @@ void main(List<String> args) {
     }
 
     // -----------------------------------------------------------------------
-    // 10. Live mode refused cleanly in non-live build
+    // 10. Live mode session handling (enabled when VCP_LIVE=1, refused otherwise)
     // -----------------------------------------------------------------------
-    _expectErrorCode(
-      () => ProviderHost.open(lib, liveMode: true),
-      0,
-      'live mode in offline build',
-    );
+    final liveBuild = Platform.environment['VCP_LIVE'] == '1';
+    if (liveBuild) {
+      final liveHost = ProviderHost.open(lib, liveMode: true);
+      try {
+        _expect(liveHost.nativeHandle > 0, 'live session must have non-zero handle');
+        final liveStatus = liveHost.status();
+        _expect(liveStatus.liveMode, 'live session must report liveMode == true');
+        _expect(
+          liveStatus.plugins.length == 2,
+          'live session catalogue must contain 2 plugins',
+        );
+      } finally {
+        _expect(liveHost.close(), 'liveHost close must return true');
+      }
+    } else {
+      _expectErrorCode(
+        () => ProviderHost.open(lib, liveMode: true),
+        0,
+        'live mode in offline build',
+      );
+    }
 
     print(
-      'PASS Dart provider_client E2E: open, status, activate (YTM+LRCLIB), '
-      'search, resolve, lyrics, deactivate, offline persistence/reactivate, '
-      'tamper refusal, close',
+      'PASS Dart provider_client E2E (${liveBuild ? 'live' : 'offline'} build): '
+      'open, status, nativeHandle, activate (YTM+LRCLIB), search+artworkAsset, '
+      'catalog gating, artwork checks, resolve, lyrics, deactivate, '
+      'offline persistence/reactivate, tamper refusal, close',
     );
   } finally {
     tempRoot.deleteSync(recursive: true);

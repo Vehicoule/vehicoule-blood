@@ -37,7 +37,10 @@ if ! command -v dart >/dev/null 2>&1; then
     done
 fi
 
-VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_close"
+VCP_LIVE=${VCP_LIVE:-0}
+export VCP_LIVE
+
+VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist vcp_artwork vcp_resolve_playback_url vcp_close"
 
 build_providers_macos() {
     [ "$(uname -s)" = Darwin ] || fail "providers-macos requires macOS"
@@ -53,8 +56,8 @@ build_providers_macos() {
         here="$repo/probes/providers"
         reference="$here/../../../vehicoule"
         pin=fdbb0820e47b6c6c59d0eca2e90a6a992217fe4e
-        [ "$(git -C "$reference" rev-parse HEAD)" = "$pin" ] ||
-            fail "Expected vehicoule at $pin"
+        git -C "$reference" cat-file -e "$pin^{commit}" 2>/dev/null ||
+            fail "Expected vehicoule commit $pin"
 
         # shellcheck disable=SC1091
         VEHICOULE_PLUGINS="${VEHICOULE_PLUGINS:-"$here/../../../vehicoule-plugins"}"
@@ -67,11 +70,13 @@ build_providers_macos() {
         git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
         tar -xf "$out/runtime.tar" -C "$root/vehicoule"
         cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
-        cp "$here/host/src/lib.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
+        cp "$here/host/src/lib.rs" "$here/host/src/live.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
 
-        "$timer" -k 5 "$seconds" cargo build \
-            --manifest-path "$host/Cargo.toml" \
-            --release --locked --offline --quiet
+        set -- --manifest-path "$host/Cargo.toml" --release --locked --offline --quiet
+        if [ "$VCP_LIVE" = "1" ]; then
+            set -- "$@" --features live
+        fi
+        "$timer" -k 5 "$seconds" cargo build "$@"
 
         dylib="$CARGO_TARGET_DIR/release/libprovider_host_probe.dylib"
         [ -s "$dylib" ] || fail "cargo produced no $dylib"
@@ -85,12 +90,12 @@ build_providers_macos() {
         printf '%s\n' "$syms" | grep -Eq "[[:space:]]T[[:space:]]_?${sym}\$" ||
             fail "$sym is not exported by $dest"
     done
-    echo "ok: built $dest"
+    echo "ok: built $dest (VCP_LIVE=$VCP_LIVE)"
 }
 
 run_provider_dart_test() {
     command -v dart >/dev/null 2>&1 || fail "dart not found on PATH (check ~/.local/flutter/bin)"
-    dart "$sdk_dir/provider_client_test.dart" "$dist_macos/libvehicoule_providers.dylib"
+    VCP_LIVE="$VCP_LIVE" dart "$sdk_dir/provider_client_test.dart" "$dist_macos/libvehicoule_providers.dylib"
 }
 
 build_bridge_macos() {
@@ -123,8 +128,8 @@ build_bridge_macos() {
 
 build_providers_android() {
     mkdir -p "$dist_android"
-    sh "$repo/probes/providers/android.sh" "$dist_android/libvehicoule_providers.so"
-    echo "ok: built $dist_android/libvehicoule_providers.so"
+    VCP_LIVE="$VCP_LIVE" sh "$repo/probes/providers/android.sh" "$dist_android/libvehicoule_providers.so"
+    echo "ok: built $dist_android/libvehicoule_providers.so (VCP_LIVE=$VCP_LIVE)"
 }
 
 build_bridge_android() {

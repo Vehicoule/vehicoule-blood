@@ -59,6 +59,11 @@ typedef _VcpInvokeDart =
       int,
     );
 
+typedef _VcpArtworkNative =
+    Int64 Function(Uint64, Pointer<Uint8>, Size, Pointer<Uint8>, Size);
+typedef _VcpArtworkDart =
+    int Function(int, Pointer<Uint8>, int, Pointer<Uint8>, int);
+
 typedef _VcpCloseNative = Bool Function(Uint64);
 typedef _VcpCloseDart = bool Function(int);
 
@@ -241,7 +246,7 @@ class ProviderStatus {
   }
 }
 
-/// Sanitized search item returned by `vcp_search` (no raw URLs).
+/// Sanitized search item returned by `vcp_search` (zero raw URLs; opaque `artworkAsset`).
 class ProviderSearchItem {
   const ProviderSearchItem({
     required this.providerId,
@@ -251,6 +256,7 @@ class ProviderSearchItem {
     required this.artists,
     this.album,
     this.durationMs,
+    this.artworkAsset,
   });
 
   factory ProviderSearchItem.fromJson(Map<String, Object?> json) {
@@ -265,6 +271,7 @@ class ProviderSearchItem {
           : const [],
       album: json['album'] as String?,
       durationMs: (json['duration_ms'] as num?)?.toInt(),
+      artworkAsset: json['artwork_asset'] as String?,
     );
   }
 
@@ -275,6 +282,7 @@ class ProviderSearchItem {
   final List<String> artists;
   final String? album;
   final int? durationMs;
+  final String? artworkAsset;
 }
 
 /// Sanitized search response returned by `vcp_search`.
@@ -308,7 +316,7 @@ class ProviderSearchResult {
 /// Sanitized stream resolution metadata returned by `vcp_resolve`.
 ///
 /// Raw stream URLs are validated for HTTPS inside the native host and never
-/// exposed across the FFI boundary.
+/// exposed across the FFI boundary to Dart.
 class ProviderStreamResult {
   const ProviderStreamResult({
     required this.id,
@@ -381,11 +389,319 @@ class ProviderLyricsResult {
   bool get hasPlainLyrics => plainLyrics != null && plainLyrics!.isNotEmpty;
 }
 
+/// Opaque artwork bytes and accent header returned by `vcp_artwork`.
+class ProviderArtworkBytes {
+  const ProviderArtworkBytes(
+    this.bytes,
+    this.r,
+    this.g,
+    this.b,
+    this.isFallback,
+  );
+
+  final Uint8List bytes;
+  final int r;
+  final int g;
+  final int b;
+  final bool isFallback;
+}
+
+/// Sanitized catalog shelf item (opaque `artworkAsset`, zero raw URLs).
+class ProviderCatalogItem {
+  const ProviderCatalogItem({
+    required this.providerId,
+    required this.pluginId,
+    required this.kind,
+    required this.title,
+    this.subtitle,
+    this.artworkAsset,
+    this.explicit,
+  });
+
+  factory ProviderCatalogItem.fromJson(Map<String, Object?> json) {
+    return ProviderCatalogItem(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      kind: json['kind'] as String,
+      title: json['title'] as String,
+      subtitle: json['subtitle'] as String?,
+      artworkAsset: json['artwork_asset'] as String?,
+      explicit: json['explicit'] as bool?,
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String kind;
+  final String title;
+  final String? subtitle;
+  final String? artworkAsset;
+  final bool? explicit;
+}
+
+/// Sanitized catalog shelf returned by `vcp_catalog_home` / `vcp_catalog_artist`.
+class ProviderCatalogShelf {
+  const ProviderCatalogShelf({
+    this.id,
+    required this.title,
+    this.subtitle,
+    required this.items,
+  });
+
+  factory ProviderCatalogShelf.fromJson(Map<String, Object?> json) {
+    final rawItems = json['items'] as List<Object?>? ?? const [];
+    return ProviderCatalogShelf(
+      id: json['id'] as String?,
+      title: json['title'] as String,
+      subtitle: json['subtitle'] as String?,
+      items: rawItems
+          .map(
+            (e) => ProviderCatalogItem.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String? id;
+  final String title;
+  final String? subtitle;
+  final List<ProviderCatalogItem> items;
+}
+
+/// Sanitized catalog track returned by album, artist, or playlist detail endpoints.
+class ProviderCatalogTrack {
+  const ProviderCatalogTrack({
+    required this.providerId,
+    required this.pluginId,
+    required this.title,
+    required this.artists,
+    this.album,
+    this.albumId,
+    this.trackNumber,
+    this.discNumber,
+    this.durationMs,
+    this.isrc,
+    this.explicit,
+    this.artworkAsset,
+  });
+
+  factory ProviderCatalogTrack.fromJson(Map<String, Object?> json) {
+    final rawArtists = json['artists'];
+    return ProviderCatalogTrack(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      title: json['title'] as String,
+      artists: rawArtists is List
+          ? rawArtists.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      album: json['album'] as String?,
+      albumId: json['album_id'] as String?,
+      trackNumber: (json['track_number'] as num?)?.toInt(),
+      discNumber: (json['disc_number'] as num?)?.toInt(),
+      durationMs: (json['duration_ms'] as num?)?.toInt(),
+      isrc: json['isrc'] as String?,
+      explicit: json['explicit'] as bool?,
+      artworkAsset: json['artwork_asset'] as String?,
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String title;
+  final List<String> artists;
+  final String? album;
+  final String? albumId;
+  final int? trackNumber;
+  final int? discNumber;
+  final int? durationMs;
+  final String? isrc;
+  final bool? explicit;
+  final String? artworkAsset;
+}
+
+/// Sanitized Home/Explore browse result returned by `vcp_catalog_home`.
+class ProviderCatalogHomeResult {
+  const ProviderCatalogHomeResult({
+    required this.pluginId,
+    required this.shelves,
+    this.continuation,
+  });
+
+  factory ProviderCatalogHomeResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogHomeResult(
+      pluginId: json['plugin_id'] as String,
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      continuation: json['continuation'] as String?,
+    );
+  }
+
+  final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+  final String? continuation;
+}
+
+/// Sanitized album detail result returned by `vcp_catalog_album`.
+class ProviderCatalogAlbumResult {
+  const ProviderCatalogAlbumResult({
+    required this.providerId,
+    required this.pluginId,
+    required this.title,
+    required this.artists,
+    this.artistIds = const [],
+    this.year,
+    this.artworkAsset,
+    this.description,
+    required this.tracks,
+  });
+
+  factory ProviderCatalogAlbumResult.fromJson(Map<String, Object?> json) {
+    final rawArtists = json['artists'];
+    final rawArtistIds = json['artist_ids'];
+    final rawTracks = json['tracks'] as List<Object?>? ?? const [];
+    return ProviderCatalogAlbumResult(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      title: json['title'] as String,
+      artists: rawArtists is List
+          ? rawArtists.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      artistIds: rawArtistIds is List
+          ? rawArtistIds.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      year: (json['year'] as num?)?.toInt(),
+      artworkAsset: json['artwork_asset'] as String?,
+      description: json['description'] as String?,
+      tracks: rawTracks
+          .map(
+            (e) => ProviderCatalogTrack.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String title;
+  final List<String> artists;
+  final List<String> artistIds;
+  final int? year;
+  final String? artworkAsset;
+  final String? description;
+  final List<ProviderCatalogTrack> tracks;
+}
+
+/// Sanitized artist detail result returned by `vcp_catalog_artist`.
+class ProviderCatalogArtistResult {
+  const ProviderCatalogArtistResult({
+    required this.providerId,
+    required this.pluginId,
+    required this.name,
+    this.artworkAsset,
+    this.description,
+    required this.topTracks,
+    required this.shelves,
+  });
+
+  factory ProviderCatalogArtistResult.fromJson(Map<String, Object?> json) {
+    final rawTracks = json['top_tracks'] as List<Object?>? ?? const [];
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogArtistResult(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      name: json['name'] as String,
+      artworkAsset: json['artwork_asset'] as String?,
+      description: json['description'] as String?,
+      topTracks: rawTracks
+          .map(
+            (e) => ProviderCatalogTrack.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String name;
+  final String? artworkAsset;
+  final String? description;
+  final List<ProviderCatalogTrack> topTracks;
+  final List<ProviderCatalogShelf> shelves;
+}
+
+/// Sanitized playlist detail result returned by `vcp_catalog_playlist`.
+class ProviderCatalogPlaylistResult {
+  const ProviderCatalogPlaylistResult({
+    required this.providerId,
+    required this.pluginId,
+    required this.title,
+    this.author,
+    this.artworkAsset,
+    this.description,
+    this.trackCount,
+    required this.tracks,
+    this.continuation,
+  });
+
+  factory ProviderCatalogPlaylistResult.fromJson(Map<String, Object?> json) {
+    final rawTracks = json['tracks'] as List<Object?>? ?? const [];
+    return ProviderCatalogPlaylistResult(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      title: json['title'] as String,
+      author: json['author'] as String?,
+      artworkAsset: json['artwork_asset'] as String?,
+      description: json['description'] as String?,
+      trackCount: (json['track_count'] as num?)?.toInt(),
+      tracks: rawTracks
+          .map(
+            (e) => ProviderCatalogTrack.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      continuation: json['continuation'] as String?,
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String title;
+  final String? author;
+  final String? artworkAsset;
+  final String? description;
+  final int? trackCount;
+  final List<ProviderCatalogTrack> tracks;
+  final String? continuation;
+}
+
 // ---------------------------------------------------------------------------
 // ProviderHost FFI client
 // ---------------------------------------------------------------------------
 
 /// High-level Dart client backed by a `vcp_*` native provider host session.
+///
+/// Note: `vcp_resolve_playback_url` is intentionally NOT bound in Dart so raw
+/// media stream URLs remain strictly inside native platform audio hosts.
 class ProviderHost {
   ProviderHost._(DynamicLibrary lib, this._handle)
     : _vcpStatus = lib.lookupFunction<_VcpStatusNative, _VcpStatusDart>(
@@ -408,6 +724,21 @@ class ProviderHost {
       ),
       _vcpLyrics = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
         'vcp_lyrics',
+      ),
+      _vcpCatalogHome = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
+        'vcp_catalog_home',
+      ),
+      _vcpCatalogAlbum = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
+        'vcp_catalog_album',
+      ),
+      _vcpCatalogArtist = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
+        'vcp_catalog_artist',
+      ),
+      _vcpCatalogPlaylist = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
+        'vcp_catalog_playlist',
+      ),
+      _vcpArtwork = lib.lookupFunction<_VcpArtworkNative, _VcpArtworkDart>(
+        'vcp_artwork',
       ),
       _vcpClose = lib.lookupFunction<_VcpCloseNative, _VcpCloseDart>(
         'vcp_close',
@@ -472,9 +803,19 @@ class ProviderHost {
   final _VcpInvokeDart _vcpSearch;
   final _VcpInvokeDart _vcpResolve;
   final _VcpInvokeDart _vcpLyrics;
+  final _VcpInvokeDart _vcpCatalogHome;
+  final _VcpInvokeDart _vcpCatalogAlbum;
+  final _VcpInvokeDart _vcpCatalogArtist;
+  final _VcpInvokeDart _vcpCatalogPlaylist;
+  final _VcpArtworkDart _vcpArtwork;
   final _VcpCloseDart _vcpClose;
 
   int get handle => _handle;
+
+  /// Opaque integer handle ID that Dart may pass to native audio bridges
+  /// (Kotlin `BloodAudioBridge` / Swift host) without ever receiving raw URLs.
+  int get nativeHandle => _handle;
+
   bool get isClosed => _closed;
 
   void _ensureOpen(String operation) {
@@ -539,7 +880,8 @@ class ProviderHost {
     }
   }
 
-  /// Runs a provider search and returns sanitized results with raw URLs stripped.
+  /// Runs a provider search and returns sanitized results with opaque artwork
+  /// tokens (`artworkAsset`) and zero raw URLs.
   ProviderSearchResult search(
     String pluginId, {
     required String query,
@@ -619,6 +961,126 @@ class ProviderHost {
     return ProviderLyricsResult.fromJson(decoded);
   }
 
+  /// Fetches Home/Explore shelves via `vcp_catalog_home` with opaque artwork tokens.
+  ProviderCatalogHomeResult catalogHome(
+    String pluginId, {
+    String? universe,
+    String? locale,
+    String? continuation,
+  }) {
+    _ensureOpen('catalogHome');
+    final payload = <String, Object?>{
+      if (universe != null) 'universe': universe,
+      if (locale != null) 'locale': locale,
+      if (continuation != null) 'continuation': continuation,
+    };
+    final raw = _invokeJson(
+      'catalogHome',
+      pluginId,
+      jsonEncode(payload),
+      _vcpCatalogHome,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogHomeResult.fromJson(decoded);
+  }
+
+  /// Fetches album detail via `vcp_catalog_album` with opaque artwork tokens.
+  ProviderCatalogAlbumResult catalogAlbum(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) {
+    _ensureOpen('catalogAlbum');
+    final payload = <String, Object?>{
+      'provider_id': providerId,
+      if (locale != null) 'locale': locale,
+    };
+    final raw = _invokeJson(
+      'catalogAlbum',
+      pluginId,
+      jsonEncode(payload),
+      _vcpCatalogAlbum,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogAlbumResult.fromJson(decoded);
+  }
+
+  /// Fetches artist detail via `vcp_catalog_artist` with opaque artwork tokens.
+  ProviderCatalogArtistResult catalogArtist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) {
+    _ensureOpen('catalogArtist');
+    final payload = <String, Object?>{
+      'provider_id': providerId,
+      if (locale != null) 'locale': locale,
+    };
+    final raw = _invokeJson(
+      'catalogArtist',
+      pluginId,
+      jsonEncode(payload),
+      _vcpCatalogArtist,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogArtistResult.fromJson(decoded);
+  }
+
+  /// Fetches playlist detail via `vcp_catalog_playlist` with opaque artwork tokens.
+  ProviderCatalogPlaylistResult catalogPlaylist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+    String? continuation,
+  }) {
+    _ensureOpen('catalogPlaylist');
+    final payload = <String, Object?>{
+      'provider_id': providerId,
+      if (locale != null) 'locale': locale,
+      if (continuation != null) 'continuation': continuation,
+    };
+    final raw = _invokeJson(
+      'catalogPlaylist',
+      pluginId,
+      jsonEncode(payload),
+      _vcpCatalogPlaylist,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogPlaylistResult.fromJson(decoded);
+  }
+
+  /// Fetches HD artwork bytes for an opaque token (`"media:remote:<hex>"` or
+  /// `"remote:<hex>"`) through the native host allowlist and revocable grant.
+  ProviderArtworkBytes fetchArtwork(String token) {
+    _ensureOpen('artwork');
+    final packed = _withUtf8Bytes(token, (tokenPtr, tokenLen) {
+      return _callWithProbedBytes(
+        'artwork',
+        initialCapacity: 65536,
+        invoke: (outPtr, outLen) =>
+            _vcpArtwork(_handle, tokenPtr, tokenLen, outPtr, outLen),
+      );
+    });
+    if (packed.length < 4) {
+      throw const ProviderHostException(
+        ProviderHostException.hostError,
+        'artwork',
+        'malformed artwork response payload',
+      );
+    }
+    return ProviderArtworkBytes(
+      Uint8List.fromList(packed.sublist(4)),
+      packed[0],
+      packed[1],
+      packed[2],
+      packed[3] != 0,
+    );
+  }
+
   /// Closes the native session handle and retires any active grants.
   /// Idempotent: returns `true` on first close, `false` if already closed.
   bool close() {
@@ -657,7 +1119,7 @@ class ProviderHost {
     });
   }
 
-  static String _callWithProbedBuffer(
+  static Uint8List _callWithProbedBytes(
     String operation, {
     required int initialCapacity,
     required int Function(Pointer<Uint8> outPtr, int outLen) invoke,
@@ -678,11 +1140,10 @@ class ProviderHost {
           throw ProviderHostException(required, operation);
         }
         if (required == 0) {
-          return '';
+          return Uint8List(0);
         }
         if (required <= capacity) {
-          final bytes = Uint8List.fromList(buf.asTypedList(required));
-          return utf8.decode(bytes);
+          return Uint8List.fromList(buf.asTypedList(required));
         }
         capacity = required;
       } finally {
@@ -694,6 +1155,22 @@ class ProviderHost {
       operation,
       'output size grew across retries',
     );
+  }
+
+  static String _callWithProbedBuffer(
+    String operation, {
+    required int initialCapacity,
+    required int Function(Pointer<Uint8> outPtr, int outLen) invoke,
+  }) {
+    final bytes = _callWithProbedBytes(
+      operation,
+      initialCapacity: initialCapacity,
+      invoke: invoke,
+    );
+    if (bytes.isEmpty) {
+      return '';
+    }
+    return utf8.decode(bytes);
   }
 
   static T _withUtf8Bytes<T>(

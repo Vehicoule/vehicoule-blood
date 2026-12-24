@@ -5,14 +5,20 @@
 //! caller-owned-buffer contract with no cross-ABI heap allocation.
 
 use super::*;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use vehicoule_contract::{
+    CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
+    CatalogHomeInput, CatalogHomeOutput, CatalogItemRef, CatalogPlaylistInput,
+    CatalogPlaylistOutput, CatalogShelf, CatalogTrack,
+};
 
 /// Successful status code for integer-returning `vcp_*` functions.
 pub const VCP_OK: i32 = 0;
 /// Invalid arguments, null pointer with non-zero length, invalid UTF-8/JSON, or unknown handle.
 pub const VCP_ERR_INVALID_ARGS: i32 = -1;
-/// Output exceeds maximum ABI payload size (`SDK_MAX_OUTPUT_BYTES`).
+/// Output exceeds maximum ABI payload size (`SDK_MAX_OUTPUT_BYTES` or `SDK_MAX_ARTWORK_BYTES`).
 pub const VCP_ERR_BUFFER_TOO_SMALL: i32 = -2;
 /// Generic host, runtime, serialization, or I/O failure.
 pub const VCP_ERR_HOST: i32 = -3;
@@ -41,10 +47,70 @@ pub const VCP_ERR_POLICY_DENIED: i32 = -15;
 
 const SDK_MAX_PATH_BYTES: usize = 4096;
 const SDK_MAX_PLUGIN_ID_BYTES: usize = 128;
+const SDK_MAX_PROVIDER_ID_BYTES: usize = 512;
+const SDK_MAX_ARTWORK_TOKEN_BYTES: usize = 128;
 const SDK_MAX_INPUT_BYTES: usize = 65_536;
 const SDK_MAX_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES as usize;
+const SDK_MAX_ARTWORK_BYTES: usize = 4 * 1024 * 1024;
+const SDK_MAX_ARTWORK_URLS: usize = 1024;
+const SDK_MAX_ARTWORK_CACHE: usize = 128;
 const SDK_DEFAULT_SEARCH_LIMIT: usize = 20;
 const SDK_MAX_SEARCH_LIMIT: usize = 50;
+#[cfg(any(feature = "live", test))]
+const ARTWORK_HEADER_LEN: usize = 4;
+#[cfg(any(feature = "live", test))]
+const ARTWORK_FALLBACK_HEADER: [u8; ARTWORK_HEADER_LEN] = [120, 120, 120, 1];
+
+struct BoundedLru<V> {
+    entries: BTreeMap<String, V>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl<V: Clone> BoundedLru<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+
+    fn get(&mut self, key: &str) -> Option<V> {
+        let value = self.entries.get(key).cloned()?;
+        self.touch(key);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), value);
+            self.touch(&key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 struct SdkSession {
     runtime: PluginRuntime,
@@ -52,8 +118,56 @@ struct SdkSession {
     trust_dir: Option<PathBuf>,
     live_mode: bool,
     verified: Mutex<Option<VerifiedIndex>>,
+    artwork_urls: Mutex<BoundedLru<(String, String)>>,
+    artwork_cache: Mutex<BoundedLru<Vec<u8>>>,
     #[cfg(feature = "live")]
     tokio_rt: Option<tokio::runtime::Runtime>,
+}
+
+/// Deterministic 128-bit FNV-1a hash formatted as 32 lowercase hex chars.
+fn deterministic_artwork_hex(plugin_id: &str, url: &str) -> String {
+    const FNV_OFFSET_BASIS_128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = FNV_OFFSET_BASIS_128;
+    for &b in plugin_id.as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME_128);
+    }
+    hash ^= 0u128;
+    hash = hash.wrapping_mul(FNV_PRIME_128);
+    for &b in url.as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME_128);
+    }
+    format!("{hash:032x}")
+}
+
+fn normalize_artwork_key(token: &str) -> Option<String> {
+    let stripped = token.strip_prefix("media:").unwrap_or(token);
+    let hex = stripped.strip_prefix("remote:")?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("remote:{}", hex.to_ascii_lowercase()))
+}
+
+impl SdkSession {
+    /// Validates an HTTPS artwork URL, stores `(plugin_id, url)` under an opaque
+    /// `remote:<32-hex>` key in the session LRU registry, and returns `"media:remote:<32-hex>"`.
+    fn register_artwork(&self, plugin_id: &str, url: Option<&str>) -> Option<String> {
+        let raw = url?.trim();
+        if raw.is_empty() || !is_valid_https_url(raw, false, None) {
+            return None;
+        }
+        let hex = deterministic_artwork_hex(plugin_id, raw);
+        let key = format!("remote:{hex}");
+        let mut urls = self
+            .artwork_urls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        urls.insert(key, (plugin_id.to_string(), raw.to_string()));
+        Some(format!("media:remote:{hex}"))
+    }
 }
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -115,7 +229,8 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize, max_len: usize) -> Optio
     Some(text)
 }
 
-/// Writes `bytes` into the caller-owned buffer following the size-probing contract:
+/// Writes `bytes` into the caller-owned buffer following the size-probing contract with a
+/// caller-specified maximum payload size (`max_bytes`):
 /// - Returns required byte length (`>= 0`).
 /// - If `out_ptr` is non-null and `out_len >= bytes.len()`, copies `bytes` into `out_ptr`.
 /// - If undersized or `out_ptr` is null (with `out_len == 0`), leaves buffer untouched and
@@ -123,11 +238,16 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize, max_len: usize) -> Optio
 ///
 /// # Safety
 /// If `out_len > 0`, `out_ptr` must be valid for writes of `out_len` bytes.
-unsafe fn write_out_buffer(bytes: &[u8], out_ptr: *mut u8, out_len: usize) -> i64 {
+unsafe fn write_out_buffer_with_limit(
+    bytes: &[u8],
+    out_ptr: *mut u8,
+    out_len: usize,
+    max_bytes: usize,
+) -> i64 {
     if out_ptr.is_null() && out_len > 0 {
         return i64::from(VCP_ERR_INVALID_ARGS);
     }
-    if bytes.len() > SDK_MAX_OUTPUT_BYTES {
+    if bytes.len() > max_bytes {
         return i64::from(VCP_ERR_BUFFER_TOO_SMALL);
     }
     let Ok(required) = i64::try_from(bytes.len()) else {
@@ -142,6 +262,15 @@ unsafe fn write_out_buffer(bytes: &[u8], out_ptr: *mut u8, out_len: usize) -> i6
         }
     }
     required
+}
+
+/// Writes `bytes` into the caller-owned buffer using the standard JSON ABI limit (`SDK_MAX_OUTPUT_BYTES`).
+///
+/// # Safety
+/// If `out_len > 0`, `out_ptr` must be valid for writes of `out_len` bytes.
+unsafe fn write_out_buffer(bytes: &[u8], out_ptr: *mut u8, out_len: usize) -> i64 {
+    // SAFETY: Caller upholds the `out_ptr`/`out_len` contract.
+    unsafe { write_out_buffer_with_limit(bytes, out_ptr, out_len, SDK_MAX_OUTPUT_BYTES) }
 }
 
 fn dir_has_persisted_state(dir: &Path) -> bool {
@@ -168,7 +297,7 @@ fn open_session_impl(trust_dir: Option<PathBuf>, live_mode: bool) -> Result<SdkS
     let tokio_rt = if live_mode {
         Some(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| format!("failed to initialize HTTP executor: {e}"))?,
@@ -212,6 +341,8 @@ fn open_session_impl(trust_dir: Option<PathBuf>, live_mode: bool) -> Result<SdkS
         trust_dir,
         live_mode,
         verified: Mutex::new(verified),
+        artwork_urls: Mutex::new(BoundedLru::new(SDK_MAX_ARTWORK_URLS)),
+        artwork_cache: Mutex::new(BoundedLru::new(SDK_MAX_ARTWORK_CACHE)),
         #[cfg(feature = "live")]
         tokio_rt,
     })
@@ -373,6 +504,8 @@ struct SdkSearchItem {
     album: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -402,6 +535,17 @@ struct SdkResolveOutput {
     expires_at: Option<u64>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkPlaybackUrlOutput {
+    url: String,
+    mime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bitrate_kbps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SdkLyricsInput {
     title: String,
@@ -415,6 +559,290 @@ struct SdkLyricsInput {
     duration_ms: Option<u64>,
     #[serde(default)]
     isrc: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SdkCatalogHomeInput {
+    #[serde(default)]
+    universe: Option<String>,
+    #[serde(default)]
+    locale: Option<String>,
+    #[serde(default)]
+    continuation: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkCatalogAlbumInput {
+    #[serde(alias = "providerId", alias = "id")]
+    provider_id: String,
+    #[serde(default)]
+    locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkCatalogArtistInput {
+    #[serde(alias = "providerId", alias = "id")]
+    provider_id: String,
+    #[serde(default)]
+    locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkCatalogPlaylistInput {
+    #[serde(alias = "providerId", alias = "id")]
+    provider_id: String,
+    #[serde(default)]
+    locale: Option<String>,
+    #[serde(default)]
+    continuation: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogItemRef {
+    provider_id: String,
+    plugin_id: String,
+    kind: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explicit: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogShelf {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    items: Vec<SdkCatalogItemRef>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogTrack {
+    provider_id: String,
+    plugin_id: String,
+    title: String,
+    artists: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disc_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isrc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogHomeOutput {
+    plugin_id: String,
+    shelves: Vec<SdkCatalogShelf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogAlbumOutput {
+    provider_id: String,
+    plugin_id: String,
+    title: String,
+    artists: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    artist_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    tracks: Vec<SdkCatalogTrack>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogArtistOutput {
+    provider_id: String,
+    plugin_id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    top_tracks: Vec<SdkCatalogTrack>,
+    shelves: Vec<SdkCatalogShelf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogPlaylistOutput {
+    provider_id: String,
+    plugin_id: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_count: Option<u32>,
+    tracks: Vec<SdkCatalogTrack>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
+}
+
+fn sanitize_catalog_item(
+    session: &SdkSession,
+    plugin_id: &str,
+    item: CatalogItemRef,
+) -> SdkCatalogItemRef {
+    let artwork_asset = session.register_artwork(plugin_id, item.artwork_url.as_deref());
+    SdkCatalogItemRef {
+        provider_id: item.provider_id,
+        plugin_id: plugin_id.to_string(),
+        kind: item.kind,
+        title: item.title,
+        subtitle: item.subtitle,
+        artwork_asset,
+        explicit: item.explicit,
+    }
+}
+
+fn sanitize_catalog_shelf(
+    session: &SdkSession,
+    plugin_id: &str,
+    shelf: CatalogShelf,
+) -> SdkCatalogShelf {
+    SdkCatalogShelf {
+        id: shelf.id,
+        title: shelf.title,
+        subtitle: shelf.subtitle,
+        items: shelf
+            .items
+            .into_iter()
+            .map(|item| sanitize_catalog_item(session, plugin_id, item))
+            .collect(),
+    }
+}
+
+fn sanitize_catalog_track(
+    session: &SdkSession,
+    plugin_id: &str,
+    track: CatalogTrack,
+) -> SdkCatalogTrack {
+    let artwork_asset = session.register_artwork(plugin_id, track.artwork_url.as_deref());
+    let explicit = track.edition_hints.as_ref().and_then(|h| h.explicit);
+    SdkCatalogTrack {
+        provider_id: track.provider_id,
+        plugin_id: plugin_id.to_string(),
+        title: track.title,
+        artists: track.artists,
+        album: track.album,
+        album_id: track.album_id,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
+        duration_ms: track.duration_ms,
+        isrc: track.isrc,
+        explicit,
+        artwork_asset,
+    }
+}
+
+fn sanitize_catalog_home(
+    session: &SdkSession,
+    plugin_id: &str,
+    output: CatalogHomeOutput,
+) -> SdkCatalogHomeOutput {
+    SdkCatalogHomeOutput {
+        plugin_id: plugin_id.to_string(),
+        shelves: output
+            .shelves
+            .into_iter()
+            .map(|shelf| sanitize_catalog_shelf(session, plugin_id, shelf))
+            .collect(),
+        continuation: output.continuation,
+    }
+}
+
+fn sanitize_catalog_album(
+    session: &SdkSession,
+    plugin_id: &str,
+    output: CatalogAlbumOutput,
+) -> SdkCatalogAlbumOutput {
+    let artwork_asset = session.register_artwork(plugin_id, output.artwork_url.as_deref());
+    SdkCatalogAlbumOutput {
+        provider_id: output.provider_id,
+        plugin_id: plugin_id.to_string(),
+        title: output.title,
+        artists: output.artists,
+        artist_ids: output.artist_ids,
+        year: output.year,
+        artwork_asset,
+        description: output.description,
+        tracks: output
+            .tracks
+            .into_iter()
+            .map(|track| sanitize_catalog_track(session, plugin_id, track))
+            .collect(),
+    }
+}
+
+fn sanitize_catalog_artist(
+    session: &SdkSession,
+    plugin_id: &str,
+    output: CatalogArtistOutput,
+) -> SdkCatalogArtistOutput {
+    let artwork_asset = session.register_artwork(plugin_id, output.artwork_url.as_deref());
+    SdkCatalogArtistOutput {
+        provider_id: output.provider_id,
+        plugin_id: plugin_id.to_string(),
+        name: output.name,
+        artwork_asset,
+        description: output.description,
+        top_tracks: output
+            .top_tracks
+            .into_iter()
+            .map(|track| sanitize_catalog_track(session, plugin_id, track))
+            .collect(),
+        shelves: output
+            .shelves
+            .into_iter()
+            .map(|shelf| sanitize_catalog_shelf(session, plugin_id, shelf))
+            .collect(),
+    }
+}
+
+fn sanitize_catalog_playlist(
+    session: &SdkSession,
+    plugin_id: &str,
+    output: CatalogPlaylistOutput,
+) -> SdkCatalogPlaylistOutput {
+    let artwork_asset = session.register_artwork(plugin_id, output.artwork_url.as_deref());
+    SdkCatalogPlaylistOutput {
+        provider_id: output.provider_id,
+        plugin_id: plugin_id.to_string(),
+        title: output.title,
+        author: output.author,
+        artwork_asset,
+        description: output.description,
+        track_count: output.track_count,
+        tracks: output
+            .tracks
+            .into_iter()
+            .map(|track| sanitize_catalog_track(session, plugin_id, track))
+            .collect(),
+        continuation: output.continuation,
+    }
 }
 
 fn normalize_search_kind(kind: Option<String>) -> Option<String> {
@@ -614,14 +1042,19 @@ fn search_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Resul
             .items
             .into_iter()
             .take(limit)
-            .map(|item| SdkSearchItem {
-                provider_id: item.provider_id,
-                plugin_id: plugin_id.to_string(),
-                kind: item.kind,
-                title: item.title,
-                artists: item.artists,
-                album: item.album,
-                duration_ms: item.duration_ms,
+            .map(|item| {
+                let artwork_asset =
+                    session.register_artwork(plugin_id, item.artwork_url.as_deref());
+                SdkSearchItem {
+                    provider_id: item.provider_id,
+                    plugin_id: plugin_id.to_string(),
+                    kind: item.kind,
+                    title: item.title,
+                    artists: item.artists,
+                    album: item.album,
+                    duration_ms: item.duration_ms,
+                    artwork_asset,
+                }
             })
             .collect(),
     };
@@ -675,6 +1108,82 @@ fn resolve_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Resu
     serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
 }
 
+fn is_valid_playback_url(raw: &str, live_mode: bool, expires_at: Option<u64>) -> bool {
+    if !is_valid_https_url(raw, false, None) {
+        return false;
+    }
+    #[cfg(feature = "live")]
+    if live_mode {
+        let Ok(parsed) = url::Url::parse(raw) else {
+            return false;
+        };
+        if parsed.port_or_known_default() != Some(443) {
+            return false;
+        }
+        if let Some(exp) = expires_at {
+            let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+            if i128::from(exp) <= now_ms {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(feature = "live"))]
+    let _ = (live_mode, expires_at);
+    true
+}
+
+fn playback_mime_priority(mime: &str) -> u8 {
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("audio/mp4") {
+        2
+    } else if lower.starts_with("audio/webm") {
+        1
+    } else {
+        0
+    }
+}
+
+fn resolve_playback_url_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    provider_id: &str,
+) -> Result<Vec<u8>, i32> {
+    let trimmed = provider_id.trim();
+    if trimmed.is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+
+    let contract_input = ResolveInput {
+        provider_id: trimmed.to_string(),
+        preferred_client: None,
+    };
+
+    let output: ResolveOutput = invoke_plugin(session, plugin_id, "resolve", &contract_input)?;
+    if output.provider_id != contract_input.provider_id {
+        return Err(VCP_ERR_HOST);
+    }
+
+    let best = output
+        .streams
+        .into_iter()
+        .filter(|stream| {
+            stream.mime.starts_with("audio/")
+                && is_valid_playback_url(&stream.url, session.live_mode, stream.expires_at)
+        })
+        .max_by_key(|stream| (playback_mime_priority(&stream.mime), stream.bitrate.unwrap_or(0)))
+        .ok_or(VCP_ERR_HOST)?;
+
+    let payload = SdkPlaybackUrlOutput {
+        url: best.url,
+        mime: best.mime,
+        bitrate_kbps: best.bitrate.map(|bps| bps / 1000),
+        expires_at: best.expires_at,
+        headers: BTreeMap::new(),
+    };
+
+    serde_json::to_vec(&payload).map_err(|_| VCP_ERR_HOST)
+}
+
 fn lyrics_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Result<Vec<u8>, i32> {
     let parsed: SdkLyricsInput =
         serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
@@ -702,6 +1211,182 @@ fn lyrics_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Resul
 
     let output: LyricsOutput = invoke_plugin(session, plugin_id, "lyrics", &contract_input)?;
     serde_json::to_vec(&output).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_home_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: SdkCatalogHomeInput = if input_json.trim().is_empty() {
+        SdkCatalogHomeInput::default()
+    } else {
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?
+    };
+    let contract_input = CatalogHomeInput {
+        universe: parsed.universe.or_else(|| Some("music".into())),
+        locale: parsed.locale,
+        continuation: parsed.continuation,
+    };
+    let output: CatalogHomeOutput =
+        invoke_plugin(session, plugin_id, "catalogHome", &contract_input)?;
+    let sanitized = sanitize_catalog_home(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_album_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: SdkCatalogAlbumInput =
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
+    if parsed.provider_id.trim().is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+    let contract_input = CatalogAlbumInput {
+        provider_id: parsed.provider_id,
+        locale: parsed.locale,
+    };
+    let output: CatalogAlbumOutput =
+        invoke_plugin(session, plugin_id, "catalogAlbum", &contract_input)?;
+    let sanitized = sanitize_catalog_album(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_artist_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: SdkCatalogArtistInput =
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
+    if parsed.provider_id.trim().is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+    let contract_input = CatalogArtistInput {
+        provider_id: parsed.provider_id,
+        locale: parsed.locale,
+    };
+    let output: CatalogArtistOutput =
+        invoke_plugin(session, plugin_id, "catalogArtist", &contract_input)?;
+    let sanitized = sanitize_catalog_artist(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_playlist_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: SdkCatalogPlaylistInput =
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
+    if parsed.provider_id.trim().is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+    let contract_input = CatalogPlaylistInput {
+        provider_id: parsed.provider_id,
+        locale: parsed.locale,
+        continuation: parsed.continuation,
+    };
+    let output: CatalogPlaylistOutput =
+        invoke_plugin(session, plugin_id, "catalogPlaylist", &contract_input)?;
+    let sanitized = sanitize_catalog_playlist(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+#[cfg(feature = "live")]
+fn map_egress_error(err: &EgressError) -> i32 {
+    match err {
+        EgressError::Revoked => VCP_ERR_REVOKED,
+        EgressError::PolicyDenied(_) => VCP_ERR_POLICY_DENIED,
+        EgressError::Offline(_) => VCP_ERR_OFFLINE,
+        EgressError::UpstreamTimeout(_) | EgressError::DeadlineExceeded => VCP_ERR_TIMEOUT,
+        EgressError::ResponseTooLarge { .. } => VCP_ERR_BUFFER_TOO_SMALL,
+        _ => VCP_ERR_HOST,
+    }
+}
+
+#[cfg(any(feature = "live", test))]
+fn pack_artwork_payload(image_bytes: &[u8]) -> Result<Vec<u8>, i32> {
+    if image_bytes.is_empty()
+        || image_bytes.len().saturating_add(ARTWORK_HEADER_LEN) > SDK_MAX_ARTWORK_BYTES
+    {
+        return Err(VCP_ERR_BUFFER_TOO_SMALL);
+    }
+    let mut packed = Vec::with_capacity(ARTWORK_HEADER_LEN + image_bytes.len());
+    packed.extend_from_slice(&ARTWORK_FALLBACK_HEADER);
+    packed.extend_from_slice(image_bytes);
+    Ok(packed)
+}
+
+fn artwork_impl(session: &SdkSession, token: &str) -> Result<Vec<u8>, i32> {
+    let key = normalize_artwork_key(token).ok_or(VCP_ERR_INVALID_ARGS)?;
+
+    let (plugin_id, url) = {
+        let mut urls = session
+            .artwork_urls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        urls.get(&key).ok_or(VCP_ERR_HOST)?
+    };
+
+    if !session.runtime.is_active(&plugin_id) {
+        return Err(VCP_ERR_NOT_ACTIVE);
+    }
+
+    {
+        let mut cache = session
+            .artwork_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.get(&key) {
+            return Ok(cached);
+        }
+    }
+
+    if !session.live_mode {
+        let _ = url;
+        return Err(VCP_ERR_UNSUPPORTED);
+    }
+
+    #[cfg(feature = "live")]
+    {
+        let rt = session.tokio_rt.as_ref().ok_or(VCP_ERR_UNSUPPORTED)?;
+        let (egress, grant) = session
+            .runtime
+            .egress_and_grant_for(&plugin_id)
+            .ok_or(VCP_ERR_NOT_ACTIVE)?;
+        let req = EgressRequest {
+            method: vehicoule_egress::Method::GET,
+            url,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            max_response_bytes: SDK_MAX_ARTWORK_BYTES - ARTWORK_HEADER_LEN,
+            timeout: Duration::from_secs(10),
+        };
+        let cancel = vehicoule_egress::CallCancel::new();
+        let resp = rt
+            .block_on(egress.execute(req, &grant, &cancel))
+            .map_err(|err| map_egress_error(&err))?;
+        if !(200..=299).contains(&resp.status) || resp.body.is_empty() {
+            return Err(VCP_ERR_HOST);
+        }
+        let packed = pack_artwork_payload(&resp.body)?;
+        {
+            let mut cache = session
+                .artwork_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(key, packed.clone());
+        }
+        Ok(packed)
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        let _ = url;
+        Err(VCP_ERR_UNSUPPORTED)
+    }
 }
 
 /// Opens a provider host session handle (`> 0` on success, `0` on failure).
@@ -1000,6 +1685,278 @@ pub unsafe extern "C" fn vcp_lyrics(
     res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
 }
 
+/// Shared panic-safe FFI dispatcher for plugin JSON operations (`catalog_*`, etc.).
+///
+/// # Safety
+/// Caller upholds pointer/length validity for `plugin_id_ptr`, `input_json_ptr`, and `out_ptr`.
+unsafe fn dispatch_plugin_json_ffi(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+    allow_empty_input: bool,
+    handler: fn(&SdkSession, &str, &str) -> Result<Vec<u8>, i32>,
+) -> i64 {
+    if out_ptr.is_null() && out_len > 0 {
+        return i64::from(VCP_ERR_INVALID_ARGS);
+    }
+    let res = std::panic::catch_unwind(|| {
+        let Some(session) = lookup_session(handle) else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        // SAFETY: Caller guarantees `plugin_id_ptr` is readable for `plugin_id_len` bytes.
+        let Some(plugin_id) =
+            (unsafe { read_utf8_arg(plugin_id_ptr, plugin_id_len, SDK_MAX_PLUGIN_ID_BYTES) })
+        else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        let input_json = if allow_empty_input && input_json_len == 0 {
+            "{}"
+        } else {
+            // SAFETY: Caller guarantees `input_json_ptr` is readable for `input_json_len` bytes.
+            let Some(json) =
+                (unsafe { read_utf8_arg(input_json_ptr, input_json_len, SDK_MAX_INPUT_BYTES) })
+            else {
+                return i64::from(VCP_ERR_INVALID_ARGS);
+            };
+            json
+        };
+        match handler(&session, plugin_id, input_json) {
+            Ok(bytes) => {
+                // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes when
+                // `out_len > 0`, and we rejected `(null, >0)` above.
+                unsafe { write_out_buffer(&bytes, out_ptr, out_len) }
+            }
+            Err(code) => i64::from(code),
+        }
+    });
+    res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
+}
+
+/// Invokes a provider plugin's `catalogHome` operation and writes sanitized JSON
+/// (replacing all raw `artwork_url` values with opaque `artwork_asset` tokens) into `out_ptr`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be readable
+/// for `input_json_len` bytes (when non-zero), and if `out_len > 0`, `out_ptr` must be writable
+/// for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_home(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            true,
+            catalog_home_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogAlbum` operation and writes sanitized JSON
+/// (with opaque `artwork_asset` tokens and zero raw URLs) into `out_ptr`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be readable
+/// for `input_json_len` bytes, and if `out_len > 0`, `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_album(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            false,
+            catalog_album_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogArtist` operation and writes sanitized JSON
+/// (with opaque `artwork_asset` tokens and zero raw URLs) into `out_ptr`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be readable
+/// for `input_json_len` bytes, and if `out_len > 0`, `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_artist(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            false,
+            catalog_artist_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogPlaylist` operation and writes sanitized JSON
+/// (with opaque `artwork_asset` tokens and zero raw URLs) into `out_ptr`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be readable
+/// for `input_json_len` bytes, and if `out_len > 0`, `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_playlist(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            false,
+            catalog_playlist_impl,
+        )
+    }
+}
+
+/// Fetches HD artwork bytes for an opaque artwork token (`"media:remote:<32-hex>"` or
+/// `"remote:<32-hex>"`) through the owning plugin's allowlisted `EgressClient` and revocable
+/// grant. Writes a 4-byte header `[accent_r, accent_g, accent_b, is_fallback]` followed by raw
+/// image bytes into `out_ptr` (up to 4 MiB).
+///
+/// # Safety
+/// `token_ptr` must be readable for `token_len` bytes, and if `out_len > 0`, `out_ptr` must be
+/// writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_artwork(
+    handle: u64,
+    token_ptr: *const u8,
+    token_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    if out_ptr.is_null() && out_len > 0 {
+        return i64::from(VCP_ERR_INVALID_ARGS);
+    }
+    let res = std::panic::catch_unwind(|| {
+        let Some(session) = lookup_session(handle) else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        // SAFETY: Caller guarantees `token_ptr` is readable for `token_len` bytes.
+        let Some(token) =
+            (unsafe { read_utf8_arg(token_ptr, token_len, SDK_MAX_ARTWORK_TOKEN_BYTES) })
+        else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        match artwork_impl(&session, token) {
+            Ok(bytes) => {
+                // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes when
+                // `out_len > 0`, and we rejected `(null, >0)` above.
+                unsafe {
+                    write_out_buffer_with_limit(&bytes, out_ptr, out_len, SDK_MAX_ARTWORK_BYTES)
+                }
+            }
+            Err(code) => i64::from(code),
+        }
+    });
+    res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
+}
+
+/// Native audio host-only playback stream resolver (for Kotlin/Swift audio bridges, NEVER bound
+/// in Dart). Invokes `"resolve"` on `plugin_id`, selects the best valid HTTPS `audio/*` stream
+/// (preferring `audio/mp4` / `audio/webm` with highest bitrate), and writes JSON
+/// `{"url": ..., "mime": ..., "bitrate_kbps": ..., "expires_at": ..., "headers": {...}}`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `provider_id_ptr` must be readable
+/// for `provider_id_len` bytes, and if `out_len > 0`, `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_resolve_playback_url(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    provider_id_ptr: *const u8,
+    provider_id_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    if out_ptr.is_null() && out_len > 0 {
+        return i64::from(VCP_ERR_INVALID_ARGS);
+    }
+    let res = std::panic::catch_unwind(|| {
+        let Some(session) = lookup_session(handle) else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        // SAFETY: Caller guarantees `plugin_id_ptr` is readable for `plugin_id_len` bytes.
+        let Some(plugin_id) =
+            (unsafe { read_utf8_arg(plugin_id_ptr, plugin_id_len, SDK_MAX_PLUGIN_ID_BYTES) })
+        else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        // SAFETY: Caller guarantees `provider_id_ptr` is readable for `provider_id_len` bytes.
+        let Some(provider_id) =
+            (unsafe { read_utf8_arg(provider_id_ptr, provider_id_len, SDK_MAX_PROVIDER_ID_BYTES) })
+        else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        match resolve_playback_url_impl(&session, plugin_id, provider_id) {
+            Ok(bytes) => {
+                // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes when
+                // `out_len > 0`, and we rejected `(null, >0)` above.
+                unsafe { write_out_buffer(&bytes, out_ptr, out_len) }
+            }
+            Err(code) => i64::from(code),
+        }
+    });
+    res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
+}
+
 /// Closes and drops a session handle, retiring any active plugin grants.
 /// Returns `true` if `handle` was active and removed, `false` otherwise.
 ///
@@ -1127,7 +2084,10 @@ mod tests {
         assert!(search_len > 0, "vcp_search failed with {search_len}");
         let search_raw = std::str::from_utf8(&out[..search_len as usize]).unwrap();
         assert!(!search_raw.contains("https://"), "raw URLs must be stripped from search JSON");
-        assert!(!search_raw.contains("artwork"), "artwork URLs must be stripped from search JSON");
+        assert!(
+            !search_raw.contains("artwork_url") && !search_raw.contains("artworkUrl"),
+            "raw artwork_url fields must never appear in search JSON"
+        );
         let search_out: SdkSearchOutput = serde_json::from_str(search_raw).unwrap();
         assert_eq!(search_out.plugin_id, YTM_ID);
         assert_eq!(search_out.query, "Queen Bohemian Rhapsody");
@@ -1135,6 +2095,12 @@ mod tests {
         assert_eq!(search_out.items[0].provider_id, "BSTsnWoslP4");
         assert_eq!(search_out.items[0].plugin_id, YTM_ID);
         assert_eq!(search_out.items[0].kind, "track");
+        let art_token = search_out.items[0]
+            .artwork_asset
+            .as_deref()
+            .expect("recorded YTM search item should register opaque artwork_asset");
+        assert!(art_token.starts_with("media:remote:"));
+        assert_eq!(art_token.len(), "media:remote:".len() + 32);
 
         // Resolve via YTM Wasm guest and check HTTPS validation + metadata sanitization.
         let resolve_req = br#"{"id":"BSTsnWoslP4"}"#;
@@ -1476,6 +2442,437 @@ mod tests {
             i64::from(VCP_ERR_INVALID_ARGS)
         );
         // SAFETY: Valid close call.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn opaque_artwork_registration_lru_and_vcp_artwork_ffi() {
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        // SAFETY: Valid plugin ID byte slice.
+        assert_eq!(
+            unsafe { vcp_activate(handle, YTM_ID.as_ptr(), YTM_ID.len()) },
+            VCP_OK
+        );
+
+        let session = lookup_session(handle).expect("session exists");
+        let https_url = "https://lh3.googleusercontent.com/test-cover=w544-h544";
+        let token1 = session
+            .register_artwork(YTM_ID, Some(https_url))
+            .expect("https URL must register");
+        let token2 = session
+            .register_artwork(YTM_ID, Some(https_url))
+            .expect("registration must be deterministic");
+        assert_eq!(token1, token2);
+        assert!(token1.starts_with("media:remote:"));
+        assert_eq!(token1.len(), "media:remote:".len() + 32);
+
+        // Rejects non-HTTPS, empty, or malformed URLs.
+        assert!(session.register_artwork(YTM_ID, None).is_none());
+        assert!(session.register_artwork(YTM_ID, Some("")).is_none());
+        assert!(session
+            .register_artwork(YTM_ID, Some("http://lh3.googleusercontent.com/a.jpg"))
+            .is_none());
+        assert!(session
+            .register_artwork(YTM_ID, Some("https://user@lh3.googleusercontent.com/a.jpg"))
+            .is_none());
+
+        // Offline miss on registered token returns VCP_ERR_UNSUPPORTED (-5).
+        let mut out = vec![0u8; 256];
+        // SAFETY: All pointers are valid for their respective lengths.
+        assert_eq!(
+            unsafe { vcp_artwork(handle, token1.as_ptr(), token1.len(), out.as_mut_ptr(), out.len()) },
+            i64::from(VCP_ERR_UNSUPPORTED)
+        );
+
+        // Malformed token returns VCP_ERR_INVALID_ARGS (-1); unknown token returns VCP_ERR_HOST (-3).
+        let bad_token = b"https://lh3.googleusercontent.com/raw";
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe { vcp_artwork(handle, bad_token.as_ptr(), bad_token.len(), out.as_mut_ptr(), out.len()) },
+            i64::from(VCP_ERR_INVALID_ARGS)
+        );
+        let missing_token = b"media:remote:00000000000000000000000000000000";
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_artwork(
+                    handle,
+                    missing_token.as_ptr(),
+                    missing_token.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_HOST)
+        );
+
+        // Seed artwork_cache to verify packed 4-byte header + raw image bytes + both token formats + probing.
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKE_ARTWORK_PAYLOAD";
+        let packed = pack_artwork_payload(fake_png).expect("pack artwork");
+        let bare_key = token1.strip_prefix("media:").unwrap();
+        {
+            let mut cache = session.artwork_cache.lock().unwrap();
+            cache.insert(bare_key.to_string(), packed.clone());
+        }
+
+        // Size probe with null/0 returns packed length (4 + image_len).
+        // SAFETY: `(null, 0)` is allowed for size probing.
+        let needed = unsafe { vcp_artwork(handle, token1.as_ptr(), token1.len(), std::ptr::null_mut(), 0) };
+        assert_eq!(needed, packed.len() as i64);
+
+        // Fetch using both `"media:remote:<hex>"` and `"remote:<hex>"`.
+        for candidate in [token1.as_str(), bare_key] {
+            let mut buf = vec![0u8; packed.len()];
+            // SAFETY: Valid pointers.
+            let written = unsafe {
+                vcp_artwork(
+                    handle,
+                    candidate.as_ptr(),
+                    candidate.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            assert_eq!(written, packed.len() as i64);
+            assert_eq!(&buf[..4], &ARTWORK_FALLBACK_HEADER);
+            assert_eq!(&buf[4..], fake_png);
+        }
+
+        // LRU cap enforcement: inserting > 1024 URLs keeps registry bounded at 1024.
+        for i in 0..(SDK_MAX_ARTWORK_URLS + 32) {
+            let u = format!("https://lh3.googleusercontent.com/img-{i}.jpg");
+            assert!(session.register_artwork(YTM_ID, Some(&u)).is_some());
+        }
+        assert_eq!(session.artwork_urls.lock().unwrap().len(), SDK_MAX_ARTWORK_URLS);
+
+        // Re-register token1, deactivate YTM, and confirm vcp_artwork fails with VCP_ERR_NOT_ACTIVE (-7).
+        let token_again = session.register_artwork(YTM_ID, Some(https_url)).unwrap();
+        drop(session);
+        // SAFETY: Valid plugin ID byte slice.
+        assert_eq!(
+            unsafe { vcp_deactivate(handle, YTM_ID.as_ptr(), YTM_ID.len()) },
+            VCP_OK
+        );
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_artwork(
+                    handle,
+                    token_again.as_ptr(),
+                    token_again.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn resolve_playback_url_returns_valid_audio_stream_and_enforces_lifecycle() {
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        let provider_id = b"BSTsnWoslP4";
+        let mut out = vec![0u8; 65_536];
+
+        // Before activation -> VCP_ERR_NOT_ACTIVE (-7).
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_resolve_playback_url(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    provider_id.as_ptr(),
+                    provider_id.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+
+        // Activate YTM and resolve playback URL from recorded fixture.
+        // SAFETY: Valid plugin ID byte slice.
+        assert_eq!(
+            unsafe { vcp_activate(handle, YTM_ID.as_ptr(), YTM_ID.len()) },
+            VCP_OK
+        );
+        // SAFETY: Valid pointers.
+        let written = unsafe {
+            vcp_resolve_playback_url(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                provider_id.as_ptr(),
+                provider_id.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(written > 0, "vcp_resolve_playback_url failed with {written}");
+        let parsed: SdkPlaybackUrlOutput =
+            serde_json::from_slice(&out[..written as usize]).expect("valid playback url json");
+        assert!(parsed.url.starts_with("https://"), "playback url must be HTTPS");
+        assert!(parsed.mime.starts_with("audio/"), "playback stream must be audio/*");
+        assert!(parsed.bitrate_kbps.is_some_and(|b| b > 0));
+
+        // Cooldown must gate vcp_resolve_playback_url with VCP_ERR_COOLING_DOWN (-11).
+        let session = lookup_session(handle).expect("session present");
+        session
+            .cooldown
+            .record_cooldown_at(YTM_ID, 30_000, Instant::now());
+        drop(session);
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_resolve_playback_url(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    provider_id.as_ptr(),
+                    provider_id.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_COOLING_DOWN)
+        );
+
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn catalog_sanitization_replaces_all_artwork_urls_with_opaque_tokens() {
+        use vehicoule_contract::EditionHints;
+
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+
+        // Calling vcp_catalog_* before activate must fail with VCP_ERR_NOT_ACTIVE (-7).
+        let empty_obj = b"{}";
+        let album_req = br#"{"provider_id":"MPREb_test"}"#;
+        let mut out = vec![0u8; 4096];
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_catalog_home(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    empty_obj.as_ptr(),
+                    empty_obj.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_catalog_album(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    album_req.as_ptr(),
+                    album_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_catalog_artist(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    album_req.as_ptr(),
+                    album_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                vcp_catalog_playlist(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    album_req.as_ptr(),
+                    album_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_NOT_ACTIVE)
+        );
+
+        let session = lookup_session(handle).expect("session exists");
+        let make_track = |id: &str, art: &str| CatalogTrack {
+            provider_id: id.into(),
+            title: format!("Track {id}"),
+            artists: vec!["Queen".into()],
+            album: Some("A Night At The Opera".into()),
+            album_id: Some("MPREb_album".into()),
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: Some(354_000),
+            isrc: None,
+            artwork_url: Some(art.into()),
+            edition_hints: Some(EditionHints {
+                live: None,
+                remix: None,
+                remaster: None,
+                acoustic: None,
+                instrumental: None,
+                radio_edit: None,
+                explicit: Some(true),
+                clean: None,
+                music_video: None,
+                labels: Vec::new(),
+            }),
+        };
+        let make_shelf = |art: &str| CatalogShelf {
+            id: Some("shelf-1".into()),
+            title: "Quick Picks".into(),
+            subtitle: Some("Listen again".into()),
+            items: vec![
+                CatalogItemRef {
+                    provider_id: "BSTsnWoslP4".into(),
+                    kind: "track".into(),
+                    title: "Bohemian Rhapsody".into(),
+                    subtitle: Some("Queen".into()),
+                    artwork_url: Some(art.into()),
+                    explicit: Some(false),
+                },
+                CatalogItemRef {
+                    provider_id: "bad-art".into(),
+                    kind: "album".into(),
+                    title: "Bad Art Album".into(),
+                    subtitle: None,
+                    artwork_url: Some("http://insecure.example/cover.jpg".into()),
+                    explicit: None,
+                },
+            ],
+        };
+
+        // Home sanitization
+        let home_sanitized = sanitize_catalog_home(
+            &session,
+            YTM_ID,
+            CatalogHomeOutput {
+                shelves: vec![make_shelf("https://lh3.googleusercontent.com/home-item")],
+                continuation: Some("cont-home".into()),
+            },
+        );
+        let home_json = serde_json::to_string(&home_sanitized).unwrap();
+        assert!(!home_json.contains("https://"));
+        assert!(!home_json.contains("http://"));
+        assert!(!home_json.contains("artwork_url"));
+        assert!(home_sanitized.shelves[0].items[0]
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+        assert!(home_sanitized.shelves[0].items[1].artwork_asset.is_none());
+
+        // Album sanitization
+        let album_sanitized = sanitize_catalog_album(
+            &session,
+            YTM_ID,
+            CatalogAlbumOutput {
+                provider_id: "MPREb_album".into(),
+                title: "A Night At The Opera".into(),
+                artists: vec!["Queen".into()],
+                artist_ids: vec!["UCqueen".into()],
+                year: Some(1975),
+                artwork_url: Some("https://lh3.googleusercontent.com/album-art".into()),
+                description: Some("Classic album".into()),
+                tracks: vec![make_track(
+                    "BSTsnWoslP4",
+                    "https://lh3.googleusercontent.com/track-art",
+                )],
+            },
+        );
+        let album_json = serde_json::to_string(&album_sanitized).unwrap();
+        assert!(!album_json.contains("https://"));
+        assert!(!album_json.contains("artwork_url"));
+        assert!(album_sanitized
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+        assert_eq!(album_sanitized.tracks[0].explicit, Some(true));
+        assert!(album_sanitized.tracks[0]
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+
+        // Artist sanitization
+        let artist_sanitized = sanitize_catalog_artist(
+            &session,
+            YTM_ID,
+            CatalogArtistOutput {
+                provider_id: "UCqueen".into(),
+                name: "Queen".into(),
+                artwork_url: Some("https://yt3.googleusercontent.com/artist-art".into()),
+                description: Some("British rock band".into()),
+                top_tracks: vec![make_track(
+                    "BSTsnWoslP4",
+                    "https://lh3.googleusercontent.com/top-track-art",
+                )],
+                shelves: vec![make_shelf("https://lh3.googleusercontent.com/artist-shelf")],
+            },
+        );
+        let artist_json = serde_json::to_string(&artist_sanitized).unwrap();
+        assert!(!artist_json.contains("https://"));
+        assert!(!artist_json.contains("artwork_url"));
+        assert!(artist_sanitized
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+
+        // Playlist sanitization
+        let playlist_sanitized = sanitize_catalog_playlist(
+            &session,
+            YTM_ID,
+            CatalogPlaylistOutput {
+                provider_id: "VLPL_test".into(),
+                title: "Queen Essentials".into(),
+                author: Some("YouTube Music".into()),
+                artwork_url: Some("https://yt3.ggpht.com/playlist-art".into()),
+                description: Some("Best of Queen".into()),
+                track_count: Some(1),
+                tracks: vec![make_track(
+                    "BSTsnWoslP4",
+                    "https://lh3.googleusercontent.com/pl-track-art",
+                )],
+                continuation: Some("cont-pl".into()),
+            },
+        );
+        let playlist_json = serde_json::to_string(&playlist_sanitized).unwrap();
+        assert!(!playlist_json.contains("https://"));
+        assert!(!playlist_json.contains("artwork_url"));
+        assert!(playlist_sanitized
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+
+        drop(session);
+        // SAFETY: Clean session teardown.
         assert!(unsafe { vcp_close(handle) });
     }
 }

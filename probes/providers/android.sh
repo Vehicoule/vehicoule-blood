@@ -11,8 +11,8 @@ done
 here=$(cd "$(dirname "$0")" && pwd)
 reference="$here/../../../vehicoule"
 pin=fdbb0820e47b6c6c59d0eca2e90a6a992217fe4e
-[ "$(git -C "$reference" rev-parse HEAD)" = "$pin" ] || {
-    echo "Expected vehicoule at $pin" >&2
+git -C "$reference" cat-file -e "$pin^{commit}" 2>/dev/null || {
+    echo "Expected vehicoule commit $pin" >&2
     exit 1
 }
 
@@ -49,9 +49,12 @@ tar -xf "$out/plugins.tar" -C "$root/vehicoule-plugins"
 git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
 tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
-cp "$here/host/src/lib.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
-"$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" \
-    --target "$target" --release --locked --offline --quiet
+cp "$here/host/src/lib.rs" "$here/host/src/live.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
+set -- --manifest-path "$host/Cargo.toml" --target "$target" --release --locked --offline --quiet
+if [ "${VCP_LIVE:-0}" = "1" ]; then
+    set -- "$@" --features live
+fi
+"$timer" -k 5 "$seconds" cargo build "$@"
 
 so="$CARGO_TARGET_DIR/$target/release/libprovider_host_probe.so"
 [ -s "$so" ] || fail "cargo produced no $so"
@@ -63,7 +66,14 @@ grep -q 'Machine:.*AArch64' "$out/header.txt" || fail "expected an AArch64 binar
 grep -Fq 'Shared library: [libc.so]' "$out/dynamic.txt" || fail "libc.so is not linked"
 grep -Fq 'Shared library: [libdl.so]' "$out/dynamic.txt" || fail "libdl.so is not linked"
 "$nm" -D --defined-only "$so" > "$out/symbols.txt"
-for sym in fixture_invoke fixture_session_open fixture_session_open_trust fixture_session_activate fixture_session_reactivate fixture_session_deactivate fixture_session_invoke fixture_session_close vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_close; do
+for sym in \
+    fixture_invoke fixture_session_open fixture_session_open_trust \
+    fixture_session_activate fixture_session_reactivate fixture_session_deactivate \
+    fixture_session_invoke fixture_session_close \
+    vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate \
+    vcp_search vcp_resolve vcp_lyrics \
+    vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist \
+    vcp_artwork vcp_resolve_playback_url vcp_close; do
     grep -Eq "[[:space:]]T[[:space:]]${sym}\$" "$out/symbols.txt" ||
         fail "$sym is not exported"
 done
@@ -76,4 +86,8 @@ if [ -n "$output_so" ]; then
     echo "copied $so to $output_so"
 fi
 
-echo "PASS Android arm64 API 28 reference host adapter cross-build; static ELF checks only"
+mode="offline"
+if [ "${VCP_LIVE:-0}" = "1" ]; then
+    mode="live"
+fi
+echo "PASS Android arm64 API 28 reference host adapter cross-build ($mode); static ELF checks only"
