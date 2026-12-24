@@ -25,10 +25,9 @@ priv fn open_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
     }
     let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
     let queue = model.queue()
-    if queue.len() < 1 || queue.len() > 3 { return 0 }
+    if queue.is_empty() { return 0 }
     for entry in queue {
-        let track = model.queued_track(entry)
-        if track != .Some(vehicoule.Recording { id: 42 }) && track != .Some(vehicoule.Recording { id: 43 }) { return 0 }
+        if model.queued_track(entry).is_none() { return 0 }
     }
     // Resume the persisted selection so a cold restart restores whichever
     // queue entry was active before shutdown; a fresh queue starts on entry 0.
@@ -56,12 +55,14 @@ priv fn persist(checkpoint: Checkpoint, model: app.Application) -> bool needs { 
         model.metadata_view(), checkpoint.history, checkpoint.resources)).is_ok()
 }
 
-/// The library edits one wire command can apply, decoded up front so the
-/// dispatcher can snapshot the prior flags and roll them back on save failure.
+/// The library and queue edits one wire command can apply, decoded up front so
+/// the dispatcher can snapshot prior state and roll it back on save failure.
 @derive(Copy)
 priv struct WireEdits {
     favorite: Option<vehicoule.Item>
     save: Option<vehicoule.Item>
+    queue_enqueue: bool
+    queue_remove: bool
 }
 
 priv fn wire_item(item: app.WireItem) -> vehicoule.Item {
@@ -75,15 +76,21 @@ priv fn wire_item(item: app.WireItem) -> vehicoule.Item {
 
 priv fn wire_edits(text: str) -> WireEdits {
     let .Ok(cmd) = try app.WireCommand.decode(text) else {
-        return WireEdits { favorite: .None, save: .None }
+        return WireEdits { favorite: .None, save: .None, queue_enqueue: false, queue_remove: false }
     }
     if cmd.op is .FavoriteSet(args) {
-        return WireEdits { favorite: .Some(wire_item(args.item)), save: .None }
+        return WireEdits { favorite: .Some(wire_item(args.item)), save: .None, queue_enqueue: false, queue_remove: false }
     }
     if cmd.op is .SaveSet(args) {
-        return WireEdits { favorite: .None, save: .Some(wire_item(args.item)) }
+        return WireEdits { favorite: .None, save: .Some(wire_item(args.item)), queue_enqueue: false, queue_remove: false }
     }
-    WireEdits { favorite: .None, save: .None }
+    if cmd.op is .QueueEnqueue(_) {
+        return WireEdits { favorite: .None, save: .None, queue_enqueue: true, queue_remove: false }
+    }
+    if cmd.op is .QueueRemove(_) {
+        return WireEdits { favorite: .None, save: .None, queue_enqueue: false, queue_remove: true }
+    }
+    WireEdits { favorite: .None, save: .None, queue_enqueue: false, queue_remove: false }
 }
 
 // Zero is the ABI sentinel for every non-recoverable storage failure.

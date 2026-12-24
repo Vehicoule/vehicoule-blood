@@ -54,7 +54,7 @@ typedef void (*vca_listener)(int64_t id, int32_t result, int32_t trap,
 
 // The listener owns each non-null response until vca_release, even after stop.
 typedef void (*wire_listener)(int64_t id, int32_t size, uint8_t *response);
-#define WIRE_RESPONSE_CAP 8192
+#define WIRE_RESPONSE_CAP 65536
 void vca_release(uint8_t *response) { free(response); }
 
 // Command kinds processed on the owner thread. VCA_CMD_FAVORITE is the legacy

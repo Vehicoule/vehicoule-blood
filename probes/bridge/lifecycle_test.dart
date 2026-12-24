@@ -14,6 +14,7 @@ Future<void> main(List<String> args) async {
   final owner = WireOwner(lib, 6, shell: true);
   var staleOnce = false;
   var staleSeekOnce = false;
+  String? staleOpOnce;
   final emitted = <BridgeEvent>[];
   final client = BridgeClient((payload) {
     final command = jsonDecode(payload);
@@ -24,6 +25,11 @@ Future<void> main(List<String> args) async {
     }
     if (staleSeekOnce && command['op'] == 'seek') {
       staleSeekOnce = false;
+      command['client']['generation'] = '0';
+      return owner.exchange(jsonEncode(command));
+    }
+    if (staleOpOnce != null && command['op'] == staleOpOnce) {
+      staleOpOnce = null;
       command['client']['generation'] = '0';
       return owner.exchange(jsonEncode(command));
     }
@@ -137,6 +143,114 @@ Future<void> main(List<String> args) async {
       throw StateError('Expected load2 event, got $eventLoad');
     }
 
+    // Queue ops & library.saved_page with stale_client auto-reattach recovery
+    // and generation-fenced event stream delivery.
+    final streamEvents = <BridgeEvent>[];
+    final streamSub = client.events.listen(streamEvents.add);
+    try {
+      staleOpOnce = 'queue.list';
+      final genBeforeList = client.generation;
+      final q0 = await life.queueList();
+      if (q0.entries.length != 1 ||
+          q0.entries.single.trackId != '42' ||
+          genBeforeList == client.generation) {
+        throw StateError('queueList did not recover from stale_client');
+      }
+
+      staleOpOnce = 'queue.enqueue';
+      final genBeforeEnq = client.generation;
+      final enq = await life.enqueueTrack('43');
+      if (enq.trackId != '43' ||
+          enq.queueLen != '2' ||
+          genBeforeEnq == client.generation) {
+        throw StateError('enqueueTrack did not recover from stale_client');
+      }
+      final dup = await life.enqueueTrack('42');
+      if (dup.trackId != '42' || dup.queueLen != '3') {
+        throw StateError('enqueueTrack duplicate did not append');
+      }
+
+      staleOpOnce = 'queue.remove';
+      final genBeforeRem = client.generation;
+      final rem = await life.removeQueueEntry(dup.entry);
+      if (!rem.changed ||
+          rem.entry != dup.entry ||
+          rem.queueLen != '2' ||
+          genBeforeRem == client.generation) {
+        throw StateError('removeQueueEntry did not recover from stale_client');
+      }
+      // Removing the already-removed entry propagates stale_load without swallowing.
+      var staleEntryRefused = false;
+      try {
+        await life.removeQueueEntry(dup.entry);
+      } on BridgeRefusedException catch (error) {
+        staleEntryRefused = error.refusal == 'stale_load';
+      }
+      if (!staleEntryRefused) {
+        throw StateError('Expected stale_load on second removeQueueEntry');
+      }
+
+      // library.saved_page with stale_client recovery + stale_revision propagation.
+      await life.setSaved(true);
+      staleOpOnce = 'library.saved_page';
+      final genBeforePage = client.generation;
+      final page = await life.savedPage(start: '0', limit: '10');
+      if (page.total != '1' ||
+          page.hasMore ||
+          page.rows.single.item.id != '42' ||
+          genBeforePage == client.generation) {
+        throw StateError('savedPage did not recover from stale_client');
+      }
+      await life.setSaved(false);
+      var staleRevisionRefused = false;
+      try {
+        await life.savedPage(start: '0', limit: '10', revision: page.revision);
+      } on BridgeRefusedException catch (error) {
+        staleRevisionRefused = error.refusal == 'stale_revision';
+      }
+      if (!staleRevisionRefused) {
+        throw StateError('Expected stale_revision after save.set mutation');
+      }
+
+      // Verify enqueued/removed events flowed through client.events and push
+      // events are generation-fenced.
+      final activeGen = client.generation!;
+      client.deliverPushEvent(
+        '0',
+        BridgeEvent(
+          seq: '999',
+          change: {
+            'kind': 'removed',
+            'entry': {'session': '6', 'serial': '99'},
+            'queue_len': '1',
+          },
+        ),
+      );
+      client.deliverPushEvent(
+        activeGen,
+        BridgeEvent(
+          seq: '1000',
+          change: {
+            'kind': 'enqueued',
+            'entry': {'session': '6', 'serial': '99'},
+            'track_id': '44',
+            'queue_len': '3',
+          },
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final kinds = streamEvents.map((e) => e.change['kind']).toList();
+      if (!kinds.contains('enqueued') || !kinds.contains('removed')) {
+        throw StateError('Expected enqueued and removed events on stream: $kinds');
+      }
+      if (streamEvents.any((e) => e.seq == '999') ||
+          !streamEvents.any((e) => e.seq == '1000')) {
+        throw StateError('Push event generation fencing failed on stream');
+      }
+    } finally {
+      await streamSub.cancel();
+    }
+
     final last = life.setFavorite(true);
     final lastSeek = life.seek('120000');
     await life.dispose();
@@ -147,6 +261,6 @@ Future<void> main(List<String> args) async {
     await owner.close();
   }
   print(
-    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, live load change, dispose',
+    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, live load change, queue/saved_page, dispose',
   );
 }

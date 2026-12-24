@@ -103,9 +103,29 @@ const Set<String> _attachValueKeys = <String>{
   'playing',
   'favorite',
 };
+const Set<String> _queueListValueKeys = <String>{
+  'entries',
+  'selected',
+  'active',
+};
+const Set<String> _queueEntryKeys = <String>{'entry', 'track_id'};
+const Set<String> _savedPageValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _savedRowKeys = <String>{'item', 'favorite'};
 const Set<String> _favoriteChangeKeys = <String>{'kind', 'item'};
 const Set<String> _saveChangeKeys = <String>{'kind', 'item'};
 const Set<String> _playbackChangeKeys = <String>{'kind', 'playing', 'active'};
+const Set<String> _enqueuedChangeKeys = <String>{
+  'kind',
+  'entry',
+  'track_id',
+  'queue_len',
+};
+const Set<String> _removedChangeKeys = <String>{'kind', 'entry', 'queue_len'};
 const Set<String> _activeKeys = <String>{'load', 'position_ms'};
 const Set<String> _positionChangeKeys = <String>{'kind', 'load'};
 const Set<String> _positionEventKeys = <String>{'kind', 'load', 'seek_serial'};
@@ -213,6 +233,17 @@ void _change(Object? value, String path, {required bool allowSeekSerial}) {
       final active = change['active'];
       if (active != null) _active(active, '$path.active');
       break;
+    case 'enqueued':
+      _keys(change, _enqueuedChangeKeys, _enqueuedChangeKeys, path);
+      _load(change['entry'], '$path.entry');
+      _u64(change['track_id'], '$path.track_id');
+      _u64(change['queue_len'], '$path.queue_len');
+      break;
+    case 'removed':
+      _keys(change, _removedChangeKeys, _removedChangeKeys, path);
+      _load(change['entry'], '$path.entry');
+      _u64(change['queue_len'], '$path.queue_len');
+      break;
     case 'position':
       _keys(
         change,
@@ -263,12 +294,51 @@ void _seek(Map<String, Object?> seek, String path) {
 
 void _value(Object? value, String path) {
   final object = _object(value, path);
-  if (object.keys.any(_attachValueKeys.contains)) {
+  if (object.containsKey('entries') || object.containsKey('selected')) {
+    _queueListValue(object, path);
+  } else if (object.keys.any(_savedPageValueKeys.contains)) {
+    _savedPageValue(object, path);
+  } else if (object.keys.any(_attachValueKeys.contains)) {
     _attachValue(object, path);
   } else if (object.keys.any(_seekKeys.contains)) {
     _seek(object, path);
   } else {
     _invalid('$path has an unknown object shape');
+  }
+}
+
+void _queueListValue(Map<String, Object?> value, String path) {
+  _keys(value, _queueListValueKeys, _queueListValueKeys, path);
+  final entries = value['entries'];
+  if (entries is! List) _invalid('$path.entries must be an array');
+  for (var i = 0; i < entries.length; i++) {
+    final row = _object(entries[i], '$path.entries[$i]');
+    _keys(row, _queueEntryKeys, _queueEntryKeys, '$path.entries[$i]');
+    _load(row['entry'], '$path.entries[$i].entry');
+    _u64(row['track_id'], '$path.entries[$i].track_id');
+  }
+  final selected = value['selected'];
+  if (selected != null) _load(selected, '$path.selected');
+  final active = value['active'];
+  if (active != null) _active(active, '$path.active');
+}
+
+void _savedPageValue(Map<String, Object?> value, String path) {
+  _keys(value, _savedPageValueKeys, _savedPageValueKeys, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    final row = _object(rows[i], '$path.rows[$i]');
+    _keys(row, _savedRowKeys, _savedRowKeys, '$path.rows[$i]');
+    _item(row['item'], '$path.rows[$i].item');
+    if (row['favorite'] is! bool) {
+      _invalid('$path.rows[$i].favorite must be a boolean');
+    }
   }
 }
 

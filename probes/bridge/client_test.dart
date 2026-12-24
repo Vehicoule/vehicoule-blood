@@ -38,6 +38,8 @@ Future<void> main() async {
   await _reconnectDuringLiveLoadChangeRejectsPreviousEvents();
   await _saveAndPlaybackOps();
   await _saveAndPlaybackValidation();
+  await _queueAndSavedPageOps();
+  await _queueAndSavedPageValidation();
   await _sharedIdCounter();
   print('client tests passed');
 }
@@ -2006,6 +2008,387 @@ Future<void> _saveAndPlaybackValidation() async {
     'setSaved before attach',
   );
   detached.detach();
+}
+
+/// Queue operations (`queue.list`, `queue.enqueue`, `queue.remove`) and
+/// paginated saved reads (`library.saved_page`) through BridgeClient, including
+/// push event generation fencing for `enqueued` and `removed`.
+Future<void> _queueAndSavedPageOps() async {
+  final events = <BridgeEvent>[];
+  final streamEvents = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    step += 1;
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    final args = command['args'] as Map<String, Object?>;
+    if (op == 'queue.list' && step == 1) {
+      _check(args.isEmpty, 'queue.list empty args');
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'entries': [
+              {
+                'entry': {'session': session, 'serial': '1'},
+                'track_id': '42',
+              },
+            ],
+            'selected': {'session': session, 'serial': '1'},
+            'active': {
+              'load': {'session': session, 'serial': '12'},
+              'position_ms': '1000',
+            },
+          },
+        ),
+      ];
+    }
+    if (op == 'queue.enqueue' && step == 2) {
+      _check(_sameJson(args, {'track_id': '43'}), 'queue.enqueue args');
+      final change = {
+        'kind': 'enqueued',
+        'entry': {'session': session, 'serial': '2'},
+        'track_id': '43',
+        'queue_len': '2',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '1', change),
+      ];
+    }
+    if (op == 'queue.remove' && step == 3) {
+      _check(
+        _sameJson(args, {
+          'entry': {'session': session, 'serial': '2'},
+        }),
+        'queue.remove args',
+      );
+      final change = {
+        'kind': 'removed',
+        'entry': {'session': session, 'serial': '2'},
+        'queue_len': '1',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '2', change),
+      ];
+    }
+    if (op == 'queue.remove' && step == 4) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'queue.remove' && step == 5) {
+      return [_result(id, session, 'refused', refusal: 'stale_load')];
+    }
+    if (op == 'library.saved_page' && step == 6) {
+      _check(
+        _sameJson(args, {'start': '0', 'limit': '1'}),
+        'saved_page first args omit revision',
+      );
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'revision': '4',
+            'total': '2',
+            'has_more': true,
+            'rows': [
+              {
+                'item': {'kind': 'track', 'id': '42'},
+                'favorite': true,
+              },
+            ],
+          },
+        ),
+      ];
+    }
+    if (op == 'library.saved_page' && step == 7) {
+      _check(
+        _sameJson(args, {'start': '1', 'limit': '1', 'revision': '4'}),
+        'saved_page continuation args carry revision',
+      );
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'revision': '4',
+            'total': '2',
+            'has_more': false,
+            'rows': [
+              {
+                'item': {'kind': 'album', 'id': '7'},
+                'favorite': false,
+              },
+            ],
+          },
+        ),
+      ];
+    }
+    if (op == 'library.saved_page' && step == 8) {
+      return [_result(id, session, 'refused', refusal: 'stale_revision')];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  final sub = client.events.listen(streamEvents.add);
+  try {
+    await client.connect('6');
+    await client.attach();
+
+    final list = await client.queueList();
+    _check(list.entries.length == 1, 'queueList entry count');
+    _check(list.entries.single.trackId == '42', 'queueList trackId');
+    _check(list.selected == LoadRef('6', '1'), 'queueList selected');
+    _check(list.active?.positionMs == '1000', 'queueList active position');
+
+    final enq = await client.enqueueTrack('43');
+    _check(enq.entry == LoadRef('6', '2'), 'enqueueTrack entry');
+    _check(enq.trackId == '43' && enq.queueLen == '2', 'enqueueTrack fields');
+
+    final rem = await client.removeQueueEntry(LoadRef('6', '2'));
+    _check(rem.changed && rem.entry == LoadRef('6', '2'), 'removeQueueEntry');
+    _check(rem.queueLen == '1', 'removeQueueEntry queueLen');
+
+    final noopRem = await client.removeQueueEntry(LoadRef('6', '2'));
+    _check(!noopRem.changed && noopRem.entry == null, 'removeQueueEntry noop');
+
+    final staleRem = await _expectThrows<BridgeRefusedException>(
+      () => client.removeQueueEntry(LoadRef('6', '99')),
+      'stale_load queue.remove',
+    );
+    _check(staleRem.refusal == 'stale_load', 'queue.remove stale_load');
+
+    final page1 = await client.savedPage(start: '0', limit: '1');
+    _check(page1.revision == '4' && page1.total == '2', 'savedPage 1 header');
+    _check(page1.hasMore && page1.rows.length == 1, 'savedPage 1 hasMore');
+    _check(page1.rows.single.item.id == '42' && page1.rows.single.favorite, 'savedPage 1 row');
+
+    final page2 = await client.savedPage(
+      start: '1',
+      limit: '1',
+      revision: page1.revision,
+    );
+    _check(!page2.hasMore && page2.rows.length == 1, 'savedPage 2 end');
+    _check(
+      page2.rows.single.item.kind == 'album' &&
+          page2.rows.single.item.id == '7' &&
+          !page2.rows.single.favorite,
+      'savedPage 2 row',
+    );
+
+    final staleRev = await _expectThrows<BridgeRefusedException>(
+      () => client.savedPage(start: '0', limit: '2', revision: '4'),
+      'stale_revision savedPage',
+    );
+    _check(staleRev.refusal == 'stale_revision', 'savedPage stale_revision');
+
+    // Push events for enqueued and removed pass only for the active generation.
+    final gen = client.generation!;
+    client.deliverPushEvent(
+      gen,
+      BridgeEvent(
+        seq: '10',
+        change: {
+          'kind': 'enqueued',
+          'entry': {'session': '6', 'serial': '9'},
+          'track_id': '44',
+          'queue_len': '2',
+        },
+      ),
+    );
+    client.deliverPushEvent(
+      '999',
+      BridgeEvent(
+        seq: '11',
+        change: {
+          'kind': 'removed',
+          'entry': {'session': '6', 'serial': '9'},
+          'queue_len': '1',
+        },
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    _check(events.length == 2, 'two command events via onEvent');
+    _check(events[0].change['kind'] == 'enqueued', 'event 0 enqueued');
+    _check(events[1].change['kind'] == 'removed', 'event 1 removed');
+    _check(streamEvents.length == 3, 'two command events + one current-gen push');
+    _check(streamEvents[2].change['kind'] == 'enqueued', 'pushed enqueued event');
+  } finally {
+    await sub.cancel();
+    await client.close();
+    client.detach();
+  }
+}
+
+/// Strict validation of queue.list, queue.enqueue, queue.remove, and
+/// library.saved_page replies, events, and input arguments.
+Future<void> _queueAndSavedPageValidation() async {
+  Future<BridgeClient> clientReturning(
+    Future<List<String>> Function(Map<String, Object?> command) onOther,
+  ) async {
+    final client = BridgeClient(_scriptedHost(onOther).exchange);
+    await client.connect('6');
+    await client.attach();
+    return client;
+  }
+
+  // Foreign session in queue.list entry fails.
+  final foreignEntry = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: {
+          'entries': [
+            {
+              'entry': {'session': '99', 'serial': '1'},
+              'track_id': '42',
+            },
+          ],
+          'selected': null,
+          'active': null,
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => foreignEntry.queueList(),
+    'queue.list entry on foreign session',
+  );
+  foreignEntry.detach();
+
+  // Mismatched enqueued event suppresses emission and fails.
+  final emitted = <BridgeEvent>[];
+  final badEnqEvent = BridgeClient(
+    _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: {
+            'kind': 'enqueued',
+            'entry': {'session': session, 'serial': '2'},
+            'track_id': '43',
+            'queue_len': '2',
+          },
+        ),
+        _eventLine(session, '1', {
+          'kind': 'enqueued',
+          'entry': {'session': session, 'serial': '2'},
+          'track_id': '99',
+          'queue_len': '2',
+        }),
+      ];
+    }).exchange,
+    onEvent: emitted.add,
+  );
+  await badEnqEvent.connect('6');
+  await badEnqEvent.attach();
+  await _expectThrows<BridgeProtocolException>(
+    () => badEnqEvent.enqueueTrack('43'),
+    'enqueued event with wrong track_id',
+  );
+  _check(emitted.isEmpty, 'suppressed mismatched enqueued event');
+  badEnqEvent.detach();
+
+  // Mismatched removed entry fails.
+  final badRemove = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: {
+          'kind': 'removed',
+          'entry': {'session': session, 'serial': '9'},
+          'queue_len': '1',
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => badRemove.removeQueueEntry(LoadRef('6', '2')),
+    'queue.remove with wrong entry',
+  );
+  badRemove.detach();
+
+  // Mismatched saved_page revision fails when caller pinned revision.
+  final badRev = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: {
+          'revision': '5',
+          'total': '0',
+          'has_more': false,
+          'rows': <Object?>[],
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => badRev.savedPage(start: '0', limit: '1', revision: '4'),
+    'saved_page reply with mismatched revision',
+  );
+  badRev.detach();
+
+  // Unattached / invalid u64 checks.
+  final unattached = BridgeClient(_scriptedHost((_) async {
+    throw StateError('unexpected command');
+  }).exchange);
+  await unattached.connect('6');
+  await _expectThrows<StateError>(
+    () => unattached.queueList(),
+    'queueList before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.enqueueTrack('42'),
+    'enqueueTrack before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.removeQueueEntry(LoadRef('6', '1')),
+    'removeQueueEntry before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.savedPage(start: '0', limit: '1'),
+    'savedPage before attach',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.enqueueTrack('01'),
+    'enqueueTrack non-canonical u64',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.savedPage(start: '-1', limit: '1'),
+    'savedPage negative start',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.savedPage(start: '0', limit: '1', revision: '01'),
+    'savedPage non-canonical revision',
+  );
+  unattached.detach();
 }
 
 /// Two clients multiplexed onto one session draw strictly increasing request

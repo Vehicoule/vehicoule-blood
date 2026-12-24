@@ -231,6 +231,131 @@ class PositionResult {
   final LoadRef? load;
 }
 
+/// One queue occurrence row returned by `queue.list`.
+class QueueRow {
+  QueueRow({required this.entry, required this.trackId}) {
+    _validateU64(trackId, 'trackId');
+  }
+
+  /// Unique occurrence identity in the queue (session + serial).
+  final LoadRef entry;
+
+  /// Canonical unsigned 64-bit decimal track recording id.
+  final String trackId;
+
+  @override
+  bool operator ==(Object other) =>
+      other is QueueRow && entry == other.entry && trackId == other.trackId;
+
+  @override
+  int get hashCode => Object.hash(entry, trackId);
+
+  @override
+  String toString() => 'QueueRow($entry, track:$trackId)';
+}
+
+/// Outcome of a `queue.list` request.
+class QueueListResult {
+  QueueListResult({
+    required List<QueueRow> entries,
+    required this.selected,
+    required this.active,
+  }) : entries = List<QueueRow>.unmodifiable(entries);
+
+  /// Every queue occurrence in playback order.
+  final List<QueueRow> entries;
+
+  /// The currently selected queue occurrence, if any.
+  final LoadRef? selected;
+
+  /// The active playback load and position, if playing.
+  final ActivePlayback? active;
+}
+
+/// Outcome of a `queue.enqueue` request.
+class QueueEnqueueResult {
+  QueueEnqueueResult({
+    required this.entry,
+    required this.trackId,
+    required this.queueLen,
+  }) {
+    _validateU64(trackId, 'trackId');
+    _validateU64(queueLen, 'queueLen');
+  }
+
+  /// The newly minted queue occurrence identity.
+  final LoadRef entry;
+
+  /// Canonical unsigned 64-bit decimal track recording id.
+  final String trackId;
+
+  /// Resulting queue length as a canonical unsigned 64-bit decimal string.
+  final String queueLen;
+}
+
+/// Outcome of a `queue.remove` request.
+class QueueRemoveResult {
+  QueueRemoveResult({required this.changed, this.entry, this.queueLen}) {
+    if (queueLen != null) _validateU64(queueLen!, 'queueLen');
+  }
+
+  /// Whether the queue occurrence was removed; false for a no-op reply.
+  final bool changed;
+
+  /// The removed queue occurrence identity; null for a no-op.
+  final LoadRef? entry;
+
+  /// Resulting queue length as a canonical unsigned 64-bit decimal string;
+  /// null for a no-op.
+  final String? queueLen;
+}
+
+/// One saved item row returned by `library.saved_page`.
+class SavedRow {
+  const SavedRow({required this.item, required this.favorite});
+
+  final ItemRef item;
+  final bool favorite;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SavedRow &&
+      item.kind == other.item.kind &&
+      item.id == other.item.id &&
+      favorite == other.favorite;
+
+  @override
+  int get hashCode => Object.hash(item.kind, item.id, favorite);
+
+  @override
+  String toString() => 'SavedRow($item, favorite:$favorite)';
+}
+
+/// Outcome of a `library.saved_page` request.
+class SavedPageResult {
+  SavedPageResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<SavedRow> rows,
+  }) : rows = List<SavedRow>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+  }
+
+  /// Canonical library revision generation string for continuation fencing.
+  final String revision;
+
+  /// Total saved item count as a canonical unsigned 64-bit decimal string.
+  final String total;
+
+  /// Whether additional saved items follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in stable library order.
+  final List<SavedRow> rows;
+}
+
 /// One host event decoded from a response line.
 class BridgeEvent {
   BridgeEvent({required this.seq, required this.change});
@@ -579,6 +704,107 @@ class BridgeClient {
       withClient: true,
       check: (reply, events) {
         result = _checkedPositionResult(reply, events, load);
+      },
+    );
+    return result!;
+  }
+
+  /// Reads all queue occurrences, the selected entry, and active playback
+  /// through API v1 `queue.list`. Read-only; requires a prior [attach].
+  Future<QueueListResult> queueList() async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueListResult? result;
+    await _send(
+      'queue.list',
+      <String, Object?>{},
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedQueueListResult(reply, session);
+      },
+    );
+    return result!;
+  }
+
+  /// Appends [trackId] to the queue through API v1 `queue.enqueue`.
+  /// Requires a prior [attach].
+  ///
+  /// The reply change and every `enqueued` event arriving with it must match
+  /// [trackId], the connection session, and the minted occurrence identity.
+  Future<QueueEnqueueResult> enqueueTrack(String trackId) async {
+    _validateU64(trackId, 'trackId');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueEnqueueResult? result;
+    await _send(
+      'queue.enqueue',
+      <String, Object?>{'track_id': trackId},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedQueueEnqueueResult(reply, events, session, trackId);
+      },
+    );
+    return result!;
+  }
+
+  /// Removes the queue occurrence [entry] through API v1 `queue.remove`.
+  /// Requires a prior [attach]; a missing occurrence is refused `stale_load`.
+  ///
+  /// The reply change (when non-null) and every `removed` event arriving with
+  /// it must carry [entry] on the connection session.
+  Future<QueueRemoveResult> removeQueueEntry(LoadRef entry) async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueRemoveResult? result;
+    await _send(
+      'queue.remove',
+      <String, Object?>{
+        'entry': <String, Object?>{
+          'session': entry.session,
+          'serial': entry.serial,
+        },
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedQueueRemoveResult(reply, events, session, entry);
+      },
+    );
+    return result!;
+  }
+
+  /// Reads one bounded page of saved library items through API v1
+  /// `library.saved_page`. Requires a prior [attach]. When [revision] is
+  /// supplied and no longer matches the library generation, the host refuses
+  /// with `stale_revision` ([BridgeRefusedException]).
+  Future<SavedPageResult> savedPage({
+    required String start,
+    required String limit,
+    String? revision,
+  }) async {
+    _validateU64(start, 'start');
+    _validateU64(limit, 'limit');
+    if (revision != null) _validateU64(revision, 'revision');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    SavedPageResult? result;
+    await _send(
+      'library.saved_page',
+      <String, Object?>{
+        'start': start,
+        'limit': limit,
+        if (revision != null) 'revision': revision,
+      },
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedSavedPageResult(reply, revision);
       },
     );
     return result!;
@@ -1139,6 +1365,254 @@ class BridgeClient {
       }
     }
     return result;
+  }
+
+  /// Validates a `queue.list` reply. Every occurrence entry, the selected
+  /// entry (if present), and the active playback load (if present) must belong
+  /// to the connection [session].
+  QueueListResult _checkedQueueListResult(
+    Map<String, Object?> reply,
+    String session,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'queue.list returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('queue.list reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final rawEntries = map['entries'];
+    if (rawEntries is! List) {
+      throw BridgeProtocolException('queue.list value carries no entries');
+    }
+    final entries = <QueueRow>[];
+    for (var i = 0; i < rawEntries.length; i++) {
+      final raw = rawEntries[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException('queue.list.entries[$i] is not an object');
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final entry = _parseLoad(rowMap['entry'], 'queue.list.entries[$i].entry');
+      if (entry.session != session) {
+        throw BridgeProtocolException(
+          'queue.list entry session ${entry.session} does not match $session',
+        );
+      }
+      final trackId = rowMap['track_id'];
+      if (trackId is! String) {
+        throw BridgeProtocolException(
+          'queue.list.entries[$i].track_id is not a string',
+        );
+      }
+      entries.add(QueueRow(entry: entry, trackId: trackId));
+    }
+    final selectedRaw = map['selected'];
+    LoadRef? selected;
+    if (selectedRaw != null) {
+      selected = _parseLoad(selectedRaw, 'queue.list.selected');
+      if (selected.session != session) {
+        throw BridgeProtocolException(
+          'queue.list selected session ${selected.session} does not match $session',
+        );
+      }
+    }
+    final activeRaw = map['active'];
+    final active = activeRaw == null ? null : _parseActive(activeRaw, session);
+    return QueueListResult(
+      entries: entries,
+      selected: selected,
+      active: active,
+    );
+  }
+
+  /// Validates a `queue.enqueue` reply and every `enqueued` event arriving
+  /// with it. The reply and events must carry [trackId] and the minted
+  /// occurrence identity on [session].
+  QueueEnqueueResult _checkedQueueEnqueueResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    String trackId,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change is! Map) {
+      throw BridgeProtocolException('queue.enqueue returned no change object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'enqueued') {
+      throw BridgeProtocolException(
+        'queue.enqueue returned change kind ${changeMap['kind']}',
+      );
+    }
+    final entry = _parseLoad(changeMap['entry'], 'queue.enqueue.change.entry');
+    if (entry.session != session) {
+      throw BridgeProtocolException(
+        'queue.enqueue entry session ${entry.session} does not match $session',
+      );
+    }
+    final replyTrackId = changeMap['track_id'];
+    final queueLen = changeMap['queue_len'];
+    if (replyTrackId is! String || queueLen is! String) {
+      throw BridgeProtocolException(
+        'queue.enqueue change fields are not strings',
+      );
+    }
+    if (replyTrackId != trackId) {
+      throw BridgeProtocolException(
+        'queue.enqueue track_id $replyTrackId does not match $trackId',
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'enqueued') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      if (eventEntry != entry) {
+        throw BridgeProtocolException(
+          'enqueued event entry $eventEntry does not match $entry',
+        );
+      }
+      if (eventMap['track_id'] != trackId) {
+        throw BridgeProtocolException(
+          'enqueued event track_id ${eventMap['track_id']} does not match $trackId',
+        );
+      }
+      if (eventMap['queue_len'] != queueLen) {
+        throw BridgeProtocolException(
+          'enqueued event queue_len ${eventMap['queue_len']} does not match $queueLen',
+        );
+      }
+    }
+    return QueueEnqueueResult(
+      entry: entry,
+      trackId: replyTrackId,
+      queueLen: queueLen,
+    );
+  }
+
+  /// Validates a `queue.remove` reply and every `removed` event arriving with
+  /// it. A non-null reply change and every `removed` event must carry [entry]
+  /// on [session].
+  QueueRemoveResult _checkedQueueRemoveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    LoadRef entry,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    var result = QueueRemoveResult(changed: false);
+    if (change != null) {
+      if (change is! Map) {
+        throw BridgeProtocolException('queue.remove change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'removed') {
+        throw BridgeProtocolException(
+          'queue.remove returned change kind ${changeMap['kind']}',
+        );
+      }
+      final removedEntry = _parseLoad(
+        changeMap['entry'],
+        'queue.remove.change.entry',
+      );
+      if (removedEntry.session != session || removedEntry != entry) {
+        throw BridgeProtocolException(
+          'queue.remove removed $removedEntry, expected $entry',
+        );
+      }
+      final queueLen = changeMap['queue_len'];
+      if (queueLen is! String) {
+        throw BridgeProtocolException(
+          'queue.remove queue_len is not a string',
+        );
+      }
+      result = QueueRemoveResult(
+        changed: true,
+        entry: removedEntry,
+        queueLen: queueLen,
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'removed') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      if (eventEntry.session != session || eventEntry != entry) {
+        throw BridgeProtocolException(
+          'removed event entry $eventEntry does not match $entry',
+        );
+      }
+      if (result.changed && eventMap['queue_len'] != result.queueLen) {
+        throw BridgeProtocolException(
+          'removed event queue_len ${eventMap['queue_len']} does not match ${result.queueLen}',
+        );
+      }
+    }
+    return result;
+  }
+
+  /// Validates a `library.saved_page` reply. When [expectedRevision] was
+  /// supplied by the caller, the returned revision must match it.
+  SavedPageResult _checkedSavedPageResult(
+    Map<String, Object?> reply,
+    String? expectedRevision,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'library.saved_page returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException(
+        'library.saved_page reply carries no value',
+      );
+    }
+    final map = value.cast<String, Object?>();
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String ||
+        total is! String ||
+        hasMore is! bool ||
+        rawRows is! List) {
+      throw BridgeProtocolException('library.saved_page value has bad fields');
+    }
+    if (expectedRevision != null && revision != expectedRevision) {
+      throw BridgeProtocolException(
+        'library.saved_page revision $revision does not match $expectedRevision',
+      );
+    }
+    final rows = <SavedRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException(
+          'library.saved_page.rows[$i] is not an object',
+        );
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final item = _parseItem(rowMap['item'], 'library.saved_page.rows[$i].item');
+      final favorite = rowMap['favorite'];
+      if (favorite is! bool) {
+        throw BridgeProtocolException(
+          'library.saved_page.rows[$i].favorite is not a boolean',
+        );
+      }
+      rows.add(SavedRow(item: item, favorite: favorite));
+    }
+    return SavedPageResult(
+      revision: revision,
+      total: total,
+      hasMore: hasMore,
+      rows: rows,
+    );
   }
 
   LoadRef _parseLoad(Object? value, String path) {

@@ -983,5 +983,605 @@
       "refusal": "stale_client"
     },
     "events": []
+  },
+  {
+    "name": "queue-list-initial",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "27",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "27",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "entries": [
+          {
+            "entry": {
+              "session": "6",
+              "serial": "1"
+            },
+            "track_id": "42"
+          }
+        ],
+        "selected": {
+          "session": "6",
+          "serial": "1"
+        },
+        "active": {
+          "load": {
+            "session": "6",
+            "serial": "14"
+          },
+          "position_ms": "95000"
+        }
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "queue-enqueue-track",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "28",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.enqueue",
+      "args": {
+        "track_id": "43"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "28",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "enqueued",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "track_id": "43",
+        "queue_len": "2"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "10",
+        "change": {
+          "kind": "enqueued",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "track_id": "43",
+          "queue_len": "2"
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-enqueue-duplicate",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "29",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.enqueue",
+      "args": {
+        "track_id": "42"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "29",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "enqueued",
+        "entry": {
+          "session": "6",
+          "serial": "3"
+        },
+        "track_id": "42",
+        "queue_len": "3"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "11",
+        "change": {
+          "kind": "enqueued",
+          "entry": {
+            "session": "6",
+            "serial": "3"
+          },
+          "track_id": "42",
+          "queue_len": "3"
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-list-after-enqueue",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "30",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "30",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "entries": [
+          {
+            "entry": {
+              "session": "6",
+              "serial": "1"
+            },
+            "track_id": "42"
+          },
+          {
+            "entry": {
+              "session": "6",
+              "serial": "2"
+            },
+            "track_id": "43"
+          },
+          {
+            "entry": {
+              "session": "6",
+              "serial": "3"
+            },
+            "track_id": "42"
+          }
+        ],
+        "selected": {
+          "session": "6",
+          "serial": "1"
+        },
+        "active": {
+          "load": {
+            "session": "6",
+            "serial": "14"
+          },
+          "position_ms": "95000"
+        }
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "queue-remove-duplicate",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "31",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.remove",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "3"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "31",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "removed",
+        "entry": {
+          "session": "6",
+          "serial": "3"
+        },
+        "queue_len": "2"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "12",
+        "change": {
+          "kind": "removed",
+          "entry": {
+            "session": "6",
+            "serial": "3"
+          },
+          "queue_len": "2"
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-remove-stale-entry",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "32",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.remove",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "3"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "32",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_load"
+    },
+    "events": []
+  },
+  {
+    "name": "queue-list-after-remove",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "33",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "33",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "entries": [
+          {
+            "entry": {
+              "session": "6",
+              "serial": "1"
+            },
+            "track_id": "42"
+          },
+          {
+            "entry": {
+              "session": "6",
+              "serial": "2"
+            },
+            "track_id": "43"
+          }
+        ],
+        "selected": {
+          "session": "6",
+          "serial": "1"
+        },
+        "active": {
+          "load": {
+            "session": "6",
+            "serial": "14"
+          },
+          "position_ms": "95000"
+        }
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "save-set-for-saved-page-track",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "34",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "42"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "34",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "saved",
+        "item": {
+          "kind": "track",
+          "id": "42"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "13",
+        "change": {
+          "kind": "saved",
+          "item": {
+            "kind": "track",
+            "id": "42"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "save-set-for-saved-page-album",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "35",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "album",
+          "id": "7"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "35",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "saved",
+        "item": {
+          "kind": "album",
+          "id": "7"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "14",
+        "change": {
+          "kind": "saved",
+          "item": {
+            "kind": "album",
+            "id": "7"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "library-saved-page-first",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "36",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "library.saved_page",
+      "args": {
+        "start": "0",
+        "limit": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "36",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "revision": "4",
+        "total": "2",
+        "has_more": true,
+        "rows": [
+          {
+            "item": {
+              "kind": "track",
+              "id": "42"
+            },
+            "favorite": true
+          }
+        ]
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "library-saved-page-second",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "37",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "library.saved_page",
+      "args": {
+        "start": "1",
+        "limit": "1",
+        "revision": "4"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "37",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "revision": "4",
+        "total": "2",
+        "has_more": false,
+        "rows": [
+          {
+            "item": {
+              "kind": "album",
+              "id": "7"
+            },
+            "favorite": false
+          }
+        ]
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "save-set-invalidates-saved-page-revision",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "38",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "save.set",
+      "args": {
+        "item": {
+          "kind": "track",
+          "id": "43"
+        },
+        "value": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "38",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "saved",
+        "item": {
+          "kind": "track",
+          "id": "43"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "15",
+        "change": {
+          "kind": "saved",
+          "item": {
+            "kind": "track",
+            "id": "43"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "library-saved-page-stale-revision",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "39",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "library.saved_page",
+      "args": {
+        "start": "0",
+        "limit": "2",
+        "revision": "4"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "39",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_revision"
+    },
+    "events": []
   }
 ]

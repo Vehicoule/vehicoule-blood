@@ -95,6 +95,68 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
       throw StateError('DeviceSettings did not apply: $settings');
     }
 
+    // ─── API v1 queue & library.saved_page phase ───
+    // Exercise queue.list, queue.enqueue, queue.remove, and library.saved_page
+    // (including stale_revision refusal) through the shell's lifecycle, then
+    // leave the fixture queue at [42, 43, 42] and track 42 saved for the
+    // downstream load-replacement, disposal, and cold-restart phases.
+    final queueBefore = await state.lifecycle.queueList();
+    if (queueBefore.entries.map((e) => e.trackId).join(',') != '42,43,42') {
+      throw StateError(
+        'Unexpected acceptance queue before enqueue: ${queueBefore.entries}',
+      );
+    }
+    final enqueued = await state.lifecycle.enqueueTrack('44');
+    if (enqueued.trackId != '44') {
+      throw StateError('API v1 queue.enqueue(44) returned $enqueued');
+    }
+    final queueAfterEnqueue = await state.lifecycle.queueList();
+    if (queueAfterEnqueue.entries.map((e) => e.trackId).join(',') !=
+        '42,43,42,44') {
+      throw StateError(
+        'API v1 queue.list after enqueue mismatch: ${queueAfterEnqueue.entries}',
+      );
+    }
+    final removed = await state.lifecycle.removeQueueEntry(enqueued.entry);
+    if (removed.entry != enqueued.entry) {
+      throw StateError('API v1 queue.remove mismatch: $removed');
+    }
+    final queueRestored = await state.lifecycle.queueList();
+    if (queueRestored.entries.map((e) => e.trackId).join(',') != '42,43,42') {
+      throw StateError(
+        'API v1 queue.list after remove mismatch: ${queueRestored.entries}',
+      );
+    }
+    final savedPage1 = await state.lifecycle.savedPage(start: '0', limit: '2');
+    if (savedPage1.total != '1' ||
+        savedPage1.hasMore ||
+        savedPage1.rows.length != 1 ||
+        savedPage1.rows.single !=
+            SavedRow(item: ItemRef('track', '42'), favorite: false)) {
+      throw StateError('Unexpected API v1 library.saved_page: $savedPage1');
+    }
+    await state.lifecycle.setSaved(false);
+    try {
+      await state.lifecycle.savedPage(
+        start: '0',
+        limit: '2',
+        revision: savedPage1.revision,
+      );
+      throw StateError('API v1 library.saved_page accepted stale_revision');
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_revision') rethrow;
+    }
+    final savedPageEmpty = await state.lifecycle.savedPage(
+      start: '0',
+      limit: '2',
+    );
+    if (savedPageEmpty.total != '0' || savedPageEmpty.rows.isNotEmpty) {
+      throw StateError(
+        'Unexpected API v1 empty library.saved_page: $savedPageEmpty',
+      );
+    }
+    await state.lifecycle.setSaved(true);
+
     // Simulate a live backend load replacement while BloodShell holds the
     // current load: seeking on the old load triggers stale_load -> automatic
     // reattach onto the fresh load.
@@ -269,7 +331,7 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     dir.deleteSync(recursive: true);
   }
   const summary =
-      'PASS · audio, mediasession, queue skips, save.set, settings, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
+      'PASS · audio, mediasession, queue skips, queue edit, saved_page, save.set, settings, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
   slot.value = const Scaffold(
     body: Center(

@@ -118,6 +118,63 @@ class ShellLifecycle {
     }
   });
 
+  /// Lists all queue occurrences through API v1 `queue.list`, recovering via
+  /// reattach on `stale_client`.
+  Future<QueueListResult> queueList() => _queue(() async {
+    try {
+      return await client.queueList();
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return client.queueList();
+    }
+  });
+
+  /// Appends [trackId] to the queue through API v1 `queue.enqueue`, recovering
+  /// via reattach on `stale_client`.
+  Future<QueueEnqueueResult> enqueueTrack(String trackId) => _queue(() async {
+    try {
+      return await client.enqueueTrack(trackId);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return client.enqueueTrack(trackId);
+    }
+  });
+
+  /// Removes the queue occurrence [entry] through API v1 `queue.remove`,
+  /// recovering via reattach on `stale_client` while propagating `stale_load`.
+  Future<QueueRemoveResult> removeQueueEntry(LoadRef entry) => _queue(() async {
+    try {
+      return await client.removeQueueEntry(entry);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return client.removeQueueEntry(entry);
+    }
+  });
+
+  /// Reads one bounded saved-items page through API v1 `library.saved_page`,
+  /// recovering via reattach on `stale_client` while propagating
+  /// `stale_revision`.
+  Future<SavedPageResult> savedPage({
+    required String start,
+    required String limit,
+    String? revision,
+  }) => _queue(() async {
+    try {
+      return await client.savedPage(
+        start: start,
+        limit: limit,
+        revision: revision,
+      );
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return client.savedPage(start: start, limit: limit, revision: revision);
+    }
+  });
+
   Future<void> dispose() {
     if (!_closed) {
       _closed = true;

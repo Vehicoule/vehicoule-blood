@@ -263,7 +263,7 @@ class WireOwner {
     final reply = _requests.remove(id);
     try {
       if (reply == null) return;
-      if (size <= 0 || size > 8192 || data == nullptr) {
+      if (size <= 0 || size > 65536 || data == nullptr) {
         throw StateError('Owner response failed ($size)');
       }
       final values = jsonDecode(utf8.decode(data.asTypedList(size))) as List;

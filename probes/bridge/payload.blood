@@ -54,6 +54,15 @@ pub fn wire_send(handle: u64, input: [u8]) -> i32 {
     provide { std.sys.FsSys, std.sys.SystemFs } { dispatch_wire(handle, input) }
 }
 
+priv const MAX_WIRE_RESPONSE_BYTES: u64 = 65536
+
+priv fn queue_contains(entries: [vehicoule.Entry], target: vehicoule.Entry) -> bool {
+    for entry in entries {
+        if entry == target { return true }
+    }
+    false
+}
+
 priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
     if input.len() > app.MAX_WIRE_COMMAND_BYTES { return -1 }
     let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
@@ -63,11 +72,23 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
         } else {
             let edits: WireEdits = if bridge.checkpoint.is_some() {
                 wire_edits(text)
-            } else { WireEdits { favorite: .None, save: .None } }
+            } else { WireEdits { favorite: .None, save: .None, queue_enqueue: false, queue_remove: false } }
             let prev_fav = if edits.favorite is .Some(key) { bridge.session.model.is_favorite(key) } else { false }
             let prev_saved = if edits.save is .Some(key) { bridge.session.model.library_view().is_saved(key) } else { false }
             let prev_active = bridge.session.model.active()
             let prev_selected = bridge.session.model.selected()
+            let prev_music_ms = bridge.session.model.sessions_view().music_ms()
+            let prev_queue_len = bridge.session.model.queue().len()
+            let prev_entries: Vec<vehicoule.Entry> = []
+            let prev_tracks: Vec<vehicoule.Recording> = []
+            if edits.queue_remove {
+                for entry in bridge.session.model.queue() {
+                    if bridge.session.model.queued_track(entry) is .Some(track) {
+                        prev_entries.push(entry)
+                        prev_tracks.push(track)
+                    }
+                }
+            }
             let replies = bridge.session.dispatch(text)
             let confirmed_seek: Option<app.Seek> = .None
             if bridge.session.model.pending_seek() is .Some(token) {
@@ -87,8 +108,11 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
                     curr.position_ms != prev.position_ms
                 } else { false }
             } else { false }
+            let curr_queue_len = bridge.session.model.queue().len()
+            let queue_enqueued = edits.queue_enqueue && curr_queue_len == prev_queue_len + 1
+            let queue_removed = edits.queue_remove && curr_queue_len + 1 == prev_queue_len
             let selected_changed = prev_selected != bridge.session.model.selected()
-            if fav_changed || save_changed || pos_changed || selected_changed {
+            if fav_changed || save_changed || pos_changed || selected_changed || queue_enqueued || queue_removed {
                 if bridge.checkpoint is .Some(checkpoint) {
                     if !persist(checkpoint, bridge.session.model) {
                         if fav_changed {
@@ -105,7 +129,43 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
                                 }
                             }
                         }
-                        if selected_changed {
+                        if queue_enqueued {
+                            let added: Option<vehicoule.Entry> = if bridge.session.model.queue().len() > prev_queue_len {
+                                let q = bridge.session.model.queue()
+                                .Some(q[q.len() - 1])
+                            } else { .None }
+                            if added is .Some(entry) {
+                                let _ = bridge.session.model.remove_queued(entry)
+                            }
+                        } else if queue_removed {
+                            let missing: Option<u64> = .None
+                            for i in 0..prev_entries.len() {
+                                if !queue_contains(bridge.session.model.queue(), prev_entries[i]) {
+                                    missing = .Some(i)
+                                    break
+                                }
+                            }
+                            if missing is .Some(i) {
+                                let entry = prev_entries[i]
+                                let restored = bridge.session.model.enqueue(prev_tracks[i]) catch {
+                                    vehicoule.QueueExhausted { .. } => return -3
+                                }
+                                if i + 1 < prev_entries.len() {
+                                    let _ = bridge.session.model.move_queued(restored, .Some(prev_entries[i + 1]))
+                                }
+                                if prev_selected == .Some(entry) {
+                                    bridge.last_seek = .None
+                                    if bridge.session.model.play_music(restored) is .Some(playback) {
+                                        if prev_music_ms != 0 {
+                                            let _ = bridge.session.model.position(playback.load, prev_music_ms)
+                                        }
+                                        if prev_active.is_none() {
+                                            let _ = bridge.session.model.pause(playback.load)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if selected_changed {
                             // Roll back to the previous queue entry on a fresh
                             // load and restore its position; seek tokens from
                             // the replaced load are retired.
@@ -141,7 +201,7 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
             }
             let payload = encode_envelopes(replies)
             // Bound control responses before marking the handle busy.
-            if payload.len() > 8192 {
+            if payload.len() > MAX_WIRE_RESPONSE_BYTES {
                 -2
             } else {
                 bridge.pending = .Some(move payload)
