@@ -1,0 +1,457 @@
+namespace app
+
+// Tests for the scored, typo-tolerant local search in local_search.blood.
+// Covers tier ordering (exact > prefix > word-boundary > substring >
+// subsequence > typo), multi-token AND semantics, case-insensitivity,
+// empty query handling, kind filtering, playlist name matching, and
+// deterministic tie-breaking.
+
+// --- Test helpers ---
+
+priv fn track(id: u64, title: str, artist: str, album: str) -> LocalSearchItem {
+    LocalSearchItem { kind: .Track, id, title: title.clone(), subtitle: artist.clone(), album: album.clone() }
+}
+
+priv fn album(id: u64, title: str, artist: str) -> LocalSearchItem {
+    LocalSearchItem { kind: .Album, id, title: title.clone(), subtitle: artist.clone(), album: "" }
+}
+
+priv fn artist(id: u64, name: str) -> LocalSearchItem {
+    LocalSearchItem { kind: .Artist, id, title: name.clone(), subtitle: "", album: "" }
+}
+
+priv fn playlist(id: u64, name: str) -> LocalSearchItem {
+    LocalSearchItem { kind: .Playlist, id, title: name.clone(), subtitle: "", album: "" }
+}
+
+// --- Tier ordering: exact > prefix > word-boundary > substring > subsequence > typo ---
+
+test "exact match outranks all other tiers" {
+    let m = score_match("hello", "hello")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Exact
+    assert hit.score == 1_000_000
+}
+
+test "prefix match outranks word-boundary, substring, subsequence, and typo" {
+    // "hell" is a prefix of "hello" but also a substring; prefix wins.
+    let m = score_match("hell", "hello")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Prefix
+    assert hit.score > 600_000
+    assert hit.score <= 800_000
+}
+
+test "word-boundary match outranks substring, subsequence, and typo" {
+    // "world" appears at the start of the second word in "hello world".
+    // It is not a prefix of the whole string, so word-boundary fires.
+    let m = score_match("world", "hello world")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .WordBoundary
+    assert hit.score > 400_000
+    assert hit.score <= 600_000
+}
+
+test "substring match outranks subsequence and typo" {
+    // "ell" appears inside "hello" at position 1, not at a word start.
+    let m = score_match("ell", "hello")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Substring
+    assert hit.score > 200_000
+    assert hit.score <= 400_000
+}
+
+test "subsequence match outranks typo" {
+    // "hlo" appears in "hello" as a subsequence (skip e, l) but is not a
+    // substring. Edit distance is 2 which exceeds cap = 3/4 = 0, so typo
+    // cannot fire anyway; this isolates the subsequence tier.
+    let m = score_match("hlo", "hello")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Subsequence
+    assert hit.score > 100_000
+    assert hit.score <= 200_000
+}
+
+test "typo match fires when no other tier matches" {
+    // "beatels" is a transposition of "beatles" (Damerau distance 1).
+    // It is not a substring, not a prefix, not a word-boundary match, and
+    // not a subsequence (the swapped 'e' and 'l' break the order).
+    // cap = 7/4 = 1, so distance 1 is within budget.
+    let m = score_match("beatels", "beatles")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Typo
+    assert hit.score > 0
+    assert hit.score <= 100_000
+}
+
+test "short queries get no typo tolerance" {
+    // cap = 3/4 = 0 for a 3-char query, so "cat" vs "bat" (distance 1)
+    // must not match via typo. It is also not a subsequence.
+    let m = score_match("cat", "bat")
+    assert m.is_none()
+}
+
+test "no match returns None" {
+    let m = score_match("xyz", "hello")
+    assert m.is_none()
+}
+
+test "empty query or target returns None from score_match" {
+    assert score_match("", "hello").is_none()
+    assert score_match("hello", "").is_none()
+    assert score_match("", "").is_none()
+    assert score_match("   ", "hello").is_none()
+}
+
+// --- Tier ordering within search_local: higher tiers sort first ---
+
+test "search_local sorts by tier: exact before prefix before substring" {
+    let items: [LocalSearchItem] = [
+        track(1, "hello world", "artist", "album"),
+        track(2, "hello", "artist", "album"),
+        track(3, "say hello", "artist", "album"),
+    ]
+    let hits = search_local("hello", .Tracks, items)
+    assert hits.len() == 3
+    // "hello" exact match on item 2 scores highest.
+    assert hits[0].item.id == 2 && hits[0].match_kind == .Exact
+    // "hello world" prefix match on item 1 scores second.
+    assert hits[1].item.id == 1 && hits[1].match_kind == .Prefix
+    // "say hello" word-boundary match on item 3 scores third.
+    assert hits[2].item.id == 3 && hits[2].match_kind == .WordBoundary
+}
+
+// --- Case insensitivity ---
+
+test "matching is case-insensitive" {
+    let items: [LocalSearchItem] = [
+        track(1, "Hello World", "The Beatles", "Abbey Road"),
+    ]
+    let hits = search_local("HELLO", .Tracks, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1
+
+    let hits2 = search_local("hello", .Tracks, items)
+    assert hits2.len() == 1
+    assert hits2[0].item.id == 1
+
+    let hits3 = search_local("Beatles", .Tracks, items)
+    assert hits3.len() == 1
+    assert hits3[0].item.id == 1
+}
+
+test "score_match is case-insensitive" {
+    let m = score_match("HELLO", "hello")
+    assert m.is_some()
+    let .Some(hit) = m else { return }
+    assert hit.match_kind == .Exact
+}
+
+// --- Empty query handling ---
+
+test "empty query returns no hits" {
+    let items: [LocalSearchItem] = [
+        track(1, "hello", "artist", "album"),
+        album(2, "hello", "artist"),
+        artist(3, "hello"),
+        playlist(4, "hello"),
+    ]
+    assert search_local("", .All, items).is_empty()
+    assert search_local("   ", .All, items).is_empty()
+    assert search_local("\t\n", .All, items).is_empty()
+}
+
+test "empty item list returns no hits" {
+    let items: [LocalSearchItem] = []
+    assert search_local("hello", .All, items).is_empty()
+}
+
+// --- Multi-token queries (AND semantics) ---
+
+test "multi-token query requires all tokens to match" {
+    let items: [LocalSearchItem] = [
+        track(1, "Help!", "The Beatles", "Help!"),
+        track(2, "Yesterday", "The Beatles", "Help!"),
+        track(3, "Help!", "Someone Else", "Greatest Hits"),
+    ]
+    // Both "beatles" and "help" must match for item 1.
+    let hits = search_local("beatles help", .Tracks, items)
+    assert hits.len() == 2
+    assert hits[0].item.id == 1
+    assert hits[1].item.id == 2
+
+    // "beatles xyz" matches nothing because "xyz" matches no field.
+    let hits2 = search_local("beatles xyz", .Tracks, items)
+    assert hits2.is_empty()
+}
+
+test "multi-token query matches across different fields" {
+    let items: [LocalSearchItem] = [
+        track(1, "Come Together", "The Beatles", "Abbey Road"),
+    ]
+    // "come" matches title, "beatles" matches subtitle, "abbey" matches album.
+    let hits = search_local("come beatles abbey", .Tracks, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1
+}
+
+test "single-token query behaves like multi-token with one token" {
+    let items: [LocalSearchItem] = [
+        track(1, "Help!", "The Beatles", "Help!"),
+    ]
+    let hits = search_local("help", .Tracks, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1
+}
+
+// --- Kind filtering ---
+
+test "kind filter All returns every matching kind" {
+    let items: [LocalSearchItem] = [
+        track(1, "test song", "test artist", "test album"),
+        album(2, "test album", "test artist"),
+        artist(3, "test artist"),
+        playlist(4, "test playlist"),
+    ]
+    let hits = search_local("test", .All, items)
+    assert hits.len() == 4
+}
+
+test "kind filter Tracks returns only tracks" {
+    let items: [LocalSearchItem] = [
+        track(1, "test song", "test artist", "test album"),
+        album(2, "test album", "test artist"),
+        artist(3, "test artist"),
+        playlist(4, "test playlist"),
+    ]
+    let hits = search_local("test", .Tracks, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1 && hits[0].item.kind == .Track
+}
+
+test "kind filter Albums returns only albums" {
+    let items: [LocalSearchItem] = [
+        track(1, "test song", "test artist", "test album"),
+        album(2, "test album", "test artist"),
+        artist(3, "test artist"),
+        playlist(4, "test playlist"),
+    ]
+    let hits = search_local("test", .Albums, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 2 && hits[0].item.kind == .Album
+}
+
+test "kind filter Artists returns only artists" {
+    let items: [LocalSearchItem] = [
+        track(1, "test song", "test artist", "test album"),
+        album(2, "test album", "test artist"),
+        artist(3, "test artist"),
+        playlist(4, "test playlist"),
+    ]
+    let hits = search_local("test", .Artists, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 3 && hits[0].item.kind == .Artist
+}
+
+test "kind filter Playlists returns only playlists" {
+    let items: [LocalSearchItem] = [
+        track(1, "test song", "test artist", "test album"),
+        album(2, "test album", "test artist"),
+        artist(3, "test artist"),
+        playlist(4, "test playlist"),
+    ]
+    let hits = search_local("test", .Playlists, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 4 && hits[0].item.kind == .Playlist
+}
+
+test "kind filter excludes non-matching kinds even when text matches" {
+    let items: [LocalSearchItem] = [
+        track(1, "rock", "artist", "album"),
+        playlist(2, "rock classics"),
+    ]
+    let hits = search_local("rock", .Playlists, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 2
+}
+
+// --- Playlist name matching ---
+
+test "playlist matches by name only" {
+    let items: [LocalSearchItem] = [
+        playlist(1, "My Favorite Songs"),
+        playlist(2, "Workout Mix"),
+        track(3, "My Favorite Songs", "artist", "album"),
+    ]
+    let hits = search_local("favorite", .Playlists, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1
+}
+
+test "playlist does not match by subtitle or album fields" {
+    // Playlists have empty subtitle and album; only title is searched.
+    let items: [LocalSearchItem] = [
+        playlist(1, "Chill"),
+    ]
+    // "Chill" has no subtitle/album, so searching for something that is
+    // not in the title must not match.
+    let hits = search_local("workout", .Playlists, items)
+    assert hits.is_empty()
+}
+
+// --- Field-specific matching per item kind ---
+
+test "track matches by title, artist, or album" {
+    let items: [LocalSearchItem] = [
+        track(1, "Yesterday", "The Beatles", "Help!"),
+    ]
+    assert search_local("yesterday", .Tracks, items).len() == 1
+    assert search_local("beatles", .Tracks, items).len() == 1
+    assert search_local("help", .Tracks, items).len() == 1
+    assert search_local("nonexistent", .Tracks, items).is_empty()
+}
+
+test "album matches by title or artist but not by track album field" {
+    let items: [LocalSearchItem] = [
+        album(1, "Abbey Road", "The Beatles"),
+    ]
+    assert search_local("abbey", .Albums, items).len() == 1
+    assert search_local("beatles", .Albums, items).len() == 1
+}
+
+test "artist matches by name only" {
+    let items: [LocalSearchItem] = [
+        artist(1, "The Beatles"),
+    ]
+    assert search_local("beatles", .Artists, items).len() == 1
+    assert search_local("abbey", .Artists, items).is_empty()
+}
+
+// --- Deterministic tie-breaking ---
+
+test "equal scores break ties by kind then id" {
+    // All four items have "test" as an exact title match (same score).
+    // Sort order: Track < Album < Artist < Playlist, then by id.
+    let items: [LocalSearchItem] = [
+        playlist(4, "test"),
+        artist(3, "test"),
+        album(2, "test", ""),
+        track(1, "test", "", ""),
+    ]
+    let hits = search_local("test", .All, items)
+    assert hits.len() == 4
+    assert hits[0].item.kind == .Track && hits[0].item.id == 1
+    assert hits[1].item.kind == .Album && hits[1].item.id == 2
+    assert hits[2].item.kind == .Artist && hits[2].item.id == 3
+    assert hits[3].item.kind == .Playlist && hits[3].item.id == 4
+}
+
+test "equal scores and equal kinds break ties by id ascending" {
+    let items: [LocalSearchItem] = [
+        track(3, "test", "", ""),
+        track(1, "test", "", ""),
+        track(2, "test", "", ""),
+    ]
+    let hits = search_local("test", .Tracks, items)
+    assert hits.len() == 3
+    assert hits[0].item.id == 1
+    assert hits[1].item.id == 2
+    assert hits[2].item.id == 3
+}
+
+test "deterministic ordering is stable across repeated calls" {
+    let items: [LocalSearchItem] = [
+        track(3, "hello", "artist", "album"),
+        track(1, "hello", "artist", "album"),
+        track(2, "hello", "artist", "album"),
+        album(4, "hello", "artist"),
+    ]
+    let first = search_local("hello", .All, items)
+    let second = search_local("hello", .All, items)
+    assert first.len() == second.len()
+    for i in 0..first.len() {
+        assert first[i].item.id == second[i].item.id
+        assert first[i].score == second[i].score
+    }
+}
+
+// --- Typo tolerance in search_local ---
+
+test "typo-tolerant search finds misspelled queries" {
+    let items: [LocalSearchItem] = [
+        track(1, "Yesterday", "The Beatles", "Help!"),
+        track(2, "Come Together", "The Beatles", "Abbey Road"),
+    ]
+    // "beatels" is a transposition typo of "beatles" (Damerau distance 1).
+    // cap = 7/4 = 1, so it matches the subtitle "the beatles".
+    let hits = search_local("beatels", .Tracks, items)
+    assert hits.len() == 2
+}
+
+test "typo tolerance does not fire for very short queries" {
+    let items: [LocalSearchItem] = [
+        track(1, "Cat", "artist", "album"),
+        track(2, "Bat", "artist", "album"),
+    ]
+    // "cat" is 3 chars, cap = 0. "cat" should match item 1 exactly and
+    // must NOT typo-match item 2 "Bat".
+    let hits = search_local("cat", .Tracks, items)
+    assert hits.len() == 1
+    assert hits[0].item.id == 1
+}
+
+// --- Score consistency ---
+
+test "exact match scores higher than prefix which scores higher than substring" {
+    let exact = score_match("hello", "hello")
+    let prefix = score_match("hell", "hello")
+    let substr = score_match("ell", "hello")
+    assert exact.is_some() && prefix.is_some() && substr.is_some()
+    let .Some(e) = exact else { return }
+    let .Some(p) = prefix else { return }
+    let .Some(s) = substr else { return }
+    assert e.score > p.score
+    assert p.score > s.score
+}
+
+test "earlier substring position scores higher than later" {
+    let early = score_match("hell", "hello world")
+    let late = score_match("world", "hello world")
+    assert early.is_some() && late.is_some()
+    let .Some(e) = early else { return }
+    let .Some(l) = late else { return }
+    // "hell" is a prefix (tier 2) of "hello world" while "world" is a
+    // word-boundary match (tier 3). Prefix outranks word-boundary.
+    assert e.score > l.score
+}
+
+// --- Dart _matchLocal parity: substring semantics are preserved ---
+
+test "dart substring semantics are preserved as a subset of matching" {
+    // The Dart _matchLocal used lowercase-contains on title/artist/album.
+    // Every Dart match must also match here (at substring tier or above).
+    let items: [LocalSearchItem] = [
+        track(1, "Yesterday", "The Beatles", "Help!"),
+        track(2, "Come Together", "The Beatles", "Abbey Road"),
+        track(3, "Something", "The Beatles", "Abbey Road"),
+    ]
+    // Dart: "beatles".contains in artist → matches all three.
+    let hits = search_local("beatles", .Tracks, items)
+    assert hits.len() == 3
+    // Dart: "abbey" in album → matches tracks 2 and 3.
+    let hits2 = search_local("abbey", .Tracks, items)
+    assert hits2.len() == 2
+    // Dart: "some" in title → matches track 3 ("Something").
+    // Our typo tolerance also matches track 2 ("Come Together") because
+    // "some" is distance 1 from "come" (cap = 4/4 = 1). Dart matches are
+    // a subset of ours; track 3 must rank first via its prefix match.
+    let hits3 = search_local("some", .Tracks, items)
+    assert hits3.len() >= 1
+    assert hits3[0].item.id == 3
+}

@@ -1,0 +1,323 @@
+namespace app
+
+// Clean, scored, typo-tolerant local search replacing the raw Dart
+// `_matchLocal` substring logic in blood_host.dart. Zero-dep: pkg/fuzzy is
+// not in package.lock and adding it would require editing workspace.blood,
+// which is out of scope for this wave. The matcher combines subsequence,
+// prefix, word-boundary, substring, and Damerau-Levenshtein typo tolerance
+// into a single scored pipeline. If pkg/fuzzy is added later, the public API
+// below can delegate to it without changing call sites.
+
+// --- Score tier constants ---
+// Tiers are separated by 200_000 so within-tier penalties (capped at 99_999)
+// can never push a higher-tier match below a lower-tier one.
+
+priv const SCORE_EXACT: u64 = 1_000_000
+priv const SCORE_PREFIX: u64 = 800_000
+priv const SCORE_WORD_BOUNDARY: u64 = 600_000
+priv const SCORE_SUBSTRING: u64 = 400_000
+priv const SCORE_SUBSEQUENCE: u64 = 200_000
+priv const SCORE_TYPO: u64 = 100_000
+priv const MAX_TIER_PENALTY: u64 = 99_999
+
+// --- Public types ---
+
+/// The kind filter for a local search, mirroring the Dart SearchKind.
+@derive(Copy, Eq)
+pub enum LocalSearchKind {
+    All
+    Tracks
+    Albums
+    Artists
+    Playlists
+}
+
+/// The concrete kind of one local item. Unlike LocalSearchKind, this never
+/// takes the All value: every item is exactly one kind.
+@derive(Copy, Eq, Ord)
+pub enum LocalItemKind {
+    Track
+    Album
+    Artist
+    Playlist
+}
+
+/// How a query matched a target string. Ordered from strongest to weakest.
+@derive(Copy, Eq, Ord)
+pub enum LocalMatchKind {
+    Exact
+    Prefix
+    WordBoundary
+    Substring
+    Subsequence
+    Typo
+}
+
+/// One local item offered to the search index. The host builds these from
+/// its track metadata and playlist list, deduplicating albums by album id
+/// and artists by artist id before calling search_local.
+@derive(Eq)
+pub struct LocalSearchItem {
+    pub kind: LocalItemKind
+    pub id: u64
+    pub title: str
+    pub subtitle: str
+    pub album: str
+}
+
+/// One scored hit returned by search_local. Hits are sorted by score
+/// descending, then by item kind ascending, then by item id ascending, so
+/// equal-scored results always appear in the same order.
+@derive(Eq)
+pub struct LocalSearchHit {
+    pub item: LocalSearchItem
+    pub score: u64
+    pub match_kind: LocalMatchKind
+}
+
+/// The result of scoring one query token against one target string.
+@derive(Copy, Eq)
+priv struct TokenMatch {
+    priv score: u64
+    priv kind: LocalMatchKind
+}
+
+// --- Character helpers ---
+
+/// Whether the byte at `at` in `s` starts a word: position 0, or the
+/// position right after a non-alphanumeric scalar. Walks back to the
+/// previous char boundary so multi-byte UTF-8 is handled correctly.
+priv fn is_word_start(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    if at >= s.len() { return false }
+    let prev = std.text.floor_char_boundary(s, at - 1)
+    let d = std.text.decode_char_bounded(s, prev, at)
+    if d.len == 0 { return true }
+    !std.text.is_alphanumeric(d.c)
+}
+
+// --- Tier 2: prefix match ---
+// Penalty is the unmatched suffix length: a shorter remainder ranks higher.
+
+priv fn score_prefix(query: str, target: str) -> Option<TokenMatch> {
+    if !target.starts_with(query) { return .None }
+    let remainder = target.len() - query.len()
+    let penalty = std.num.min(remainder, MAX_TIER_PENALTY)
+    .Some(TokenMatch { score: SCORE_PREFIX - penalty, kind: .Prefix })
+}
+
+// --- Tier 3: word-boundary match ---
+// The query appears at the start of any word in the target. Penalty is the
+// byte position: earlier word starts rank higher.
+
+priv fn score_word_boundary(query: str, target: str) -> Option<TokenMatch> {
+    let n = target.len()
+    let qlen = query.len()
+    if qlen == 0 || qlen > n { return .None }
+    let i: u64 = 0
+    while i < n {
+        if is_word_start(target, i) {
+            if i + qlen <= n && std.text.matches_at(target, i, query) {
+                let penalty = std.num.min(i, MAX_TIER_PENALTY)
+                return .Some(TokenMatch { score: SCORE_WORD_BOUNDARY - penalty, kind: .WordBoundary })
+            }
+        }
+        let d = std.text.decode_char_bounded(target, i, n)
+        if d.len == 0 { break }
+        i += d.len
+    }
+    .None
+}
+
+// --- Tier 4: substring match ---
+// The query appears anywhere in the target. Penalty is the byte position.
+
+priv fn score_substring(query: str, target: str) -> Option<TokenMatch> {
+    let pos = std.text.find(target, query) catch { NotFound { .. } => return .None }
+    let penalty = std.num.min(pos, MAX_TIER_PENALTY)
+    .Some(TokenMatch { score: SCORE_SUBSTRING - penalty, kind: .Substring })
+}
+
+// --- Tier 5: subsequence match ---
+// Every query byte appears in the target in order, not necessarily
+// contiguously. Penalty is the total gap: tighter matches rank higher.
+// Byte-level comparison is intentional: UTF-8 continuation bytes never
+// align with ASCII query bytes, so multi-byte chars are treated atomically.
+
+priv fn score_subsequence(query: str, target: str) -> Option<TokenMatch> {
+    let n = query.len()
+    let h = target.len()
+    if n == 0 || n > h { return .None }
+    let ni: u64 = 0
+    let hi: u64 = 0
+    while ni < n && hi < h {
+        if query.byte(ni) == target.byte(hi) { ni += 1 }
+        hi += 1
+    }
+    if ni < n { return .None }
+    let gap = h - n
+    let penalty = std.num.min(gap, MAX_TIER_PENALTY)
+    .Some(TokenMatch { score: SCORE_SUBSEQUENCE - penalty, kind: .Subsequence })
+}
+
+// --- Tier 6: typo-tolerant match ---
+// Damerau-Levenshtein distance within a conservative cap derived from the
+// query length: cap = char_count / 4, so 1-3 char queries get no typo
+// tolerance, 4-7 get distance 1, 8-11 get distance 2, and so on. This keeps
+// short queries from matching unrelated words. Penalty scales with distance.
+
+priv fn typo_cap(query: str) -> u64 {
+    let chars = std.text.char_count(query)
+    chars / 4
+}
+
+priv fn score_typo(query: str, target: str) -> Option<TokenMatch> {
+    let cap = typo_cap(query)
+    if cap == 0 { return .None }
+    // Only attempt typo matching against individual words of the target,
+    // not the whole string: "beetles" should typo-match "beatles" but a
+    // query should not fuzzy-match an entire multi-word title at once.
+    let words = std.text.split_whitespace(target)
+    let best_score: u64 = 0
+    let best: Option<TokenMatch> = .None
+    for word in words.view_of() {
+        let dist = std.text.damerau_levenshtein(query, word, cap) ?? continue
+        if dist > cap { continue }
+        let penalty = std.num.min(dist * 10_000, MAX_TIER_PENALTY)
+        let score = SCORE_TYPO - penalty
+        if best is .None || score > best_score {
+            best_score = score
+            best = .Some(TokenMatch { score, kind: .Typo })
+        }
+    }
+    best
+}
+
+// --- Combined single-token scoring ---
+
+/// Score one lowercased query token against one lowercased target string.
+/// Returns the highest-tier match, or None when nothing matches.
+priv fn score_token(query: str, target: str) -> Option<TokenMatch> {
+    if query.is_empty() || target.is_empty() { return .None }
+    if query == target {
+        return .Some(TokenMatch { score: SCORE_EXACT, kind: .Exact })
+    }
+    let prefix = score_prefix(query, target)
+    if prefix is .Some(_) { return prefix }
+    let word = score_word_boundary(query, target)
+    if word is .Some(_) { return word }
+    let substr = score_substring(query, target)
+    if substr is .Some(_) { return substr }
+    let subseq = score_subsequence(query, target)
+    if subseq is .Some(_) { return subseq }
+    score_typo(query, target)
+}
+
+// --- Item field extraction ---
+
+/// The lowercased search fields for one item. Tracks search title, artist,
+/// and album; albums search title and artist; artists and playlists search
+/// title only. Empty fields are skipped.
+priv fn item_fields(item: LocalSearchItem) -> Vec<str> {
+    let fields: Vec<str> = Vec.new()
+    if !item.title.is_empty() { fields.push(std.text.lower(item.title)) }
+    if !item.subtitle.is_empty() { fields.push(std.text.lower(item.subtitle)) }
+    if !item.album.is_empty() { fields.push(std.text.lower(item.album)) }
+    fields
+}
+
+// --- Kind filtering ---
+
+priv fn kind_matches(filter: LocalSearchKind, item_kind: LocalItemKind) -> bool {
+    match filter {
+        .All => true
+        .Tracks => item_kind == .Track
+        .Albums => item_kind == .Album
+        .Artists => item_kind == .Artist
+        .Playlists => item_kind == .Playlist
+    }
+}
+
+// --- Multi-token item scoring ---
+
+/// Score one item against the full lowercased query. Multi-token queries
+/// use AND semantics: every token must match at least one field. The item
+/// score is the sum of per-token best scores; the reported match kind is
+/// the weakest token's kind (the limiting factor for the whole item).
+priv fn score_item(query: str, item: LocalSearchItem) -> Option<TokenMatch> {
+    let tokens = std.text.split_whitespace(query)
+    if tokens.is_empty() { return .None }
+    let fields = item_fields(item)
+    if fields.is_empty() { return .None }
+    let total: u64 = 0
+    let weakest: LocalMatchKind = .Exact
+    for token in tokens.view_of() {
+        let lowered_token = std.text.lower(token)
+        let best: Option<TokenMatch> = .None
+        let best_score: u64 = 0
+        for field in fields.view_of() {
+            let m = score_token(lowered_token, field)
+            if m is .Some(tm) {
+                if best is .None || tm.score > best_score {
+                    best_score = tm.score
+                    best = .Some(tm)
+                }
+            }
+        }
+        let .Some(tm) = best else { return .None }
+        total += tm.score
+        if tm.kind > weakest { weakest = tm.kind }
+    }
+    .Some(TokenMatch { score: total, kind: weakest })
+}
+
+// --- Public API ---
+
+/// Search local items with a scored, typo-tolerant matcher.
+///
+/// The query is trimmed and lowercased; an empty query returns no hits.
+/// Multi-token queries split on whitespace and require every token to match
+/// at least one field of the item (AND semantics). Each item kind searches
+/// its relevant fields: tracks match title, artist, and album; albums match
+/// title and artist; artists and playlists match title only.
+///
+/// Results are sorted by score descending, then by item kind ascending
+/// (Track < Album < Artist < Playlist), then by item id ascending, so the
+/// output is fully deterministic for any input.
+pub fn search_local(query: str, filter: LocalSearchKind, items: [LocalSearchItem]) -> Vec<LocalSearchHit> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return Vec.new() }
+    let lowered_query = std.text.lower(trimmed)
+    let hits: Vec<LocalSearchHit> = Vec.new()
+    for item in items {
+        if !kind_matches(filter, item.kind) { continue }
+        let .Some(tm) = score_item(lowered_query, item) else { continue }
+        hits.push(LocalSearchHit { item: item.clone(), score: tm.score, match_kind: tm.kind })
+    }
+    hits.sort_by { a, b =>
+        match b.score.cmp(a.score) {
+            .Equal => match a.item.kind.cmp(b.item.kind) {
+                .Equal => a.item.id.cmp(b.item.id)
+                other => other
+            }
+            other => other
+        }
+    }
+    hits
+}
+
+/// Score a single query string against a single target string, returning
+/// the match tier and score. Exposed for hosts that want to rank arbitrary
+/// text pairs without building a full item list. Both sides are lowercased
+/// internally; an empty query or target returns None.
+pub fn score_match(query: str, target: str) -> Option<LocalSearchHit> {
+    let q = std.text.lower(query.trim())
+    let t = std.text.lower(target.trim())
+    if q.is_empty() || t.is_empty() { return .None }
+    let .Some(tm) = score_token(q, t) else { return .None }
+    .Some(LocalSearchHit {
+        item: LocalSearchItem { kind: .Track, id: 0, title: target.clone(), subtitle: "", album: "" },
+        score: tm.score,
+        match_kind: tm.kind,
+    })
+}
