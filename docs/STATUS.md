@@ -122,6 +122,6 @@ The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-maco
 
 1. Connect decoder callbacks to real-time playback controls, audible/visible output and platform interruptions, and verify user-selected file permission revocation and relink on platform adapters. D06 still needs cancellation during pure Wasm computation and wall-clock deadlines without HTTP (both tracked in the sibling runtime). Keep the trust code, contract and kernel in the sibling.
 2. Keep the [journey table](migration/parity.md) current. Provider execution, real media and grant verification belong to M5. Sync transport remains open under D22.
-3. Keep the rendering and web probes frozen until M7.
+3. Keep the rendering and web probes frozen. Flutter remains the product UI. M7 and M8 are on hold indefinitely ([D63](DECISIONS.md#d63)).
 
 Use [verification commands](../CONTRIBUTING.md#find-the-relevant-test) and update this handoff when evidence changes.

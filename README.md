@@ -1,12 +1,12 @@
 # Vehicoule
 
-Vehicoule is a streaming-first app for music, video and books, built in [Blood](https://github.com/anomalyco/blood) for Android and desktop.
+Vehicoule is a streaming-first app for music, video and books, with a [Blood](https://github.com/anomalyco/blood) core and a Flutter interface for Android and desktop.
 
 One library should follow you across providers and devices. Save a track once, stream it from an available source or play your own copy. Keep your playlists and progress when a source changes. Local files and offline downloads are optional.
 
 **[Core-first roadmap](docs/ROADMAP.md) · [Current status](docs/STATUS.md) · [Product goals](docs/VISION.md)**
 
-The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. The macOS and Android [rendering experiments](docs/archive/PLAN.md#m2-qualification) are frozen. There is no installable app yet. Cross-device sync is planned. Web support is experimental.
+The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. The macOS and Android [rendering experiments](docs/archive/PLAN.md#m2-qualification) are frozen. The Flutter client lives in the sibling `vehicoule` repository under `apps/flutter`. Cross-device sync is planned. Web support is experimental.
 
 ## Development
 

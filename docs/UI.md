@@ -1,4 +1,4 @@
-> Deferred to M7–M8. Keep as design research. The Library prototype was rejected. See the [roadmap](ROADMAP.md).
+> Blood UI research is on hold indefinitely ([D63](DECISIONS.md#d63)). Flutter remains the product UI. Keep as design research. The Library prototype was rejected. See the [roadmap](ROADMAP.md).
 
 # User interface
 

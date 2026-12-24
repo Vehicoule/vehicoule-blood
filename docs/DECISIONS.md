@@ -9,7 +9,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D01 | Support music, video and books on Android and desktop. | Each medium needs its own navigation and progress while sharing a library. |
 | D02 | Pin Blood 0.0.22, its standard store, packages, host sources and project skill together. | Pre-alpha APIs change. Test upgrades in isolation. Use a commit pin for a verified blocker. |
 | D03 | Use a Blood CLI with a POSIX launcher, native SDKs and optional Nix tooling. | The native macOS UI test needs Xcode because Blood rejects a header symlink in the Nix SDK. |
-| D04 | Write the core and UI in Blood. Keep OS integrations behind narrow adapters. | Changing a library feature should not require new platform bindings. |
+| D04 | Write the core in Blood. [D63](#d63) supersedes the original plan for a Blood UI. Keep OS integrations behind narrow adapters. | Changing a library feature should not require new platform bindings. |
 | D08 | Share one [agent guide](../AGENTS.md) and one [Blood skill](../.agents/skills/blood/SKILL.md). | All clients should see the same instructions. Keep the [upstream examples and license](../.agents/skills/blood/) together. |
 | D09 | Exclude Claude models under the [contribution policy](../CONTRIBUTING.md#model-policy). | The same client can route tasks to different models. |
 | D10 | Prioritize streaming while supporting local files and optional downloads. | A user can start immediately and keep a library across source changes. |
@@ -26,7 +26,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D24 | Scope queue identities to a session and keep original order during shuffle. | Unshuffling restores the user’s order with membership edits preserved. Delayed actions cannot target a new duplicate. |
 | D25 | Restore persisted sessions paused with a fresh host session ID. | Keep progress and occurrence serials without accepting callbacks from the previous process. |
 | D26 | Complete the headless domain across all media before product UI work. Version the public contract and allow internal fixes. | The Rust and Dart reference has gaps. Require scenario evidence before adopting behavior. |
-| D27 | Use the existing Flutter shell as the first integration client, subject to an early bridge trial. | Exercise real workflows without building two new interfaces. |
+| D27 | Use Flutter for the first integration trial. See [D63](#d63) for the ongoing client choice. | Exercise real workflows without building two new interfaces. |
 | D28 | Retain Wasm as the provider artifact format. Keep the contract, kernel and trust implementation in the plugin repository. | Existing guests, signed releases and offline fixtures can be reused. Runtime selection remains open under D06. |
 | D29 | Qualify a small Blood component catalogue before assembling new screens. Freeze current rendering and web probes as diagnostics. | The rejected Library layout demonstrated input and state sharing only. |
 | D30 | Unsave removes only saved membership. Keep favorites, playlist entries, progress, playback and device copies intact. | Users can save and favorite independently. The legacy cascading delete would lose unrelated state. |
@@ -62,6 +62,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | D60 | Keep language, theme, region and disabled providers device-local. Defaults for the headless adapter are English, system theme and world region. | Local opt-outs can restrict host permissions. A preference cannot grant access. Revisit locale selection during Flutter integration. |
 | D61 | Use [API v1 fixtures](core/api-v1.md) for Flutter compatibility. Encode u64 as canonical decimal strings and cap these control messages at 4096 bytes. | Preserve precision in Dart JSON. Guard request order per host session and recover via attachment snapshots. The M4 native transport must preserve these semantics. |
 | D62 | Persist explicit provider and media bindings in checkpoint v5. Keep the registry and its bounded codec in core. | Link order and opaque IDs survive together. Legacy stream numbers cannot identify a plugin by themselves. The host must reacquire grants independently. |
+| <a id="d63"></a>D63 | Keep Flutter as the product UI and Blood as the application core. Suspend M7 and M8 indefinitely. D19 remains a design reference for frozen experiments. | A second client would require rebuilding and maintaining navigation, accessibility, animations and platform integration. Invest in the existing client and verify its end-to-end behavior first. |
 
 ## Under evaluation
 

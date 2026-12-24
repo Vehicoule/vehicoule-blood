@@ -8,9 +8,9 @@ The [workspace](../workspace.blood) keeps core and app free of host capabilities
 
 Call typed methods and use the returned `Change` to choose what to refresh. Track metadata changes identify the recording. A favorite change identifies the item shared by search results, playlist rows and the mini-player. Use the active entry to distinguish duplicate queue slots. Saving adds an item to the saved list. Unsave emits Unsaved only when it removes membership. It preserves all other state. A position change identifies only the active load. Repeated values and stale callbacks return `None`. A newly attached view reads current state directly.
 
-### Planned clients
+### Flutter client
 
-The temporary Flutter shell and the eventual Blood UI must call the same application operations. Keep transport handles, allocation, event delivery and cancellation in the bridge. Neither Dart nor the provider host owns a second library or queue. Test the bridge before committing to an ABI.
+Flutter owns presentation, gestures and animations. It calls the Blood application for domain operations ([D63](DECISIONS.md#d63)). Keep transport handles, allocation, event delivery and cancellation in the bridge. Neither Dart nor the provider host owns a second library or queue. Test the bridge before committing to an ABI.
 
 ## Library
 
