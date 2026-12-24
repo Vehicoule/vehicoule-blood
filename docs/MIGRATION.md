@@ -27,7 +27,7 @@ Keep platform operations in adapters. The old Pigeon and UniFFI bridges solved c
 
 ## Storage experiment for D20
 
-Blood 0.0.20 lists `bsqlite.Database.open_rw`, `exec_params`, `query_params` and `transaction_immediate` in the shipped package signatures. They require filesystem access. Keep the experiment in an adapter outside core and app. See the [verified scenarios and limitations](../probes/storage/README.md). Compatibility with the reference database remains untested.
+Blood 0.0.21 lists `bsqlite.Database.open_rw`, `exec_params`, `query_params` and `transaction_immediate` in the shipped package signatures. They require filesystem access. Keep the experiment in an adapter outside core and app. See the [verified scenarios and limitations](../probes/storage/README.md). Compatibility with the reference database remains untested.
 
 1. In a fresh temporary directory, process A creates a versioned database. Save one favorite, two playlist occurrences and two queue entries for the same recording. Select the second queue entry at 4,000 ms. Save a video position and a reading passage in the same checkpoint. Commit, close and exit.
 2. Process B opens the same file with no shared memory or playback backend. Verify entry identities, order, selected occurrence, positions and paused state. Append a duplicate and ensure its key is fresh. Resolve availability against an empty device catalog. The saved item must still exist.

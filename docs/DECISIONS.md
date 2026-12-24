@@ -7,7 +7,7 @@ Recorded 2026-12-23. [Milestones](ROADMAP.md#milestones) track delivery. When a 
 | ID | Decision | Reason |
 | --- | --- | --- |
 | D01 | Support music, video and books on Android and desktop. | Each medium needs its own navigation and progress while sharing a library. |
-| D02 | Pin Blood 0.0.20, its standard store, packages, host sources and project skill together. | Pre-alpha APIs change. Test upgrades in isolation. Use a commit pin for a verified blocker. |
+| D02 | Pin Blood 0.0.21, its standard store, packages, host sources and project skill together. | Pre-alpha APIs change. Test upgrades in isolation. Use a commit pin for a verified blocker. |
 | D03 | Use a Blood CLI with a POSIX launcher, native SDKs and optional Nix tooling. | The native macOS UI test needs Xcode because Blood rejects a header symlink in the Nix SDK. |
 | D04 | Write the core and UI in Blood. Keep OS integrations behind narrow adapters. | Changing a library feature should not require new platform bindings. |
 | D08 | Share one [agent guide](../AGENTS.md) and one [Blood skill](../.agents/skills/blood/SKILL.md). | All clients should see the same instructions. Keep the [upstream examples and license](../.agents/skills/blood/) together. |

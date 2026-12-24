@@ -4,7 +4,7 @@
 
 ## Toolchain
 
-Blood 0.0.20 (pinned in `workspace.blood`; Blood 0.0.21 is also available upstream) passed 558 core and application tests (`253` in `app`, `305` in `core`). The project skill, Nix archive, standalone manifests and package locks follow 0.0.20. The application reads and writes checkpoint v5. Earlier milestone measurements retain their original compiler version.
+Blood 0.0.21 (pinned in `workspace.blood`) passed 558 core and application tests (`253` in `app`, `305` in `core`). The project skill, Nix archive, standalone manifests and package locks follow 0.0.21. The application reads and writes checkpoint v5. Earlier milestone measurements retain their original compiler version.
 
 ## Working baseline
 

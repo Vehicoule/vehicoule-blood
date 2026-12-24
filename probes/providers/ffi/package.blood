@@ -1,6 +1,6 @@
 Package {
     name: "ffiprobe"
-    toolchain: "0.0.20"
+    toolchain: "0.0.21"
     entry: "ffiprobe.main"
     ffi: .Some { value: Ffi {
         symbols: ["probe_echo"]

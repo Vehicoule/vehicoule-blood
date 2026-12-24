@@ -74,7 +74,7 @@ Use the [pinned plugin contract and conformance suite](https://github.com/Vehico
 
 Create the provider catalogue with `Catalog.for_host()`. Supply the verified effective permissions with `configure`, admit resolved streams with `link_stream` and recheck at resolution. `Catalog.new()` supports pre-authorized local fixtures. Use `plan_lyrics` and `authorize_lyrics` immediately before dispatching each fetch, including fallbacks.
 
-Only contact enabled providers. The host verifies signatures, prevents rollback, enforces revocation and checks each request and redirect. Players receive opaque, revocable handles. Media bytes, downloads and artwork stay in the host. Use established TLS and signature libraries in production. [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) marks its implementations as unaudited.
+Only contact enabled providers. The host verifies signatures, prevents rollback, enforces revocation and checks each request and redirect. Players receive opaque, revocable handles. Media bytes, downloads and artwork stay in the host. Use established TLS and signature libraries in production. [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) marks its implementations as unaudited.
 
 For Wasm, validate imports and resource limits before execution. Enforce memory, fuel and time budgets. The [import probe](../probes/wasm/check.mjs) checks a single Extism callback. Full conformance requires the real host, including malformed output, cancellation and timeout cases.
 

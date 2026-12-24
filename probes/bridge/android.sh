@@ -1,10 +1,10 @@
 #!/bin/sh
 # Cross-builds the Blood bridge cdylib for Android (arm64, API 28+) with the
-# pinned Blood 0.0.20 toolchain and a pinned local NDK, then checks the
+# pinned Blood 0.0.21 toolchain and a pinned local NDK, then checks the
 # exported ABI of the result. No device or emulator is involved; the .so is
 # inspected on the host only. Temp files are cleaned up.
 #
-# Blood 0.0.20 accepts exactly one Android target: aarch64-linux-android
+# Blood 0.0.21 accepts exactly one Android target: aarch64-linux-android
 # (aliases android-arm64, aarch64-unknown-linux-android28), fixed at API 28.
 # staticlib is not supported for Android, and 32-bit arm targets are refused.
 # The NDK clang must be r28 or newer: r27 rejects Blood's LLVM IR
