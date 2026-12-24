@@ -4,6 +4,12 @@
 # exported ABI of the result. No device or emulator is involved; the .so is
 # inspected on the host only. Temp files are cleaned up.
 #
+# Production SDK builds (sdk/build.sh) set VCA_PRODUCTION=1 in the environment
+# to compile the diagnostic test hooks vca_set_gate/vca_pending out of the
+# owner library; the post-build symbol check below then requires them to be
+# absent. Probe and Flutter acceptance builds keep the default, which exports
+# and requires them.
+#
 # Blood 0.0.22 accepts exactly one Android target: aarch64-linux-android
 # (aliases android-arm64, aarch64-unknown-linux-android28), fixed at API 28.
 # staticlib is not supported for Android, and 32-bit arm targets are refused.
@@ -84,16 +90,43 @@ done
 
 # Link the native owner thread against the exact generated header and
 # Android soname. No macOS loader paths may enter the staged dependency.
+# VCA_PRODUCTION=1 (set by sdk/build.sh) compiles the diagnostic test hooks
+# out of the owner library; the flag word-splits intentionally and stays
+# empty for probe and acceptance builds.
 owner="$out/libvehicoule_owner.so"
+vca_production_flag=
+if [ "${VCA_PRODUCTION:-0}" = "1" ]; then
+    vca_production_flag=-DVCA_PRODUCTION=1
+fi
 "$ndk_bin/aarch64-linux-android28-clang" -shared -fPIC -std=c11 \
-    -Wall -Wextra -Wpedantic -Werror -I"$out" async.c "$out/libvehicoule_blood.so" \
+    -Wall -Wextra -Wpedantic -Werror $vca_production_flag -I"$out" async.c "$out/libvehicoule_blood.so" \
     -Wl,-z,defs,-soname,libvehicoule_owner.so -o "$owner"
 "$readelf_bin" -d "$owner" > "$out/owner.txt"
 grep -Fq 'Shared library: [libvehicoule_blood.so]' "$out/owner.txt"
 "$nm_bin" -D --defined-only "$owner" > "$out/owner-symbols.txt"
+# The required list covers every symbol the Dart WireOwner looks up
+# (probes/bridge/owner.dart and the Flutter app's blood_owner.dart).
 for sym in vca_start vca_favorite vca_stop vca_wire_start vca_shell_start vca_persistent_start vca_app_start vca_wire_send vca_wire_replace_load vca_wire_set_region vca_wire_set_provider_disabled vca_wire_device_check vca_wire_set_saved vca_release; do
     grep -q " T $sym$" "$out/owner-symbols.txt"
 done
+# Diagnostic hooks vca_set_gate/vca_pending stay exported for the probe and
+# Flutter acceptance suites by default; production builds (VCA_PRODUCTION=1)
+# compile them out and must not export them.
+if [ "${VCA_PRODUCTION:-0}" = "1" ]; then
+    for sym in vca_set_gate vca_pending; do
+        if grep -q " T $sym$" "$out/owner-symbols.txt"; then
+            echo "error: production owner library exports diagnostic $sym" >&2
+            exit 1
+        fi
+    done
+else
+    for sym in vca_set_gate vca_pending; do
+        grep -q " T $sym$" "$out/owner-symbols.txt" || {
+            echo "error: probe owner library lost diagnostic hook $sym" >&2
+            exit 1
+        }
+    done
+fi
 for lib in "$out/libvehicoule_blood.so" "$owner"; do
     "$readelf_bin" -lW "$lib" > "$out/loads.txt"
     awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }' "$out/loads.txt"

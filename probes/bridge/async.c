@@ -456,6 +456,14 @@ int32_t vca_stop(void) {
   return VCA_OK;
 }
 
+// Diagnostic test hooks. Exported by default so the probe suites
+// (async.dart, owner_test.dart, lifecycle_test.dart) and the Flutter
+// acceptance runner (flutter/acceptance.dart.in) can park and inspect the
+// owner queue. Production SDK builds (sdk/build.sh) define VCA_PRODUCTION to
+// compile them out: no production client looks these symbols up. WireOwner
+// (owner.dart) and the Flutter app's blood_owner.dart use only the start,
+// send, replace_load, set_*, device_check, stop and release entry points.
+#ifndef VCA_PRODUCTION
 int32_t vca_pending(void) {
   pthread_mutex_lock(&g.lock);
   const int32_t depth = g.depth;
@@ -469,6 +477,7 @@ void vca_set_gate(bool closed) {
   pthread_cond_broadcast(&g.cond);
   pthread_mutex_unlock(&g.lock);
 }
+#endif
 
 uint64_t vca_thread_self(void) { return vca_tid(); }
 

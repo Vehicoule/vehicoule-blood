@@ -6,6 +6,10 @@
 #
 # Usage:
 #   sh sdk/build.sh [all|macos|android|providers-macos|providers-android]
+#
+# The bridge owner libraries are built with VCA_PRODUCTION=1 so the
+# diagnostic test hooks vca_set_gate/vca_pending (probes/bridge/async.c) are
+# not exported; each platform re-checks the owner symbol set after building.
 set -eu
 
 fail() {
@@ -27,14 +31,9 @@ repo=$(cd "$sdk_dir/.." && pwd)
 dist_macos="$sdk_dir/dist/macos"
 dist_android="$sdk_dir/dist/android-arm64"
 
-if ! command -v dart >/dev/null 2>&1; then
-    for candidate in "$HOME/.local/flutter/bin" "/Users/btw/.local/flutter/bin"; do
-        if [ -x "$candidate/dart" ]; then
-            PATH="$candidate:$PATH"
-            export PATH
-            break
-        fi
-    done
+if ! command -v dart >/dev/null 2>&1 && [ -x "$HOME/.local/flutter/bin/dart" ]; then
+    PATH="$HOME/.local/flutter/bin:$PATH"
+    export PATH
 fi
 
 VCP_LIVE=${VCP_LIVE:-0}
@@ -106,7 +105,7 @@ run_provider_dart_test() {
 
 build_bridge_macos() {
     [ "$(uname -s)" = Darwin ] || fail "macos bridge build requires macOS"
-    for tool in blood cc install_name_tool; do
+    for tool in blood cc install_name_tool nm; do
         command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
     done
 
@@ -122,6 +121,7 @@ build_bridge_macos() {
         install_name_tool -id "@loader_path/libvehicoule_blood.dylib" \
             "$dist_macos/libvehicoule_blood.dylib"
         cc -dynamiclib -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            -DVCA_PRODUCTION=1 \
             -I"$tmp" "$repo/probes/bridge/async.c" \
             "$dist_macos/libvehicoule_blood.dylib" \
             -o "$dist_macos/libvehicoule_owner.dylib" \
@@ -129,6 +129,19 @@ build_bridge_macos() {
         install_name_tool -id "@loader_path/libvehicoule_owner.dylib" \
             "$dist_macos/libvehicoule_owner.dylib"
     )
+    # Post-build check: the production owner must not export the diagnostic
+    # test hooks and must keep every symbol the Dart WireOwner looks up
+    # (probes/bridge/owner.dart and the Flutter app's blood_owner.dart).
+    owner_syms=$(nm -gU "$dist_macos/libvehicoule_owner.dylib")
+    for sym in vca_set_gate vca_pending; do
+        if printf '%s\n' "$owner_syms" | grep -Eq "[[:space:]]T[[:space:]]_?${sym}\$"; then
+            fail "production owner exports diagnostic $sym"
+        fi
+    done
+    for sym in vca_wire_start vca_shell_start vca_persistent_start vca_app_start vca_wire_send vca_wire_replace_load vca_wire_set_region vca_wire_set_provider_disabled vca_wire_device_check vca_wire_set_saved vca_stop vca_release; do
+        printf '%s\n' "$owner_syms" | grep -Eq "[[:space:]]T[[:space:]]_?${sym}\$" ||
+            fail "$sym is not exported by $dist_macos/libvehicoule_owner.dylib"
+    done
     echo "ok: built $dist_macos/libvehicoule_blood.dylib and $dist_macos/libvehicoule_owner.dylib"
 }
 
@@ -143,7 +156,10 @@ build_bridge_android() {
     tmp=$(mktemp -d)
     (
         trap 'rm -rf "$tmp"' EXIT
-        sh "$repo/probes/bridge/android.sh" "$tmp/jniLibs"
+        # VCA_PRODUCTION=1 compiles the diagnostic test hooks (vca_set_gate,
+        # vca_pending) out of the owner library; probes/bridge/android.sh
+        # post-build checks the exported symbol set of the staged .so.
+        VCA_PRODUCTION=1 sh "$repo/probes/bridge/android.sh" "$tmp/jniLibs"
         cp "$tmp/jniLibs/arm64-v8a/libvehicoule_blood.so" "$dist_android/libvehicoule_blood.so"
         cp "$tmp/jniLibs/arm64-v8a/libvehicoule_owner.so" "$dist_android/libvehicoule_owner.so"
     )

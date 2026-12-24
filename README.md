@@ -6,7 +6,7 @@ One library should follow you across providers and devices. Save a track once, s
 
 **[Core-first roadmap](docs/ROADMAP.md) · [Current status](docs/STATUS.md) · [Product goals](docs/VISION.md)**
 
-The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. The macOS and Android [rendering experiments](docs/archive/PLAN.md#m2-qualification) are frozen. The Flutter client lives in the sibling `vehicoule` repository under `apps/flutter`. Cross-device sync is planned. Web support is experimental.
+The [Blood core](core/) supports editable queues and reversible shuffle. The [storage adapter](storage/checkpoint.blood) restores library and session checkpoints on macOS. The macOS and Android [rendering experiments](docs/archive/PLAN.md#m2-qualification) are frozen. The [Flutter client](docs/core/flutter-build.md) lives in the sibling `vehicoule` repository under `apps/flutter`. Cross-device sync is planned. Web support is experimental.
 
 ## Development
 
