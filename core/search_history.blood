@@ -1,0 +1,119 @@
+namespace vehicoule
+
+/// Maximum number of retained search queries.
+pub const MAX_SEARCH_HISTORY: u64 = 20
+
+/// Maximum byte length of a single recorded query; longer input is ignored.
+pub const MAX_SEARCH_QUERY_BYTES: u64 = 512
+
+/// One retained search query.
+@derive(Eq)
+pub struct SearchHistoryEntry {
+    pub query: str
+}
+
+/// Bounded MRU-first search history with case-insensitive dedupe.
+/// Pure state: no I/O, no clock, independent of other domain state.
+pub struct SearchHistory {
+    priv queries: Vec<str>
+}
+
+pub struct InvalidSearchHistory {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SearchHistoryData {
+    version: u64
+    queries: Vec<str>
+}
+
+pub fn SearchHistory.new() -> SearchHistory {
+    SearchHistory { queries: Vec.new() }
+}
+
+/// Record a query at the front. Trims whitespace; ignores blank or overlong
+/// input. Case-insensitive dedupe: a re-searched query moves to front with
+/// its newest casing. Evicts the least recent entry beyond the bound.
+/// Returns false when the input was ignored.
+pub fn SearchHistory.record(mut h: SearchHistory, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES { return false }
+    let old = std.mem.take(mut h.queries)
+    let next: Vec<str> = []
+    next.push(trimmed.clone())
+    for q in old.view_of() {
+        if next.len() >= MAX_SEARCH_HISTORY { break }
+        if !std.text.eq_ignore_ascii_case(q, trimmed) { next.push(q.clone()) }
+    }
+    h.queries = move next
+    true
+}
+
+/// Remove every entry matching `query` case-insensitively after trimming.
+/// Returns false when no entry matched.
+pub fn SearchHistory.remove(mut h: SearchHistory, query: str) -> bool {
+    let trimmed = query.trim()
+    let old = std.mem.take(mut h.queries)
+    let next: Vec<str> = []
+    let removed: bool = false
+    for q in old.view_of() {
+        if std.text.eq_ignore_ascii_case(q, trimmed) { removed = true } else { next.push(q.clone()) }
+    }
+    h.queries = move next
+    removed
+}
+
+/// Drop every entry. Returns false when the history was already empty.
+pub fn SearchHistory.clear(mut h: SearchHistory) -> bool {
+    if h.queries.is_empty() { return false }
+    h.queries.clear()
+    true
+}
+
+/// Entries from most to least recent.
+pub fn SearchHistory.entries(h: SearchHistory) -> Vec<SearchHistoryEntry> {
+    let out: Vec<SearchHistoryEntry> = Vec.with_capacity(h.queries.len())
+    for q in h.queries.view_of() {
+        out.push(SearchHistoryEntry { query: q.clone() })
+    }
+    move out
+}
+
+pub fn SearchHistory.len(h: SearchHistory) -> u64 { h.queries.len() }
+
+pub fn SearchHistory.is_empty(h: SearchHistory) -> bool { h.queries.is_empty() }
+
+/// Serialize version 1 as a JSON object with the MRU-first query list.
+pub fn SearchHistory.encode(h: SearchHistory) -> str {
+    let queries: Vec<str> = []
+    for q in h.queries.view_of() { queries.push(q.clone()) }
+    std.json.encode(SearchHistoryData { version: 1, queries: move queries })
+}
+
+/// Restore strict version 1 data. Rejects malformed JSON, unknown or missing
+/// fields, unsupported versions, blank or overlong queries, case-insensitive
+/// duplicates and lists beyond the retention bound.
+pub fn SearchHistory.decode(data: str) -> SearchHistory fails { InvalidSearchHistory } {
+    if data.len() > MAX_SEARCH_HISTORY * (MAX_SEARCH_QUERY_BYTES + 8) + 256 { fail InvalidSearchHistory {} }
+    let saved: SearchHistoryData = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidSearchHistory {} }
+    if saved.version != 1 { fail InvalidSearchHistory {} }
+    if saved.queries.len() > MAX_SEARCH_HISTORY { fail InvalidSearchHistory {} }
+
+    let trimmed_queries: Vec<str> = Vec.with_capacity(saved.queries.len())
+    for q in saved.queries.view_of() {
+        let t = q.trim()
+        if t.is_empty() || t.len() > MAX_SEARCH_QUERY_BYTES { fail InvalidSearchHistory {} }
+        trimmed_queries.push(t)
+    }
+
+    let n = trimmed_queries.len()
+    for i in 0..n {
+        let .Some(a) = trimmed_queries.get_view(i) else { fail InvalidSearchHistory {} }
+        for j in (i + 1)..n {
+            let .Some(b) = trimmed_queries.get_view(j) else { fail InvalidSearchHistory {} }
+            if std.text.eq_ignore_ascii_case(a, b) { fail InvalidSearchHistory {} }
+        }
+    }
+
+    SearchHistory { queries: move trimmed_queries }
+}
