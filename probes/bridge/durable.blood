@@ -103,6 +103,11 @@ priv fn persist(mut checkpoint: Checkpoint, model: app.Application) -> bool need
 
 /// True for any API v1 command that may mutate persisted application state.
 priv fn is_mutating_command(text: str) -> bool {
+    // download.* ops (app/wire_downloads.blood) are session-local per D59:
+    // live jobs expire on restart and published-copy durability lives in the
+    // host catalog, so they never write the checkpoint. Classify them before
+    // the core decoder, which does not know these op names.
+    if app.wire_download_op_name(text) is .Some(_) { return false }
     let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
     match cmd.op {
         .Hello => false

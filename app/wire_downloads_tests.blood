@@ -1,0 +1,559 @@
+namespace app
+
+// Tests for the API v1 download.* ops (app/wire_downloads.blood). Covers
+// strict decode (unknown/duplicate keys, canonical u64 validation, the
+// 4096-byte bound), the envelope gates (session, request-id dedupe, ready,
+// attached client), track-only items, identity conflicts and the bound,
+// attempt fencing, revision-fenced list pages, the event pump (accepted
+// names, silent noops, no events on progress), restore/remove/retry
+// semantics, and the kind:"download" transition events with increasing seq.
+
+priv fn wd_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn wd_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn wd_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn wd_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(wd_hello(1))
+    let _ = w.dispatch(wd_attach(2))
+    w
+}
+
+priv fn wd_item(kind: str, id: u64) -> str {
+    "{\"kind\":\"${kind}\",\"id\":\"${id}\"}"
+}
+
+priv fn wd_start_args(job: u64, source_id: u64, kind: str, item_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":${wd_item(kind, item_id)},\"plugin_id\":\"7\",\"provider_id\":\"8\"}"
+}
+
+priv fn wd_ticket_args(job: u64, source_id: u64, serial: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"attempt\":{\"job\":\"${job}\",\"serial\":\"${serial}\"}}"
+}
+
+priv fn wd_retry_args(job: u64, source_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\"}"
+}
+
+priv fn wd_list_args(start: u64, limit: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\"}"
+}
+
+priv fn wd_list_rev_args(start: u64, limit: u64, revision: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\",\"revision\":\"${revision}\"}"
+}
+
+/// extra carries the optional pump fields, for example ,"bytes":"100" or
+/// ,"error":"transfer"; pass "" when the event needs none.
+priv fn wd_event_args(job: u64, source_id: u64, serial: u64, event: str, extra: str) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"attempt\":{\"job\":\"${job}\",\"serial\":\"${serial}\"},\"event\":\"${event}\"${extra}}"
+}
+
+priv fn wd_restore_args(job: u64, source_id: u64, kind: str, item_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":${wd_item(kind, item_id)}}"
+}
+
+// ---------------------------------------------------------------------------
+// Strict decode
+// ---------------------------------------------------------------------------
+
+test "download.start decodes a valid command with every field" {
+    let text = wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42))
+    let .Ok(cmd) = try wire_download_decode(text) else { assert false; return }
+    let .Start { args } = cmd.op else { assert false; return }
+    assert args.job == 11 && args.source_id == 101
+    assert args.item == WireItem.Track { id: 42 }
+    assert args.plugin_id == 7 && args.provider_id == 8
+    assert cmd.client == .Some(WireClient { session: 6, generation: 1 })
+}
+
+test "download.event decodes optional bytes and error fields" {
+    let text = wd_cmd(3, "download.event", wd_event_args(11, 101, 1, "failed", ",\"error\":\"unsupported\""))
+    let .Ok(cmd) = try wire_download_decode(text) else { assert false; return }
+    let .Event { args } = cmd.op else { assert false; return }
+    assert args.event == "failed"
+    assert args.bytes.is_none()
+    assert args.error == .Some("unsupported")
+    let progress = wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"512\""))
+    let .Ok(cmd2) = try wire_download_decode(progress) else { assert false; return }
+    let .Event { args: pargs } = cmd2.op else { assert false; return }
+    assert pargs.bytes == .Some(512) && pargs.error.is_none()
+}
+
+test "download ops reject malformed args and non-canonical u64s" {
+    // Unknown args key.
+    let extra = wd_cmd(3, "download.start", "{\"job\":\"11\",\"source_id\":\"101\",\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"plugin_id\":\"7\",\"provider_id\":\"8\",\"url\":\"x\"}")
+    assert (try wire_download_decode(extra)).is_err()
+    // Duplicate key.
+    let dup = wd_cmd(3, "download.retry", "{\"job\":\"11\",\"job\":\"11\",\"source_id\":\"101\"}")
+    assert (try wire_download_decode(dup)).is_err()
+    // u64 as a JSON number instead of a canonical decimal string.
+    let numeric = wd_cmd(3, "download.retry", "{\"job\":11,\"source_id\":\"101\"}")
+    assert (try wire_download_decode(numeric)).is_err()
+    // Leading zero.
+    let leading = wd_cmd(3, "download.retry", "{\"job\":\"011\",\"source_id\":\"101\"}")
+    assert (try wire_download_decode(leading)).is_err()
+    // Negative.
+    let negative = wd_cmd(3, "download.retry", "{\"job\":\"-1\",\"source_id\":\"101\"}")
+    assert (try wire_download_decode(negative)).is_err()
+    // Overflow past u64::MAX.
+    let overflow = wd_cmd(3, "download.retry", "{\"job\":\"18446744073709551616\",\"source_id\":\"101\"}")
+    assert (try wire_download_decode(overflow)).is_err()
+    // Missing client.
+    let no_client = "{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"6\",\"op\":\"download.retry\",\"args\":{\"job\":\"11\",\"source_id\":\"101\"}}"
+    assert (try wire_download_decode(no_client)).is_err()
+    // Unknown op name.
+    let unknown = wd_cmd(3, "download.explode", "{}")
+    assert (try wire_download_decode(unknown)).is_err()
+    // Unknown item kind string.
+    let bad_kind = wd_cmd(3, "download.start", wd_start_args(11, 101, "artist", 42))
+    assert (try wire_download_decode(bad_kind)).is_err()
+    // Trailing data after the document.
+    let base = wd_cmd(3, "download.retry", wd_retry_args(11, 101))
+    let trailing = "${base} {}"
+    assert (try wire_download_decode(trailing)).is_err()
+}
+
+test "download commands stay within the 4096-byte decoder bound" {
+    let w = wd_session()
+    let big = std.text.repeat("x", 4200)
+    let args = "{\"job\":\"11\",\"source_id\":\"101\",\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"plugin_id\":\"7\",\"provider_id\":\"8\",\"pad\":\"${big}\"}"
+    let replies = w.dispatch(wd_cmd(3, "download.start", args))
+    assert replies.len() == 1
+    assert replies[0].contains("\"error\":\"malformed\"")
+}
+
+// ---------------------------------------------------------------------------
+// Envelope gates
+// ---------------------------------------------------------------------------
+
+test "download ops refuse a stale client generation and a wrong session" {
+    let w = wd_session()
+    let stale_gen = wd_cmd(3, "download.list", wd_list_args(0, 10))
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    let replies = w.dispatch(stale_gen)
+    assert replies[0].contains("\"refusal\":\"stale_client\"")
+    let wrong_session = wd_cmd(3, "download.list", wd_list_args(0, 10))
+        .replace("\"session\":\"6\",\"client\"", "\"session\":\"7\",\"client\"")
+    let replies2 = w.dispatch(wrong_session)
+    assert replies2[0].contains("\"refusal\":\"stale_client\"")
+}
+
+test "download ops fence replayed request ids" {
+    let w = wd_session()
+    let cmd = wd_cmd(3, "download.list", wd_list_args(0, 10))
+    let first = w.dispatch(cmd)
+    assert first[0].contains("\"status\":\"applied\"")
+    let dup = w.dispatch(cmd)
+    assert dup[0].contains("duplicate_request")
+}
+
+test "download ops require hello and attach first" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let replies = w.dispatch(wd_cmd(1, "download.list", wd_list_args(0, 10)))
+    assert replies[0].contains("\"error\":\"not_ready\"")
+}
+
+// ---------------------------------------------------------------------------
+// Start, conflicts, bound and track-only items
+// ---------------------------------------------------------------------------
+
+test "download.start registers a job and emits a started event" {
+    let w = wd_session()
+    let replies = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    assert replies.len() == 2
+    assert replies[0].contains("\"status\":\"applied\"")
+    assert replies[0].contains("\"change\":null")
+    assert replies[0].contains("\"job\":\"11\"")
+    assert replies[0].contains("\"source_id\":\"101\"")
+    assert replies[0].contains("\"attempt\":{\"job\":\"11\",\"serial\":\"1\"}")
+    assert replies[0].contains("\"phase\":\"active\"")
+    assert replies[1].contains("\"kind\":\"event\"")
+    assert replies[1].contains("\"seq\":\"1\"")
+    assert replies[1].contains("\"kind\":\"download\"")
+    assert replies[1].contains("\"phase\":\"started\"")
+    assert replies[1].contains("\"item\":{\"kind\":\"track\",\"id\":\"42\"}")
+    // The registration is listed with its attempt and phase.
+    let list = w.dispatch(wd_cmd(4, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"revision\":\"1\"")
+    assert list[0].contains("\"total\":\"1\"")
+    assert list[0].contains("\"phase\":\"active\"")
+    assert list[0].contains("\"bytes\":\"0\"")
+}
+
+test "download.start refuses non-track items with invalid_item" {
+    let w = wd_session()
+    let album = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "album", 42)))
+    assert album[0].contains("\"refusal\":\"invalid_item\"")
+    let video = w.dispatch(wd_cmd(4, "download.start", wd_start_args(11, 101, "video", 42)))
+    assert video[0].contains("\"refusal\":\"invalid_item\"")
+    let book = w.dispatch(wd_cmd(5, "download.start", wd_start_args(11, 101, "book", 42)))
+    assert book[0].contains("\"refusal\":\"invalid_item\"")
+    // Nothing was registered by the refused commands.
+    let list = w.dispatch(wd_cmd(6, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+}
+
+test "download.start refuses conflicting identities and repeats idempotently" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    // Same item under another job.
+    let item_conflict = w.dispatch(wd_cmd(4, "download.start", wd_start_args(12, 102, "track", 42)))
+    assert item_conflict[0].contains("\"refusal\":\"download_conflict\"")
+    // Same job under another source.
+    let job_conflict = w.dispatch(wd_cmd(5, "download.start", wd_start_args(11, 102, "track", 43)))
+    assert job_conflict[0].contains("\"refusal\":\"download_conflict\"")
+    // Same source under another job.
+    let source_conflict = w.dispatch(wd_cmd(6, "download.start", wd_start_args(12, 101, "track", 43)))
+    assert source_conflict[0].contains("\"refusal\":\"download_conflict\"")
+    // Repeating the exact same begin is an idempotent no-op: applied, no event.
+    let repeat = w.dispatch(wd_cmd(7, "download.start", wd_start_args(11, 101, "track", 42)))
+    assert repeat.len() == 1
+    assert repeat[0].contains("\"status\":\"applied\"")
+    assert repeat[0].contains("\"phase\":\"active\"")
+    assert repeat[0].contains("\"serial\":\"1\"")
+}
+
+test "download.start refuses jobs beyond the unfinished bound" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.start", wd_start_args(12, 102, "track", 43)))
+    let _ = w.dispatch(wd_cmd(5, "download.start", wd_start_args(13, 103, "track", 44)))
+    let over = w.dispatch(wd_cmd(6, "download.start", wd_start_args(14, 104, "track", 45)))
+    assert over[0].contains("\"refusal\":\"download_bound\"")
+    // A published job frees its slot.
+    let _ = w.dispatch(wd_cmd(7, "download.event", wd_event_args(11, 101, 1, "complete", "")))
+    let _ = w.dispatch(wd_cmd(8, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    let freed = w.dispatch(wd_cmd(9, "download.start", wd_start_args(14, 104, "track", 45)))
+    assert freed[0].contains("\"status\":\"applied\"")
+}
+
+// ---------------------------------------------------------------------------
+// Pause, resume and attempt fencing
+// ---------------------------------------------------------------------------
+
+test "download.pause and download.resume fence attempts and mint a fresh serial" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"300\"")))
+    // Pause with the current attempt applies; no wire event is emitted.
+    let paused = w.dispatch(wd_cmd(5, "download.pause", wd_ticket_args(11, 101, 1)))
+    assert paused.len() == 1
+    assert paused[0].contains("\"phase\":\"paused\"")
+    assert paused[0].contains("\"serial\":\"1\"")
+    // Repeating the pause reads back the current phase without an event.
+    let again = w.dispatch(wd_cmd(6, "download.pause", wd_ticket_args(11, 101, 1)))
+    assert again.len() == 1
+    assert again[0].contains("\"phase\":\"paused\"")
+    // Resume mints a fresh attempt serial and keeps the byte count.
+    let resumed = w.dispatch(wd_cmd(7, "download.resume", wd_ticket_args(11, 101, 1)))
+    assert resumed.len() == 1
+    assert resumed[0].contains("\"phase\":\"active\"")
+    assert resumed[0].contains("\"serial\":\"2\"")
+    // Callbacks tagged with the retired attempt are fenced (D34).
+    let stale_op = w.dispatch(wd_cmd(8, "download.pause", wd_ticket_args(11, 101, 1)))
+    assert stale_op[0].contains("\"refusal\":\"stale_attempt\"")
+    let stale_pump = w.dispatch(wd_cmd(9, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"900\"")))
+    assert stale_pump.len() == 1
+    assert stale_pump[0].contains("\"change\":null")
+    assert !stale_pump[0].contains("\"value\"")
+    // The current attempt still drives the job.
+    let progress = w.dispatch(wd_cmd(10, "download.event", wd_event_args(11, 101, 2, "progress", ",\"bytes\":\"600\"")))
+    assert progress[0].contains("\"bytes\":\"600\"")
+}
+
+test "download.pause refuses unknown jobs and mismatched tickets" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let missing = w.dispatch(wd_cmd(4, "download.pause", wd_ticket_args(99, 101, 1)))
+    assert missing[0].contains("\"refusal\":\"missing_download\"")
+    let wrong_source = w.dispatch(wd_cmd(5, "download.pause", wd_ticket_args(11, 999, 1)))
+    assert wrong_source[0].contains("\"refusal\":\"stale_attempt\"")
+    let wrong_serial = w.dispatch(wd_cmd(6, "download.pause", wd_ticket_args(11, 101, 7)))
+    assert wrong_serial[0].contains("\"refusal\":\"stale_attempt\"")
+    let wrong_attempt_job = w.dispatch(wd_cmd(7, "download.pause", "{\"job\":\"11\",\"source_id\":\"101\",\"attempt\":{\"job\":\"12\",\"serial\":\"1\"}}"))
+    assert wrong_attempt_job[0].contains("\"refusal\":\"stale_attempt\"")
+}
+
+// ---------------------------------------------------------------------------
+// Event pump
+// ---------------------------------------------------------------------------
+
+test "download.event pumps progress without events or revision bumps" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let progress = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"512\"")))
+    assert progress.len() == 1
+    assert progress[0].contains("\"change\":null")
+    assert progress[0].contains("\"phase\":\"active\"")
+    assert progress[0].contains("\"bytes\":\"512\"")
+    assert !progress[0].contains("\"kind\":\"event\"")
+    // The revision did not move: a continuation from revision 1 still reads.
+    let list = w.dispatch(wd_cmd(5, "download.list", wd_list_rev_args(0, 10, 1)))
+    assert list[0].contains("\"status\":\"applied\"")
+    assert list[0].contains("\"bytes\":\"512\"")
+    // Duplicate and regressing progress are ignored noops.
+    let dup = w.dispatch(wd_cmd(6, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"512\"")))
+    assert dup[0].contains("\"change\":null")
+    assert !dup[0].contains("\"value\"")
+    let regress = w.dispatch(wd_cmd(7, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"256\"")))
+    assert !regress[0].contains("\"value\"")
+}
+
+test "download.event drives complete and verified with a published event" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"1024\"")))
+    let complete = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 101, 1, "complete", "")))
+    assert complete.len() == 1
+    assert complete[0].contains("\"phase\":\"verifying\"")
+    // Verification in flight exposes no usable source (D31).
+    assert w.device_catalog.owner(.Download(101)).is_none()
+    let verified = w.dispatch(wd_cmd(6, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    assert verified.len() == 2
+    assert verified[0].contains("\"phase\":\"published\"")
+    assert verified[0].contains("\"bytes\":\"1024\"")
+    assert verified[1].contains("\"kind\":\"download\"")
+    assert verified[1].contains("\"phase\":\"published\"")
+    assert verified[1].contains("\"seq\":\"2\"")
+    // The published copy resolves in the device catalog.
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.Download(101)) == .Some(item)
+    let list = w.dispatch(wd_cmd(7, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"phase\":\"published\"")
+}
+
+test "download.event records failures with their error names" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "complete", "")))
+    let failed = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 101, 1, "verification_failed", "")))
+    assert failed.len() == 2
+    assert failed[0].contains("\"phase\":\"failed\"")
+    assert failed[0].contains("\"error\":\"corrupted\"")
+    assert failed[1].contains("\"phase\":\"failed\"")
+    // A dead registration retries with a fresh attempt and a new error name.
+    let _ = w.dispatch(wd_cmd(6, "download.retry", wd_retry_args(11, 101)))
+    let unsupported = w.dispatch(wd_cmd(7, "download.event", wd_event_args(11, 101, 2, "failed", ",\"error\":\"unsupported\"")))
+    assert unsupported.len() == 2
+    assert unsupported[0].contains("\"error\":\"unsupported\"")
+    let list = w.dispatch(wd_cmd(8, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"error\":\"unsupported\"")
+}
+
+test "download.event refuses unknown event and error names with invalid_event" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let bad_event = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "explode", "")))
+    assert bad_event[0].contains("\"refusal\":\"invalid_event\"")
+    let bad_error = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 101, 1, "failed", ",\"error\":\"explode\"")))
+    assert bad_error[0].contains("\"refusal\":\"invalid_event\"")
+    let no_error = w.dispatch(wd_cmd(6, "download.event", wd_event_args(11, 101, 1, "failed", "")))
+    assert no_error[0].contains("\"refusal\":\"invalid_event\"")
+    let no_bytes = w.dispatch(wd_cmd(7, "download.event", wd_event_args(11, 101, 1, "progress", "")))
+    assert no_bytes[0].contains("\"refusal\":\"invalid_event\"")
+    let bytes_on_complete = w.dispatch(wd_cmd(8, "download.event", wd_event_args(11, 101, 1, "complete", ",\"bytes\":\"1\"")))
+    assert bytes_on_complete[0].contains("\"refusal\":\"invalid_event\"")
+    let error_on_progress = w.dispatch(wd_cmd(9, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"1\",\"error\":\"transfer\"")))
+    assert error_on_progress[0].contains("\"refusal\":\"invalid_event\"")
+    // The job is untouched by every refused pump command.
+    let list = w.dispatch(wd_cmd(10, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"phase\":\"active\"")
+    assert list[0].contains("\"bytes\":\"0\"")
+}
+
+test "download.event treats stale and foreign pump events as silent noops" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    // Unknown job.
+    let unknown = w.dispatch(wd_cmd(4, "download.event", wd_event_args(99, 101, 1, "progress", ",\"bytes\":\"1\"")))
+    assert unknown.len() == 1
+    assert unknown[0].contains("\"change\":null")
+    assert !unknown[0].contains("\"value\"")
+    // Mismatched source_id.
+    let foreign = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 999, 1, "progress", ",\"bytes\":\"1\"")))
+    assert !foreign[0].contains("\"value\"")
+    // Stale attempt serial.
+    let stale = w.dispatch(wd_cmd(6, "download.event", wd_event_args(11, 101, 9, "complete", "")))
+    assert !stale[0].contains("\"value\"")
+    // Out-of-phase event on the current attempt: verified while active.
+    let out_of_phase = w.dispatch(wd_cmd(7, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    assert !out_of_phase[0].contains("\"value\"")
+    assert w.device_catalog.owner(.Download(101)).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Cancel, retry and remove
+// ---------------------------------------------------------------------------
+
+test "download.cancel transitions with an event and repeats as a noop" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let cancelled = w.dispatch(wd_cmd(4, "download.cancel", wd_ticket_args(11, 101, 1)))
+    assert cancelled.len() == 2
+    assert cancelled[0].contains("\"phase\":\"cancelled\"")
+    assert cancelled[1].contains("\"phase\":\"cancelled\"")
+    assert cancelled[1].contains("\"seq\":\"2\"")
+    // Repeating the cancel reads back the terminal phase with change:null.
+    let repeat = w.dispatch(wd_cmd(5, "download.cancel", wd_ticket_args(11, 101, 1)))
+    assert repeat.len() == 1
+    assert repeat[0].contains("\"change\":null")
+    assert repeat[0].contains("\"phase\":\"cancelled\"")
+    // An unknown job is an idempotent noop.
+    let unknown = w.dispatch(wd_cmd(6, "download.cancel", wd_ticket_args(99, 101, 1)))
+    assert unknown.len() == 1
+    assert unknown[0].contains("\"change\":null")
+    assert !unknown[0].contains("\"value\"")
+}
+
+test "download.retry restarts a dead registration with a fresh attempt" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.cancel", wd_ticket_args(11, 101, 1)))
+    let retried = w.dispatch(wd_cmd(5, "download.retry", wd_retry_args(11, 101)))
+    assert retried.len() == 2
+    assert retried[0].contains("\"phase\":\"active\"")
+    assert retried[0].contains("\"serial\":\"2\"")
+    assert retried[1].contains("\"phase\":\"started\"")
+    // Retrying a live registration is an idempotent no-op.
+    let live = w.dispatch(wd_cmd(6, "download.retry", wd_retry_args(11, 101)))
+    assert live.len() == 1
+    assert live[0].contains("\"phase\":\"active\"")
+    assert live[0].contains("\"serial\":\"2\"")
+    // Unknown jobs and mismatched sources refuse.
+    let missing = w.dispatch(wd_cmd(7, "download.retry", wd_retry_args(99, 101)))
+    assert missing[0].contains("\"refusal\":\"missing_download\"")
+    let wrong_source = w.dispatch(wd_cmd(8, "download.retry", wd_retry_args(11, 999)))
+    assert wrong_source[0].contains("\"refusal\":\"stale_attempt\"")
+}
+
+test "download.remove revokes a published copy, unlinks it and retires" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "complete", "")))
+    let _ = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.Download(101)) == .Some(item)
+    let removed = w.dispatch(wd_cmd(6, "download.remove", wd_ticket_args(11, 101, 1)))
+    assert removed.len() == 2
+    assert removed[0].contains("\"phase\":\"revoked\"")
+    assert removed[1].contains("\"phase\":\"revoked\"")
+    // The catalog link is gone and the row left every list page.
+    assert w.device_catalog.owner(.Download(101)).is_none()
+    let list = w.dispatch(wd_cmd(7, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+    // Repeating the remove is an idempotent noop; late pump events are silent.
+    let repeat = w.dispatch(wd_cmd(8, "download.remove", wd_ticket_args(11, 101, 1)))
+    assert repeat.len() == 1
+    assert !repeat[0].contains("\"value\"")
+    let late = w.dispatch(wd_cmd(9, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    assert !late[0].contains("\"value\"")
+    assert w.device_catalog.owner(.Download(101)).is_none()
+    // The retired identities stay reserved for the session (D34).
+    let reuse = w.dispatch(wd_cmd(10, "download.start", wd_start_args(11, 101, "track", 42)))
+    assert reuse[0].contains("\"refusal\":\"download_conflict\"")
+}
+
+// ---------------------------------------------------------------------------
+// Restore
+// ---------------------------------------------------------------------------
+
+test "download.restore re-registers a host-verified published copy" {
+    let w = wd_session()
+    let restored = w.dispatch(wd_cmd(3, "download.restore", wd_restore_args(21, 201, "track", 42)))
+    assert restored.len() == 2
+    assert restored[0].contains("\"status\":\"applied\"")
+    assert restored[0].contains("\"job\":\"21\"")
+    assert restored[0].contains("\"source_id\":\"201\"")
+    assert restored[0].contains("\"phase\":\"published\"")
+    assert restored[1].contains("\"kind\":\"download\"")
+    assert restored[1].contains("\"phase\":\"published\"")
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.Download(201)) == .Some(item)
+    let list = w.dispatch(wd_cmd(4, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"phase\":\"published\"")
+    // Re-restoring the same published registration is idempotent.
+    let repeat = w.dispatch(wd_cmd(5, "download.restore", wd_restore_args(21, 201, "track", 42)))
+    assert repeat.len() == 1
+    assert repeat[0].contains("\"phase\":\"published\"")
+}
+
+test "download.restore refuses conflicts and non-track items" {
+    let w = wd_session()
+    // A published copy owned by another item refuses before any registration.
+    let other: vehicoule.Item = .Track(vehicoule.Recording { id: 77 })
+    w.device_catalog.link(other, .Download(201))?
+    let conflict = w.dispatch(wd_cmd(3, "download.restore", wd_restore_args(21, 201, "track", 42)))
+    assert conflict[0].contains("\"refusal\":\"download_conflict\"")
+    let list = w.dispatch(wd_cmd(4, "download.list", wd_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+    // Non-track items refuse.
+    let album = w.dispatch(wd_cmd(5, "download.restore", wd_restore_args(22, 202, "album", 42)))
+    assert album[0].contains("\"refusal\":\"invalid_item\"")
+    // Restoring over an in-flight registration refuses.
+    let _ = w.dispatch(wd_cmd(6, "download.start", wd_start_args(23, 203, "track", 43)))
+    let live = w.dispatch(wd_cmd(7, "download.restore", wd_restore_args(23, 203, "track", 43)))
+    assert live[0].contains("\"refusal\":\"download_conflict\"")
+}
+
+// ---------------------------------------------------------------------------
+// Revision fencing and event sequencing
+// ---------------------------------------------------------------------------
+
+test "download.list fences stale revisions across mutations" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let page = w.dispatch(wd_cmd(4, "download.list", wd_list_args(0, 10)))
+    assert page[0].contains("\"revision\":\"1\"")
+    // A continuation from revision 1 reads while nothing mutated.
+    let cont = w.dispatch(wd_cmd(5, "download.list", wd_list_rev_args(0, 10, 1)))
+    assert cont[0].contains("\"status\":\"applied\"")
+    // Pause mutates the registry: revision 1 continuations refuse.
+    let _ = w.dispatch(wd_cmd(6, "download.pause", wd_ticket_args(11, 101, 1)))
+    let stale = w.dispatch(wd_cmd(7, "download.list", wd_list_rev_args(0, 10, 1)))
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+    let fresh = w.dispatch(wd_cmd(8, "download.list", wd_list_rev_args(0, 10, 2)))
+    assert fresh[0].contains("\"status\":\"applied\"")
+    assert fresh[0].contains("\"revision\":\"2\"")
+}
+
+test "download.list pages bounded rows in registration order" {
+    let w = wd_session()
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    let _ = w.dispatch(wd_cmd(4, "download.start", wd_start_args(12, 102, "track", 43)))
+    let _ = w.dispatch(wd_cmd(5, "download.start", wd_start_args(13, 103, "track", 44)))
+    let page1 = w.dispatch(wd_cmd(6, "download.list", wd_list_args(0, 2)))
+    assert page1[0].contains("\"total\":\"3\"")
+    assert page1[0].contains("\"has_more\":true")
+    assert page1[0].contains("\"job\":\"11\"")
+    assert page1[0].contains("\"job\":\"12\"")
+    assert !page1[0].contains("\"job\":\"13\"")
+    let page2 = w.dispatch(wd_cmd(7, "download.list", wd_list_args(2, 2)))
+    assert page2[0].contains("\"has_more\":false")
+    assert page2[0].contains("\"job\":\"13\"")
+    // Limits cap at MAX_BROWSE_PAGE.
+    let capped = w.dispatch(wd_cmd(8, "download.list", wd_list_args(0, 1000)))
+    assert capped[0].contains("\"has_more\":false")
+}
+
+test "download transition events carry increasing seq across ops" {
+    let w = wd_session()
+    let start = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
+    assert start[1].contains("\"seq\":\"1\"")
+    let _ = w.dispatch(wd_cmd(4, "download.event", wd_event_args(11, 101, 1, "complete", "")))
+    let verified = w.dispatch(wd_cmd(5, "download.event", wd_event_args(11, 101, 1, "verified", "")))
+    assert verified[1].contains("\"seq\":\"2\"")
+    let removed = w.dispatch(wd_cmd(6, "download.remove", wd_ticket_args(11, 101, 1)))
+    assert removed[1].contains("\"seq\":\"3\"")
+    // A core mutation shares the same sequence space.
+    let save = w.dispatch(wd_cmd(7, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert save[1].contains("\"seq\":\"4\"")
+}

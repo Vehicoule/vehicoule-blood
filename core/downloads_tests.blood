@@ -170,6 +170,22 @@ test "transfer failure records the host-supplied error" {
     assert d.update(mut catalog, .Failed { attempt: a1, error: .Transfer })? == .Ignored
 }
 
+test "an unsupported stream refusal is distinct from a transfer failure" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Failed { attempt: a1, error: .Unsupported })? == .Applied
+    assert d.phase() == .Failed
+    assert d.error() == .Some(.Unsupported)
+    assert d.error() != .Some(.Transfer)
+    assert d.source().is_none()
+    // A dead registration restarts cleanly and clears the unsupported error.
+    let .Some(a2) = d.start() else { fail NotFound {} }
+    assert d.error().is_none()
+    assert d.update(mut catalog, .Failed { attempt: a2, error: .Transfer })? == .Applied
+    assert d.error() == .Some(.Transfer)
+}
+
 test "restart after a terminal phase begins a fresh attempt" {
     let catalog = Catalog.new()
     let d = Download.new(1, 100, .Album(8))

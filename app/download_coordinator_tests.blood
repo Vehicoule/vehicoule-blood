@@ -336,3 +336,39 @@ test "remove retires tracking but keeps a published copy linked" {
     assert c.event(mut catalog, ticket, .Revoked { attempt })? == .None
     assert catalog.resolve(item) == .Some(.Download(100))
 }
+
+test "job_ticket reconstructs full tickets from a job ID alone" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 5 })
+    let c = DownloadCoordinator.new(3, 2)
+    assert c.job_ticket(1).is_none()
+    let .Started { ticket, attempt } = c.begin(9, 900, item)? else { fail NotFound {} }
+    assert c.job_ticket(9) == .Some(ticket)
+    assert c.job_ticket(9) != .Some(DownloadTicket { session: 3, job: 9, source_id: 901, item })
+    // A removed job no longer reconstructs a ticket.
+    assert c.remove(ticket)
+    assert c.job_ticket(9).is_none()
+    let _ = attempt
+}
+
+test "rows lists every tracked job in registration order with live state" {
+    let catalog = vehicoule.Catalog.new()
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    let c = DownloadCoordinator.new(1, 3)
+    assert c.rows().is_empty()
+    let .Started { ticket: ta, attempt: aa } = c.begin(1, 100, a)? else { fail NotFound {} }
+    let .Started { ticket: tb, attempt: ab } = c.begin(2, 200, b)? else { fail NotFound {} }
+    c.event(mut catalog, ta, .Progress { attempt: aa, bytes: 64 })?
+    c.event(mut catalog, tb, .Complete { attempt: ab })?
+    c.event(mut catalog, tb, .VerificationFailed { attempt: ab })?
+    let rows = c.rows()
+    assert rows.len() == 2
+    assert rows[0].ticket == ta && rows[0].phase == .Active
+    assert rows[0].bytes == 64 && rows[0].attempt == .Some(aa) && rows[0].error.is_none()
+    assert rows[1].ticket == tb && rows[1].phase == .Failed
+    assert rows[1].error == .Some(.Corrupted)
+    // Terminal jobs stay listed until removed; removal drops the row.
+    assert c.remove(tb)
+    let after = c.rows()
+    assert after.len() == 1 && after[0].ticket == ta
+}

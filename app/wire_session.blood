@@ -28,14 +28,28 @@ pub struct WireSession {
     // checkpoint bytes change.
     priv lyrics_projection: LyricsProjection
     priv lyrics_staging: Option<WireLyricsStaging>
+    // Wave-6 download state (app/wire_downloads.blood): the session-local job
+    // registry and the device catalog that observes published copies through
+    // Source.Download links. Session-local like lyrics_projection: live jobs
+    // expire on restart (D59) and no existing checkpoint bytes change.
+    priv downloads: DownloadCoordinator
+    priv device_catalog: vehicoule.Catalog
+    // Fences download.list continuations; increments on every applied download
+    // mutation except progress samples (bytes only, like position samples
+    // never bumping queue_revision).
+    priv download_revision: u64
 }
 
 pub fn WireSession.new(move model: Application) -> WireSession {
+    let session = model.sessions.session_id()
     WireSession {
         model: move model, ready: false, last: .None, seq: 0, next_playlist_id: 1,
         search_history: vehicoule.SearchHistory.new(),
         queue_revision: 0, playlist_dir_revision: 0, bookmark_revision: 0,
-        lyrics_projection: LyricsProjection.new(), lyrics_staging: .None
+        lyrics_projection: LyricsProjection.new(), lyrics_staging: .None,
+        downloads: DownloadCoordinator.new(session, MAX_WIRE_DOWNLOAD_ACTIVE),
+        device_catalog: vehicoule.Catalog.for_host(),
+        download_revision: 0
     }
 }
 
@@ -79,6 +93,12 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     let ext_op = wire_ext_op_name(data)
     if ext_op is .Some(_) {
         return w.dispatch_extension(data, s)
+    }
+    // Wave-6 download ops (app/wire_downloads.blood) route through their own
+    // strict decoder as well, keeping the core decode path byte-for-byte
+    // unchanged for every existing command.
+    if wire_download_op_name(data) is .Some(_) {
+        return w.dispatch_downloads(data, s)
     }
     let cmd = WireCommand.decode(data) catch { e => {
         let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {

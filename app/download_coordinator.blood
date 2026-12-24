@@ -246,6 +246,44 @@ pub fn DownloadCoordinator.ticket(c: DownloadCoordinator, item: vehicoule.Item) 
     .Some(entry.ticket)
 }
 
+/// The registered ticket for a job ID while the job is still tracked. Wire
+/// commands that carry only {job, source_id, attempt} reconstruct the full
+/// ticket through this lookup and then fence source_id and the attempt
+/// serial themselves, so a mismatched ticket never acts on a different
+/// registration that reused the job ID.
+pub fn DownloadCoordinator.job_ticket(c: DownloadCoordinator, job: u64) -> Option<DownloadTicket> {
+    let .Some(entry) = c.jobs.get_view(job) else { return .None }
+    .Some(entry.ticket)
+}
+
+/// One tracked job row for host listing, in registration order.
+@derive(Copy, Eq)
+pub struct DownloadJobRow {
+    pub ticket: DownloadTicket
+    pub phase: vehicoule.DownloadPhase
+    pub bytes: u64
+    pub attempt: Option<vehicoule.DownloadAttempt>
+    pub error: Option<vehicoule.DownloadError>
+}
+
+/// Every tracked job in registration order, including terminal jobs not yet
+/// removed. The registry Map keeps insertion order, so list pages walk a
+/// stable order until a remove retires a row.
+pub fn DownloadCoordinator.rows(c: DownloadCoordinator) -> Vec<DownloadJobRow> {
+    let rows: Vec<DownloadJobRow> = Vec.new()
+    for job in c.jobs.keys_view() {
+        let .Some(entry) = c.jobs.get_view(job) else { continue }
+        rows.push(DownloadJobRow {
+            ticket: entry.ticket,
+            phase: entry.download.phase(),
+            bytes: entry.download.bytes(),
+            attempt: entry.download.attempt(),
+            error: entry.download.error()
+        })
+    }
+    move rows
+}
+
 pub fn DownloadCoordinator.phase(c: DownloadCoordinator, ticket: DownloadTicket) -> Option<vehicoule.DownloadPhase> {
     if ticket.session != c.session { return .None }
     let .Some(entry) = c.jobs.get_view(ticket.job) else { return .None }

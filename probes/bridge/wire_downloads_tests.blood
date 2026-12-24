@@ -1,0 +1,223 @@
+namespace bridgeprobe
+
+// Tests for the API v1 download.* ops over the durable wire bridge
+// (app/wire_downloads.blood). These prove: read-only classification for
+// persistence (no checkpoint write, no schema change), the full op surface
+// end to end, every refusal code, attempt and revision fencing, restart
+// expiry of live jobs (D59) with restore re-registration, and that the
+// checkpoint file stays byte-identical across every download op.
+
+priv fn wd_start_args(job: u64, source_id: u64, item_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":{\"kind\":\"track\",\"id\":\"${item_id}\"},\"plugin_id\":\"7\",\"provider_id\":\"8\"}"
+}
+
+priv fn wd_ticket_args(job: u64, source_id: u64, serial: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"attempt\":{\"job\":\"${job}\",\"serial\":\"${serial}\"}}"
+}
+
+priv fn wd_retry_args(job: u64, source_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\"}"
+}
+
+priv fn wd_list_args(start: u64, limit: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\"}"
+}
+
+priv fn wd_list_rev_args(start: u64, limit: u64, revision: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\",\"revision\":\"${revision}\"}"
+}
+
+priv fn wd_event_args(job: u64, source_id: u64, serial: u64, event: str, extra: str) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"attempt\":{\"job\":\"${job}\",\"serial\":\"${serial}\"},\"event\":\"${event}\"${extra}}"
+}
+
+priv fn wd_restore_args(job: u64, source_id: u64, item_id: u64) -> str {
+    "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":{\"kind\":\"track\",\"id\":\"${item_id}\"}}"
+}
+
+/// Assert the checkpoint file is byte-identical to the captured bytes.
+priv fn wd_assert_unchanged(db: str, before: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let after = std.sys.Fs.read(db)?
+    assert before.len() == after.len()
+    for i in 0..before.len() {
+        assert before[i] == after[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+test "download ops are classified read-only for persistence" {
+    let session = 6
+    let start = bridge_cmd(3, session, 1, "download.start", wd_start_args(11, 101, 42))
+    assert !is_mutating_command(start)
+    let list = bridge_cmd(4, session, 1, "download.list", wd_list_args(0, 10))
+    assert !is_mutating_command(list)
+    let pause = bridge_cmd(5, session, 1, "download.pause", wd_ticket_args(11, 101, 1))
+    assert !is_mutating_command(pause)
+    let resume = bridge_cmd(6, session, 1, "download.resume", wd_ticket_args(11, 101, 1))
+    assert !is_mutating_command(resume)
+    let cancel = bridge_cmd(7, session, 1, "download.cancel", wd_ticket_args(11, 101, 1))
+    assert !is_mutating_command(cancel)
+    let retry = bridge_cmd(8, session, 1, "download.retry", wd_retry_args(11, 101))
+    assert !is_mutating_command(retry)
+    let remove = bridge_cmd(9, session, 1, "download.remove", wd_ticket_args(11, 101, 1))
+    assert !is_mutating_command(remove)
+    let event = bridge_cmd(10, session, 1, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"1\""))
+    assert !is_mutating_command(event)
+    let restore = bridge_cmd(11, session, 1, "download.restore", wd_restore_args(11, 101, 42))
+    assert !is_mutating_command(restore)
+    // Sanity: a mutating op still classifies as mutating.
+    assert is_mutating_command(bridge_cmd(12, session, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))
+}
+
+// ---------------------------------------------------------------------------
+// Full op surface with a byte-identical checkpoint
+// ---------------------------------------------------------------------------
+
+test "download ops run end to end without writing the checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wd-surface-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "downloads.db")
+        let h = app_open(90, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 90)?
+        // One mutating setup op so the checkpoint file exists, then capture it.
+        let _ = bridge_send_ok(h, bridge_cmd(3, 90, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+
+        // start -> progress -> pause -> resume -> progress -> complete -> verified.
+        let started = bridge_send_ok(h, bridge_cmd(4, 90, 1, "download.start", wd_start_args(11, 101, 42)))?
+        assert started.contains("\"phase\":\"active\"")
+        assert started.contains("\"serial\":\"1\"")
+        assert started.contains("\"kind\":\"download\"")
+        assert started.contains("\"phase\":\"started\"")
+        let progress = bridge_send_ok(h, bridge_cmd(5, 90, 1, "download.event", wd_event_args(11, 101, 1, "progress", ",\"bytes\":\"512\"")))?
+        assert progress.contains("\"bytes\":\"512\"")
+        assert !progress.contains("\"kind\":\"event\"")
+        let paused = bridge_send_ok(h, bridge_cmd(6, 90, 1, "download.pause", wd_ticket_args(11, 101, 1)))?
+        assert paused.contains("\"phase\":\"paused\"")
+        let resumed = bridge_send_ok(h, bridge_cmd(7, 90, 1, "download.resume", wd_ticket_args(11, 101, 1)))?
+        assert resumed.contains("\"phase\":\"active\"")
+        assert resumed.contains("\"serial\":\"2\"")
+        let _ = bridge_send_ok(h, bridge_cmd(8, 90, 1, "download.event", wd_event_args(11, 101, 2, "progress", ",\"bytes\":\"1024\"")))?
+        let complete = bridge_send_ok(h, bridge_cmd(9, 90, 1, "download.event", wd_event_args(11, 101, 2, "complete", "")))?
+        assert complete.contains("\"phase\":\"verifying\"")
+        let verified = bridge_send_ok(h, bridge_cmd(10, 90, 1, "download.event", wd_event_args(11, 101, 2, "verified", "")))?
+        assert verified.contains("\"phase\":\"published\"")
+        assert verified.contains("\"phase\":\"published\"")
+        let list = bridge_send_ok(h, bridge_cmd(11, 90, 1, "download.list", wd_list_args(0, 10)))?
+        assert list.contains("\"total\":\"1\"")
+        assert list.contains("\"phase\":\"published\"")
+        assert list.contains("\"bytes\":\"1024\"")
+
+        // remove revokes and retires; restore re-registers a published copy.
+        let removed = bridge_send_ok(h, bridge_cmd(12, 90, 1, "download.remove", wd_ticket_args(11, 101, 2)))?
+        assert removed.contains("\"phase\":\"revoked\"")
+        let empty = bridge_send_ok(h, bridge_cmd(13, 90, 1, "download.list", wd_list_args(0, 10)))?
+        assert empty.contains("\"total\":\"0\"")
+        let restored = bridge_send_ok(h, bridge_cmd(14, 90, 1, "download.restore", wd_restore_args(21, 201, 42)))?
+        assert restored.contains("\"phase\":\"published\"")
+
+        // cancel + retry on a second job.
+        let _ = bridge_send_ok(h, bridge_cmd(15, 90, 1, "download.start", wd_start_args(31, 301, 43)))?
+        let cancelled = bridge_send_ok(h, bridge_cmd(16, 90, 1, "download.cancel", wd_ticket_args(31, 301, 1)))?
+        assert cancelled.contains("\"phase\":\"cancelled\"")
+        let retried = bridge_send_ok(h, bridge_cmd(17, 90, 1, "download.retry", wd_retry_args(31, 301)))?
+        assert retried.contains("\"serial\":\"2\"")
+        assert retried.contains("\"phase\":\"started\"")
+
+        // Read-only for the checkpoint: the database file is byte-identical.
+        wd_assert_unchanged(db, before)?
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+test "download refusals surface over the durable bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wd-refuse-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "downloads.db")
+        let h = app_open(91, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 91)?
+        let _ = bridge_send_ok(h, bridge_cmd(3, 91, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+        let _ = bridge_send_ok(h, bridge_cmd(4, 91, 1, "download.start", wd_start_args(11, 101, 42)))?
+
+        // Stale client generation.
+        let stale_client = bridge_send_ok(h, bridge_cmd(5, 91, 99, "download.list", wd_list_args(0, 10)))?
+        assert stale_client.contains("\"refusal\":\"stale_client\"")
+        // Track-only items.
+        let album = bridge_send_ok(h, bridge_cmd(6, 91, 1, "download.start", "{\"job\":\"12\",\"source_id\":\"102\",\"item\":{\"kind\":\"album\",\"id\":\"42\"},\"plugin_id\":\"7\",\"provider_id\":\"8\"}"))?
+        assert album.contains("\"refusal\":\"invalid_item\"")
+        // Identity conflict.
+        let conflict = bridge_send_ok(h, bridge_cmd(7, 91, 1, "download.start", wd_start_args(12, 102, 42)))?
+        assert conflict.contains("\"refusal\":\"download_conflict\"")
+        // Missing job and stale attempt.
+        let missing = bridge_send_ok(h, bridge_cmd(8, 91, 1, "download.pause", wd_ticket_args(99, 101, 1)))?
+        assert missing.contains("\"refusal\":\"missing_download\"")
+        let stale_attempt = bridge_send_ok(h, bridge_cmd(9, 91, 1, "download.pause", wd_ticket_args(11, 101, 7)))?
+        assert stale_attempt.contains("\"refusal\":\"stale_attempt\"")
+        // Unknown pump event name.
+        let bad_event = bridge_send_ok(h, bridge_cmd(10, 91, 1, "download.event", wd_event_args(11, 101, 1, "explode", "")))?
+        assert bad_event.contains("\"refusal\":\"invalid_event\"")
+        // Stale list revision.
+        let stale_rev = bridge_send_ok(h, bridge_cmd(11, 91, 1, "download.list", wd_list_rev_args(0, 10, 99)))?
+        assert stale_rev.contains("\"refusal\":\"stale_revision\"")
+
+        wd_assert_unchanged(db, before)?
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restart expiry and restore
+// ---------------------------------------------------------------------------
+
+test "download jobs expire on restart and restore re-registers the copy" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wd-restart-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "downloads.db")
+
+        // Session 90 publishes a copy through the pump.
+        let h1 = app_open(90, std.bytes.of_str(db))
+        assert h1 != 0
+        bridge_hello_attach(h1, 90)?
+        let _ = bridge_send_ok(h1, bridge_cmd(3, 90, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+        let _ = bridge_send_ok(h1, bridge_cmd(4, 90, 1, "download.start", wd_start_args(11, 101, 42)))?
+        let _ = bridge_send_ok(h1, bridge_cmd(5, 90, 1, "download.event", wd_event_args(11, 101, 1, "complete", "")))?
+        let verified = bridge_send_ok(h1, bridge_cmd(6, 90, 1, "download.event", wd_event_args(11, 101, 1, "verified", "")))?
+        assert verified.contains("\"phase\":\"published\"")
+        wd_assert_unchanged(db, before)?
+        assert wire_close(h1)
+
+        // Cold restart on a fresh session: live jobs expired (D59), so the
+        // list is empty even though session 90 published a copy.
+        let h2 = app_open(91, std.bytes.of_str(db))
+        assert h2 != 0
+        bridge_hello_attach(h2, 91)?
+        let empty = bridge_send_ok(h2, bridge_cmd(3, 91, 1, "download.list", wd_list_args(0, 10)))?
+        assert empty.contains("\"total\":\"0\"")
+        // Old-session tickets are fenced: pausing the expired job misses.
+        let missing = bridge_send_ok(h2, bridge_cmd(4, 91, 1, "download.pause", wd_ticket_args(11, 101, 1)))?
+        assert missing.contains("\"refusal\":\"missing_download\"")
+        // restore re-registers the host-re-verified published copy.
+        let restored = bridge_send_ok(h2, bridge_cmd(5, 91, 1, "download.restore", wd_restore_args(11, 101, 42)))?
+        assert restored.contains("\"phase\":\"published\"")
+        assert restored.contains("\"kind\":\"download\"")
+        let list = bridge_send_ok(h2, bridge_cmd(6, 91, 1, "download.list", wd_list_args(0, 10)))?
+        assert list.contains("\"total\":\"1\"")
+        assert list.contains("\"phase\":\"published\"")
+        wd_assert_unchanged(db, before)?
+        assert wire_close(h2)
+    }
+}

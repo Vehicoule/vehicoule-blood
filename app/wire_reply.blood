@@ -12,6 +12,21 @@ pub enum ReplyRefusal {
     InvalidSetting
     /// A lyrics.project chunk would push the transfer past its byte bound.
     LyricsTooLarge
+    /// A download command's source_id or attempt serial does not match the
+    /// current registration, so the ticket is stale (D34).
+    StaleAttempt
+    /// No download registration exists for the named job.
+    MissingDownload
+    /// The session's bound on unfinished download jobs was reached.
+    DownloadBound
+    /// A job, source or item identity collides with another registration or
+    /// with a published copy owned by another item.
+    DownloadConflict
+    /// download.start/download.restore named a non-track item; provider
+    /// downloads are track-only.
+    InvalidItem
+    /// download.event carried an unknown event or error name.
+    InvalidEvent
 }
 
 @derive(Copy, Eq)
@@ -241,6 +256,12 @@ priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
         .InvalidName => "invalid_name"
         .InvalidSetting => "invalid_setting"
         .LyricsTooLarge => "lyrics_too_large"
+        .StaleAttempt => "stale_attempt"
+        .MissingDownload => "missing_download"
+        .DownloadBound => "download_bound"
+        .DownloadConflict => "download_conflict"
+        .InvalidItem => "invalid_item"
+        .InvalidEvent => "invalid_event"
     }
 }
 

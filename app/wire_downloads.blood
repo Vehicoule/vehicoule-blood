@@ -1,0 +1,1055 @@
+namespace app
+
+// API v1 download.* ops (M6 provider downloads, milestone 1: Blood core + wire).
+//
+// The ops route through their own strict decoder (the Wave-4 extension
+// pattern), so the core decode path in app/wire_command.blood stays
+// byte-for-byte untouched for every existing command. The session hook in
+// app/wire_session.blood dispatch routes download.* op names here.
+//
+// Envelope (identical to core API v1 commands; all u64s are canonical decimal
+// strings, the command bound is MAX_WIRE_COMMAND_BYTES = 4096 UTF-8 bytes, and
+// duplicate or unknown keys are refused):
+//   {"v":1,"kind":"command","id":"<u64>","session":"<u64>",
+//    "client":{"session":"<u64>","generation":"<u64>"},"op":"<op>","args":{...}}
+//
+// Ops (host-minted canonical u64 identities; Blood never mints job or source
+// IDs because published files survive restarts):
+//   download.start   {job, source_id, item:{kind,id}, plugin_id, provider_id}
+//                    -> value {job, source_id, attempt:{job,serial}, phase}
+//   download.list    {start, limit, revision?}
+//                    -> value {revision, total, has_more, rows:[{job, source_id,
+//                       item, phase, bytes, attempt:{job,serial}, error?}]}
+//   download.pause   {job, source_id, attempt:{job,serial}}
+//                    -> value {job, phase, attempt:{job,serial}}
+//   download.resume  {job, source_id, attempt:{job,serial}}
+//                    -> value {job, phase, attempt:{job,serial}} (new serial, D34)
+//   download.cancel  {job, source_id, attempt:{job,serial}}
+//                    -> value {job, phase}; unknown job is an idempotent noop
+//   download.retry   {job, source_id}
+//                    -> value {job, source_id, attempt:{job,serial}, phase}
+//   download.remove  {job, source_id, attempt:{job,serial}}
+//                    -> value {job, phase}; applies Revoked (unlinks a published
+//                       Source.Download) then retires the registration
+//   download.event   {job, source_id, attempt:{job,serial}, event, bytes?, error?}
+//                    -> value {job, phase, bytes, error?}; stale or foreign
+//                       pump events are silent noops (change:null, no value)
+//   download.restore {job, source_id, item:{kind,id}}
+//                    -> value {job, source_id, phase:"published"}
+//
+// item is track-only: any other media kind refuses invalid_item. plugin_id and
+// provider_id are host-minted identities the host persists for re-resolution;
+// Blood validates their canonical form and does not store them (the ticket
+// carries only job, source and item).
+//
+// Accepted download.event names (the host pump carries transfer callbacks
+// only; pause, resume, cancel and revoke transitions go through their
+// dedicated ops): "progress" (bytes required), "complete", "verified",
+// "verification_failed", "failed" (error required). Accepted error names for
+// "failed": "cancelled", "revoked", "identity_mismatch", "corrupted",
+// "transfer", "unsupported". Any other event or error name refuses
+// invalid_event; bytes on a non-progress event or error on a non-failed event
+// also refuses invalid_event.
+//
+// Refusals: stale_client (envelope gates), stale_revision (download.list
+// continuation), stale_attempt (source_id or attempt serial mismatch),
+// missing_download (pause/resume/retry on an unknown job), download_bound
+// (unfinished-job bound reached), download_conflict (identity collision or a
+// published copy owned by another item), invalid_item, invalid_event.
+//
+// Events: only the phase transitions "started" (download.start/retry minting a
+// fresh attempt), "published", "failed", "cancelled" and "revoked" emit one
+// wire event each, as a second envelope after the result:
+//   {"v":1,"kind":"event","session":"<u64>","seq":"<n>",
+//    "change":{"kind":"download","job":"<u64>","phase":"<transition>",
+//              "item":{"kind":"track","id":"<u64>"}}}
+// seq increases across all wire events of the session. Progress never emits
+// an event. Every result carries change:null; the value shapes above carry
+// the op payload. Phase strings in values and list rows are the lowercase
+// DownloadPhase names: idle, active, paused, verifying, published, cancelled,
+// failed, revoked.
+//
+// Persistence: every download.* op is session-local (D59) and classified
+// non-mutating for the durable bridge (probes/bridge/durable.blood): no
+// checkpoint write, no schema change. download_revision increments on every
+// applied mutation except progress samples and fences download.list
+// continuations (stale_revision).
+
+/// Maximum unfinished (active, paused or verifying) download jobs one wire
+/// session registers at once. Terminal jobs never count against the bound.
+pub const MAX_WIRE_DOWNLOAD_ACTIVE: u64 = 3
+
+// --- Command arguments ---
+
+/// The attempt identity carried by ticket-refusing download commands.
+@derive(Copy, Eq)
+pub struct WireDownloadAttempt {
+    pub job: u64
+    pub serial: u64
+}
+
+/// The host-minted identities carried by download.start.
+@derive(Copy, Eq)
+pub struct WireDownloadStart {
+    pub job: u64
+    pub source_id: u64
+    pub item: WireItem
+    pub plugin_id: u64
+    pub provider_id: u64
+}
+
+/// The bounded page window carried by download.list.
+@derive(Copy, Eq)
+pub struct WireDownloadList {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the download revision matches.
+    pub revision: Option<u64>
+}
+
+/// The ticket carried by download.pause/resume/cancel/remove.
+@derive(Copy, Eq)
+pub struct WireDownloadTicketArgs {
+    pub job: u64
+    pub source_id: u64
+    pub attempt: WireDownloadAttempt
+}
+
+/// The identities carried by download.retry.
+@derive(Copy, Eq)
+pub struct WireDownloadRetry {
+    pub job: u64
+    pub source_id: u64
+}
+
+/// The host pump callback carried by download.event. Event and error names are
+/// validated at dispatch so unknown names refuse invalid_event.
+@derive(Eq)
+pub struct WireDownloadEventArgs {
+    pub job: u64
+    pub source_id: u64
+    pub attempt: WireDownloadAttempt
+    pub event: str
+    pub bytes: Option<u64>
+    pub error: Option<str>
+}
+
+/// The identities carried by download.restore.
+@derive(Copy, Eq)
+pub struct WireDownloadRestore {
+    pub job: u64
+    pub source_id: u64
+    pub item: WireItem
+}
+
+/// A decoded download operation and its typed arguments.
+@derive(Eq)
+pub enum WireDownloadOp {
+    Start { args: WireDownloadStart }
+    List { args: WireDownloadList }
+    Pause { args: WireDownloadTicketArgs }
+    Resume { args: WireDownloadTicketArgs }
+    Cancel { args: WireDownloadTicketArgs }
+    Retry { args: WireDownloadRetry }
+    Remove { args: WireDownloadTicketArgs }
+    Event { args: WireDownloadEventArgs }
+    Restore { args: WireDownloadRestore }
+}
+
+/// A strictly decoded download command. The version is always 1.
+@derive(Eq)
+pub struct WireDownloadCommand {
+    pub v: u64
+    pub id: u64
+    pub session: u64
+    pub client: Option<WireClient>
+    pub op: WireDownloadOp
+}
+
+// --- Op detection (lenient) ---
+
+priv fn wire_download_known_op(op: str) -> bool {
+    match op {
+        "download.start" => true
+        "download.list" => true
+        "download.pause" => true
+        "download.resume" => true
+        "download.cancel" => true
+        "download.retry" => true
+        "download.remove" => true
+        "download.event" => true
+        "download.restore" => true
+        _ => false
+    }
+}
+
+priv fn wire_download_op_name_or_fail(data: str) -> Option<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(data))
+    let next = cursor.next_doc()?
+    let .Some(root) = next else { return .None }
+    let field = root.get_field("op")?
+    let .Some(op_cursor) = field else { return .None }
+    let name = op_cursor.as_str()?
+    if wire_download_known_op(name) { .Some(name) } else { .None }
+}
+
+/// Leniently return the download op name when `data` carries one, so the
+/// session can route it here. Anything unparseable, oversized, or
+/// non-download returns None and falls through to the core decoder untouched.
+pub fn wire_download_op_name(data: str) -> Option<str> {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { return .None }
+    wire_download_op_name_or_fail(data) ?? .None
+}
+
+// --- Strict decoding (mirrors app/wire_command.blood) ---
+
+priv fn wire_download_decode_attempt(c: std.json.Cursor) -> WireDownloadAttempt fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "serial"])?
+    WireDownloadAttempt {
+        job: wire_u64(wire_required(c, "job")?)?,
+        serial: wire_u64(wire_required(c, "serial")?)?
+    }
+}
+
+priv fn wire_download_decode_start(c: std.json.Cursor) -> WireDownloadStart fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "source_id", "item", "plugin_id", "provider_id"])?
+    WireDownloadStart {
+        job: wire_u64(wire_required(c, "job")?)?,
+        source_id: wire_u64(wire_required(c, "source_id")?)?,
+        item: wire_item(wire_required(c, "item")?)?,
+        plugin_id: wire_u64(wire_required(c, "plugin_id")?)?,
+        provider_id: wire_u64(wire_required(c, "provider_id")?)?
+    }
+}
+
+priv fn wire_download_decode_list(c: std.json.Cursor) -> WireDownloadList fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision"])?
+    let revision: Option<u64> = match c.get_field("revision")? {
+        .Some(value) => {
+            if value.kind()? == .Null { .None } else { .Some(wire_u64(value)?) }
+        }
+        .None => .None
+    }
+    WireDownloadList {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision
+    }
+}
+
+priv fn wire_download_decode_ticket_args(c: std.json.Cursor) -> WireDownloadTicketArgs fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "source_id", "attempt"])?
+    WireDownloadTicketArgs {
+        job: wire_u64(wire_required(c, "job")?)?,
+        source_id: wire_u64(wire_required(c, "source_id")?)?,
+        attempt: wire_download_decode_attempt(wire_required(c, "attempt")?)?
+    }
+}
+
+priv fn wire_download_decode_retry(c: std.json.Cursor) -> WireDownloadRetry fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "source_id"])?
+    WireDownloadRetry {
+        job: wire_u64(wire_required(c, "job")?)?,
+        source_id: wire_u64(wire_required(c, "source_id")?)?
+    }
+}
+
+priv fn wire_download_decode_event(c: std.json.Cursor) -> WireDownloadEventArgs fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "source_id", "attempt", "event", "bytes", "error"])?
+    let bytes: Option<u64> = match c.get_field("bytes")? {
+        .Some(value) => {
+            if value.kind()? == .Null { .None } else { .Some(wire_u64(value)?) }
+        }
+        .None => .None
+    }
+    let error: Option<str> = match c.get_field("error")? {
+        .Some(value) => {
+            if value.kind()? == .Null { .None } else { .Some(wire_string(value)?) }
+        }
+        .None => .None
+    }
+    WireDownloadEventArgs {
+        job: wire_u64(wire_required(c, "job")?)?,
+        source_id: wire_u64(wire_required(c, "source_id")?)?,
+        attempt: wire_download_decode_attempt(wire_required(c, "attempt")?)?,
+        event: wire_string(wire_required(c, "event")?)?,
+        bytes,
+        error
+    }
+}
+
+priv fn wire_download_decode_restore(c: std.json.Cursor) -> WireDownloadRestore fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["job", "source_id", "item"])?
+    WireDownloadRestore {
+        job: wire_u64(wire_required(c, "job")?)?,
+        source_id: wire_u64(wire_required(c, "source_id")?)?,
+        item: wire_item(wire_required(c, "item")?)?
+    }
+}
+
+priv fn wire_download_decode_cursor(c: std.json.Cursor) -> WireDownloadCommand fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
+    let version = wire_version(wire_required(c, "v")?)?
+    let kind = wire_string(wire_required(c, "kind")?)?
+    if kind != "command" { fail WireDecodeError.Malformed }
+    let id = wire_u64(wire_required(c, "id")?)?
+    let session = wire_u64(wire_required(c, "session")?)?
+    let op = wire_string(wire_required(c, "op")?)?
+    let args = wire_required(c, "args")?
+    if !wire_download_known_op(op) { fail WireDecodeError.UnknownOp }
+    // Every download op requires the attached client; hello/attach never route here.
+    let client_cursor = c.get_field("client")?
+    let .Some(client_value) = client_cursor else { fail WireDecodeError.Malformed }
+    let client = wire_client(client_value)?
+
+    let operation: WireDownloadOp = match op {
+        "download.start" => .Start { args: wire_download_decode_start(args)? },
+        "download.list" => .List { args: wire_download_decode_list(args)? },
+        "download.pause" => .Pause { args: wire_download_decode_ticket_args(args)? },
+        "download.resume" => .Resume { args: wire_download_decode_ticket_args(args)? },
+        "download.cancel" => .Cancel { args: wire_download_decode_ticket_args(args)? },
+        "download.retry" => .Retry { args: wire_download_decode_retry(args)? },
+        "download.remove" => .Remove { args: wire_download_decode_ticket_args(args)? },
+        "download.event" => .Event { args: wire_download_decode_event(args)? },
+        "download.restore" => .Restore { args: wire_download_decode_restore(args)? },
+        _ => fail WireDecodeError.UnknownOp
+    }
+    WireDownloadCommand { v: version, id, session, client: .Some(client), op: move operation }
+}
+
+/// Decode one complete strict download command without I/O or mutation.
+pub fn wire_download_decode(data: str) -> WireDownloadCommand fails { WireDecodeError } {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { fail WireDecodeError.TooLarge }
+    let bytes = std.bytes.of_str(data)
+    let cursor = std.json.Cursor.new(bytes)
+    try {
+        let next = cursor.next_doc()?
+        let .Some(root) = next else { fail WireDecodeError.Malformed }
+        let command = wire_download_decode_cursor(root)?
+        if !cursor.at_end() { fail WireDecodeError.Malformed }
+        command
+    } catch {
+        std.json.Bad { .. } => fail WireDecodeError.Malformed
+        _ => ?
+    }
+}
+
+// --- Domain string mappings ---
+
+priv fn wire_download_phase_str(phase: vehicoule.DownloadPhase) -> str {
+    match phase {
+        .Idle => "idle"
+        .Active => "active"
+        .Paused => "paused"
+        .Verifying => "verifying"
+        .Published => "published"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+        .Revoked => "revoked"
+    }
+}
+
+priv fn wire_download_error_str(error: vehicoule.DownloadError) -> str {
+    match error {
+        .Cancelled => "cancelled"
+        .Revoked => "revoked"
+        .IdentityMismatch => "identity_mismatch"
+        .Corrupted => "corrupted"
+        .Transfer => "transfer"
+        .Unsupported => "unsupported"
+    }
+}
+
+priv fn wire_download_error_parse(name: str) -> Option<vehicoule.DownloadError> {
+    match name {
+        "cancelled" => .Some(.Cancelled)
+        "revoked" => .Some(.Revoked)
+        "identity_mismatch" => .Some(.IdentityMismatch)
+        "corrupted" => .Some(.Corrupted)
+        "transfer" => .Some(.Transfer)
+        "unsupported" => .Some(.Unsupported)
+        _ => .None
+    }
+}
+
+priv fn wire_download_event_known(name: str) -> bool {
+    match name {
+        "progress" => true
+        "complete" => true
+        "verified" => true
+        "verification_failed" => true
+        "failed" => true
+        _ => false
+    }
+}
+
+// --- Ticket fencing ---
+
+/// Reconstruct the registered ticket for a ticket-refusing command and fence
+/// the carried source_id and attempt serial. An unknown job returns .None (the
+/// caller maps it to missing_download or a silent noop); any mismatch fails
+/// stale_attempt so a forged ticket never acts on a registration that reused
+/// the job ID.
+priv fn wire_download_fence(w: WireSession, job: u64, source_id: u64, attempt: WireDownloadAttempt) -> Option<DownloadTicket> fails { ReplyRefusal } {
+    let .Some(ticket) = w.downloads.job_ticket(job) else { return .None }
+    if ticket.source_id != source_id { fail ReplyRefusal.StaleAttempt }
+    if attempt.job != job { fail ReplyRefusal.StaleAttempt }
+    let .Some(current) = w.downloads.attempt(ticket) else { fail ReplyRefusal.StaleAttempt }
+    if current.serial() != attempt.serial { fail ReplyRefusal.StaleAttempt }
+    .Some(ticket)
+}
+
+/// The event-pump variant of the fence: every identity mismatch is a silent
+/// noop (None), because stale or foreign pump events never refuse.
+priv fn wire_download_pump_ticket(w: WireSession, job: u64, source_id: u64, attempt: WireDownloadAttempt) -> Option<DownloadTicket> {
+    let .Some(ticket) = w.downloads.job_ticket(job) else { return .None }
+    if ticket.source_id != source_id { return .None }
+    if attempt.job != job { return .None }
+    let .Some(current) = w.downloads.attempt(ticket) else { return .None }
+    if current.serial() != attempt.serial { return .None }
+    .Some(ticket)
+}
+
+// --- Session state helpers ---
+
+/// Begin a registration through the session coordinator. The coordinator is
+/// taken out so it can be mutated and restored on every exit path. Refusals
+/// collapse to the wire refusal they map to; attempt exhaustion returns .None
+/// so the caller replies with the not_ready protocol error.
+priv fn WireSession.begin_download(mut w: WireSession, s: u64, job: u64, source_id: u64, item: vehicoule.Item) -> Option<DownloadBegin> fails { ReplyRefusal } {
+    let downloads = std.mem.replace(mut w.downloads, DownloadCoordinator.new(s, MAX_WIRE_DOWNLOAD_ACTIVE))
+    let begun = downloads.begin(job, source_id, item) catch {
+        DownloadBoundReached { .. } => {
+            w.downloads = move downloads
+            fail ReplyRefusal.DownloadBound
+        }
+        DownloadConflict { .. } => {
+            w.downloads = move downloads
+            fail ReplyRefusal.DownloadConflict
+        }
+        DownloadAttemptExhausted { .. } => {
+            w.downloads = move downloads
+            return .None
+        }
+    }
+    w.downloads = move downloads
+    .Some(begun)
+}
+
+/// Apply one host event through the session coordinator and device catalog.
+/// Both fields are taken out so they can be mutated together and restored on
+/// every exit path; a source conflict leaves the job in verification (D31).
+priv fn WireSession.apply_download_event(mut w: WireSession, s: u64, ticket: DownloadTicket, event: vehicoule.DownloadEvent) -> DownloadChange fails { vehicoule.SourceConflict } {
+    let downloads = std.mem.replace(mut w.downloads, DownloadCoordinator.new(s, MAX_WIRE_DOWNLOAD_ACTIVE))
+    let catalog = std.mem.replace(mut w.device_catalog, vehicoule.Catalog.for_host())
+    let change = downloads.event(mut catalog, ticket, event) catch { vehicoule.SourceConflict { existing } => {
+        w.downloads = move downloads
+        w.device_catalog = move catalog
+        fail vehicoule.SourceConflict { existing }
+    } }
+    w.downloads = move downloads
+    w.device_catalog = move catalog
+    change
+}
+
+// --- Reply encoding (mirrors app/wire_reply.blood) ---
+
+@derive(std.Json)
+priv struct ReplyDownloadAttempt {
+    job: str
+    serial: str
+}
+
+priv fn reply_download_attempt(attempt: vehicoule.DownloadAttempt) -> ReplyDownloadAttempt {
+    ReplyDownloadAttempt { job: reply_u64(attempt.job()), serial: reply_u64(attempt.serial()) }
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadStartValue {
+    job: str
+    source_id: str
+    attempt: ReplyDownloadAttempt
+    phase: str
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadStartResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadStartValue
+}
+
+/// Encode a download.start / download.retry reply value.
+priv fn wire_download_start_result(id: u64, session: u64, job: u64, source_id: u64, attempt: vehicoule.DownloadAttempt, move phase: str) -> str {
+    std.json.encode(ReplyDownloadStartResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadStartValue {
+            job: reply_u64(job),
+            source_id: reply_u64(source_id),
+            attempt: reply_download_attempt(attempt),
+            phase
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadRow {
+    job: str
+    source_id: str
+    item: ReplyItem
+    phase: str
+    bytes: str
+    @std.Json(omit_empty)
+    attempt: Option<ReplyDownloadAttempt>
+    @std.Json(omit_empty)
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadListValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyDownloadRow>
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadListResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadListValue
+}
+
+priv fn reply_download_row(row: DownloadJobRow) -> ReplyDownloadRow {
+    let attempt: Option<ReplyDownloadAttempt> = match row.attempt {
+        .Some(a) => .Some(reply_download_attempt(a))
+        .None => .None
+    }
+    let error: Option<str> = match row.error {
+        .Some(e) => .Some(wire_download_error_str(e))
+        .None => .None
+    }
+    ReplyDownloadRow {
+        job: reply_u64(row.ticket.job),
+        source_id: reply_u64(row.ticket.source_id),
+        item: reply_item(row.ticket.item),
+        phase: wire_download_phase_str(row.phase),
+        bytes: reply_u64(row.bytes),
+        attempt: move attempt,
+        error: move error
+    }
+}
+
+/// Encode a download.list reply: the stable download revision, the total, the
+/// continuation flag and one bounded page of rows in registration order.
+/// Read-only: null change and no event.
+priv fn wire_download_list(id: u64, session: u64, revision: u64, total: u64, has_more: bool, move rows: Vec<ReplyDownloadRow>) -> str {
+    std.json.encode(ReplyDownloadListResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadListValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move rows
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadPauseValue {
+    job: str
+    phase: str
+    attempt: ReplyDownloadAttempt
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadPauseResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadPauseValue
+}
+
+/// Encode a download.pause / download.resume reply value.
+priv fn wire_download_pause_result(id: u64, session: u64, job: u64, move phase: str, attempt: vehicoule.DownloadAttempt) -> str {
+    std.json.encode(ReplyDownloadPauseResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadPauseValue {
+            job: reply_u64(job),
+            phase,
+            attempt: reply_download_attempt(attempt)
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadJobPhaseValue {
+    job: str
+    phase: str
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadJobPhaseResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadJobPhaseValue
+}
+
+/// Encode a download.cancel / download.remove reply value.
+priv fn wire_download_job_phase_result(id: u64, session: u64, job: u64, move phase: str) -> str {
+    std.json.encode(ReplyDownloadJobPhaseResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadJobPhaseValue { job: reply_u64(job), phase }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadPumpValue {
+    job: str
+    phase: str
+    bytes: str
+    @std.Json(omit_empty)
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadPumpResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadPumpValue
+}
+
+/// Encode a download.event pump reply value.
+priv fn wire_download_pump_result(id: u64, session: u64, job: u64, move phase: str, bytes: u64, move error: Option<str>) -> str {
+    std.json.encode(ReplyDownloadPumpResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadPumpValue {
+            job: reply_u64(job),
+            phase,
+            bytes: reply_u64(bytes),
+            error
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadRestoreValue {
+    job: str
+    source_id: str
+    phase: str
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadRestoreResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyDownloadRestoreValue
+}
+
+/// Encode a download.restore reply value; the phase is always "published".
+priv fn wire_download_restore_result(id: u64, session: u64, job: u64, source_id: u64) -> str {
+    std.json.encode(ReplyDownloadRestoreResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyDownloadRestoreValue {
+            job: reply_u64(job),
+            source_id: reply_u64(source_id),
+            phase: "published"
+        }
+    })
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadChange {
+    kind: str
+    job: str
+    phase: str
+    item: ReplyItem
+}
+
+@derive(std.Json)
+priv struct ReplyDownloadEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplyDownloadChange
+}
+
+/// Encode the kind:"download" wire event emitted only on the phase transitions
+/// started, published, failed, cancelled and revoked, with increasing seq.
+priv fn wire_download_transition_event(session: u64, seq: u64, job: u64, move phase: str, item: vehicoule.Item) -> str {
+    std.json.encode(ReplyDownloadEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: ReplyDownloadChange {
+            kind: "download",
+            job: reply_u64(job),
+            phase,
+            item: reply_item(item)
+        }
+    })
+}
+
+// --- Dispatch ---
+
+/// Route one download command through the same envelope checks as core ops:
+/// strict decode, session match, request-id dedupe, ready gate, and attached
+/// client. Download ops are decoded by this file so the core WireCommand
+/// decoder and all existing commands keep their exact byte-level behavior.
+pub fn WireSession.dispatch_downloads(mut w: WireSession, data: str, s: u64) -> Vec<str> {
+    let cmd = wire_download_decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    match cmd.op {
+        .Start { args } => w.dispatch_download_start(id, s, args),
+        .List { args } => w.dispatch_download_list(id, s, args),
+        .Pause { args } => w.dispatch_download_pause(id, s, args),
+        .Resume { args } => w.dispatch_download_resume(id, s, args),
+        .Cancel { args } => w.dispatch_download_cancel(id, s, args),
+        .Retry { args } => w.dispatch_download_retry(id, s, args),
+        .Remove { args } => w.dispatch_download_remove(id, s, args),
+        .Event { args } => w.dispatch_download_event(id, s, args),
+        .Restore { args } => w.dispatch_download_restore(id, s, args)
+    }
+}
+
+priv fn WireSession.dispatch_download_start(mut w: WireSession, id: u64, s: u64, args: WireDownloadStart) -> Vec<str> {
+    // Provider downloads are track-only in this milestone.
+    match args.item {
+        .Track { .. } => {}
+        _ => return [wire_refused(id, s, .InvalidItem)]
+    }
+    let item = wire_domain_item(args.item)
+    let begun = w.begin_download(s, args.job, args.source_id, item) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(b) = begun else { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    match b {
+        .Started { ticket, attempt } => {
+            w.download_revision += 1
+            w.seq += 1
+            [
+                wire_download_start_result(id, s, args.job, args.source_id, attempt, "active"),
+                wire_download_transition_event(s, w.seq, args.job, "started", ticket.item)
+            ]
+        }
+        .Existing { ticket, attempt } => {
+            // Repeating a begin for a live or published registration is an
+            // idempotent no-op: same identities, current attempt, no event.
+            let phase = w.downloads.phase(ticket) ?? vehicoule.DownloadPhase.Idle
+            [wire_download_start_result(id, s, args.job, args.source_id, attempt, wire_download_phase_str(phase))]
+        }
+    }
+}
+
+priv fn WireSession.dispatch_download_list(w: WireSession, id: u64, s: u64, args: WireDownloadList) -> Vec<str> {
+    if args.revision is .Some(revision) {
+        if w.download_revision != revision { return [wire_refused(id, s, .StaleRevision)] }
+    }
+    let all = w.downloads.rows()
+    let total = all.len()
+    let cap = std.num.min(args.limit, MAX_BROWSE_PAGE)
+    let rows: Vec<ReplyDownloadRow> = Vec.new()
+    let i = args.start
+    while i < total && rows.len() < cap {
+        rows.push(reply_download_row(all[i]))
+        i += 1
+    }
+    let has_more = i < total
+    [wire_download_list(id, s, w.download_revision, total, has_more, move rows)]
+}
+
+priv fn WireSession.dispatch_download_pause(mut w: WireSession, id: u64, s: u64, args: WireDownloadTicketArgs) -> Vec<str> {
+    let ticket = wire_download_fence(w, args.job, args.source_id, args.attempt) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(t) = ticket else { return [wire_refused(id, s, .MissingDownload)] }
+    let .Some(current) = w.downloads.attempt(t) else { return [wire_refused(id, s, .StaleAttempt)] }
+    let change = w.apply_download_event(s, t, .Pause { attempt: current }) catch { vehicoule.SourceConflict { .. } => {
+        return [wire_refused(id, s, .DownloadConflict)]
+    } }
+    // Pause is a mutation but not an event transition: no wire event.
+    match change {
+        .Paused { .. } => { w.download_revision += 1 }
+        _ => {}
+    }
+    let phase = w.downloads.phase(t) ?? vehicoule.DownloadPhase.Idle
+    let .Some(after) = w.downloads.attempt(t) else { return [wire_refused(id, s, .StaleAttempt)] }
+    [wire_download_pause_result(id, s, args.job, wire_download_phase_str(phase), after)]
+}
+
+priv fn WireSession.dispatch_download_resume(mut w: WireSession, id: u64, s: u64, args: WireDownloadTicketArgs) -> Vec<str> {
+    let ticket = wire_download_fence(w, args.job, args.source_id, args.attempt) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(t) = ticket else { return [wire_refused(id, s, .MissingDownload)] }
+    let .Some(current) = w.downloads.attempt(t) else { return [wire_refused(id, s, .StaleAttempt)] }
+    // Resume keeps the byte count and mints a fresh attempt serial (D34); the
+    // reply carries the new serial so the host retags every later callback.
+    let change = w.apply_download_event(s, t, .Resume { attempt: current }) catch { vehicoule.SourceConflict { .. } => {
+        return [wire_refused(id, s, .DownloadConflict)]
+    } }
+    match change {
+        .Resumed { .. } => { w.download_revision += 1 }
+        _ => {}
+    }
+    let phase = w.downloads.phase(t) ?? vehicoule.DownloadPhase.Idle
+    let .Some(after) = w.downloads.attempt(t) else { return [wire_refused(id, s, .StaleAttempt)] }
+    [wire_download_pause_result(id, s, args.job, wire_download_phase_str(phase), after)]
+}
+
+priv fn WireSession.dispatch_download_cancel(mut w: WireSession, id: u64, s: u64, args: WireDownloadTicketArgs) -> Vec<str> {
+    let ticket = wire_download_fence(w, args.job, args.source_id, args.attempt) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    // Unknown jobs are idempotent no-ops: repeated terminal operations never
+    // refuse (the design lists only stale_attempt for cancel).
+    let .Some(t) = ticket else { return [reply_noop(id, s)] }
+    let .Some(current) = w.downloads.attempt(t) else { return [reply_noop(id, s)] }
+    let change = w.apply_download_event(s, t, .Cancel { attempt: current }) catch { vehicoule.SourceConflict { .. } => {
+        return [wire_refused(id, s, .DownloadConflict)]
+    } }
+    let transitioned = match change {
+        .Cancelled { .. } => true
+        _ => false
+    }
+    if transitioned {
+        w.download_revision += 1
+        w.seq += 1
+        return [
+            wire_download_job_phase_result(id, s, args.job, "cancelled"),
+            wire_download_transition_event(s, w.seq, args.job, "cancelled", t.item)
+        ]
+    }
+    // Terminal or out-of-phase cancel: read back the current phase, change:null.
+    let phase = w.downloads.phase(t) ?? vehicoule.DownloadPhase.Idle
+    [wire_download_job_phase_result(id, s, args.job, wire_download_phase_str(phase))]
+}
+
+priv fn WireSession.dispatch_download_retry(mut w: WireSession, id: u64, s: u64, args: WireDownloadRetry) -> Vec<str> {
+    let .Some(t) = w.downloads.job_ticket(args.job) else { return [wire_refused(id, s, .MissingDownload)] }
+    if t.source_id != args.source_id { return [wire_refused(id, s, .StaleAttempt)] }
+    let begun = w.begin_download(s, args.job, args.source_id, t.item) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(b) = begun else { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    match b {
+        .Started { ticket, attempt } => {
+            // A dead registration restarts with a fresh attempt on the same
+            // identities (D34).
+            w.download_revision += 1
+            w.seq += 1
+            [
+                wire_download_start_result(id, s, args.job, args.source_id, attempt, "active"),
+                wire_download_transition_event(s, w.seq, args.job, "started", ticket.item)
+            ]
+        }
+        .Existing { ticket, attempt } => {
+            // Retrying a live or published registration changes nothing.
+            let phase = w.downloads.phase(ticket) ?? vehicoule.DownloadPhase.Idle
+            [wire_download_start_result(id, s, args.job, args.source_id, attempt, wire_download_phase_str(phase))]
+        }
+    }
+}
+
+priv fn WireSession.dispatch_download_remove(mut w: WireSession, id: u64, s: u64, args: WireDownloadTicketArgs) -> Vec<str> {
+    let ticket = wire_download_fence(w, args.job, args.source_id, args.attempt) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(t) = ticket else { return [reply_noop(id, s)] }
+    let .Some(current) = w.downloads.attempt(t) else { return [reply_noop(id, s)] }
+    // Revoke first: a published copy unlinks its Source.Download from the
+    // device catalog (D31) before the registration retires.
+    let change = w.apply_download_event(s, t, .Revoked { attempt: current }) catch { vehicoule.SourceConflict { .. } => {
+        return [wire_refused(id, s, .DownloadConflict)]
+    } }
+    let phase = w.downloads.phase(t) ?? vehicoule.DownloadPhase.Idle
+    let transitioned = match change {
+        .Revoked { .. } => true
+        _ => false
+    }
+    // Retire the registration; the job and source identities stay reserved for
+    // the session so late callbacks cannot publish over a reused identity.
+    let _ = w.downloads.remove(t)
+    // The row leaves every list page, so the revision always advances.
+    w.download_revision += 1
+    if transitioned {
+        w.seq += 1
+        return [
+            wire_download_job_phase_result(id, s, args.job, wire_download_phase_str(phase)),
+            wire_download_transition_event(s, w.seq, args.job, "revoked", t.item)
+        ]
+    }
+    [wire_download_job_phase_result(id, s, args.job, wire_download_phase_str(phase))]
+}
+
+priv fn WireSession.dispatch_download_event(mut w: WireSession, id: u64, s: u64, args: WireDownloadEventArgs) -> Vec<str> {
+    // Name validation refuses; the identity fence below is a silent noop.
+    if !wire_download_event_known(args.event) { return [wire_refused(id, s, .InvalidEvent)] }
+    let attempt = vehicoule.DownloadAttempt.new(args.job, args.attempt.serial)
+    let event: vehicoule.DownloadEvent = match args.event {
+        "progress" => {
+            if args.error is .Some(_) { return [wire_refused(id, s, .InvalidEvent)] }
+            let .Some(bytes) = args.bytes else { return [wire_refused(id, s, .InvalidEvent)] }
+            .Progress { attempt, bytes }
+        }
+        "complete" => {
+            if args.bytes is .Some(_) || args.error is .Some(_) { return [wire_refused(id, s, .InvalidEvent)] }
+            .Complete { attempt }
+        }
+        "verified" => {
+            if args.bytes is .Some(_) || args.error is .Some(_) { return [wire_refused(id, s, .InvalidEvent)] }
+            .Verified { attempt }
+        }
+        "verification_failed" => {
+            if args.bytes is .Some(_) || args.error is .Some(_) { return [wire_refused(id, s, .InvalidEvent)] }
+            .VerificationFailed { attempt }
+        }
+        "failed" => {
+            if args.bytes is .Some(_) { return [wire_refused(id, s, .InvalidEvent)] }
+            let .Some(name) = args.error else { return [wire_refused(id, s, .InvalidEvent)] }
+            let .Some(error) = wire_download_error_parse(name) else { return [wire_refused(id, s, .InvalidEvent)] }
+            .Failed { attempt, error }
+        }
+        _ => return [wire_refused(id, s, .InvalidEvent)]
+    }
+    // Stale or foreign pump events are silent noops, never refusals.
+    let .Some(t) = wire_download_pump_ticket(w, args.job, args.source_id, args.attempt) else { return [reply_noop(id, s)] }
+    let change = w.apply_download_event(s, t, event) catch { vehicoule.SourceConflict { .. } => {
+        return [wire_refused(id, s, .DownloadConflict)]
+    } }
+    match change {
+        .None => [reply_noop(id, s)],
+        .Progress { bytes, .. } => {
+            // Progress samples update bytes only: no event and no revision
+            // bump, mirroring how position samples never bump queue_revision.
+            [wire_download_pump_result(id, s, args.job, "active", bytes, .None)]
+        }
+        .Verifying { .. } => {
+            w.download_revision += 1
+            let bytes = w.downloads.bytes(t) ?? 0
+            [wire_download_pump_result(id, s, args.job, "verifying", bytes, .None)]
+        }
+        .Published { .. } => {
+            w.download_revision += 1
+            w.seq += 1
+            let bytes = w.downloads.bytes(t) ?? 0
+            [
+                wire_download_pump_result(id, s, args.job, "published", bytes, .None),
+                wire_download_transition_event(s, w.seq, args.job, "published", t.item)
+            ]
+        }
+        .Failed { error, .. } => {
+            w.download_revision += 1
+            w.seq += 1
+            let bytes = w.downloads.bytes(t) ?? 0
+            [
+                wire_download_pump_result(id, s, args.job, "failed", bytes, .Some(wire_download_error_str(error))),
+                wire_download_transition_event(s, w.seq, args.job, "failed", t.item)
+            ]
+        }
+        // Pause, resume, cancel and revoke transitions arrive through their
+        // dedicated ops, never through the pump; encode defensively anyway.
+        _ => {
+            let phase = w.downloads.phase(t) ?? vehicoule.DownloadPhase.Idle
+            let bytes = w.downloads.bytes(t) ?? 0
+            [wire_download_pump_result(id, s, args.job, wire_download_phase_str(phase), bytes, .None)]
+        }
+    }
+}
+
+priv fn WireSession.dispatch_download_restore(mut w: WireSession, id: u64, s: u64, args: WireDownloadRestore) -> Vec<str> {
+    match args.item {
+        .Track { .. } => {}
+        _ => return [wire_refused(id, s, .InvalidItem)]
+    }
+    let item = wire_domain_item(args.item)
+    // Pre-check the catalog link so a conflicting published copy refuses
+    // before any registration state changes (D31/D49).
+    let source: vehicoule.Source = .Download(args.source_id)
+    if w.device_catalog.owner(source) is .Some(existing) {
+        if existing != item { return [wire_refused(id, s, .DownloadConflict)] }
+    }
+    let begun = w.begin_download(s, args.job, args.source_id, item) catch { refusal => {
+        return [wire_refused(id, s, refusal)]
+    } }
+    let .Some(b) = begun else { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    match b {
+        .Existing { ticket, .. } => {
+            let phase = w.downloads.phase(ticket) ?? vehicoule.DownloadPhase.Idle
+            // Restoring over an in-flight registration would hijack a live
+            // transfer; only an already published copy is an idempotent repeat.
+            if phase != vehicoule.DownloadPhase.Published { return [wire_refused(id, s, .DownloadConflict)] }
+            [wire_download_restore_result(id, s, args.job, args.source_id)]
+        }
+        .Started { ticket, attempt } => {
+            // Drive the fresh registration through completion and verification
+            // so the catalog link is reconstructed from the host-re-verified
+            // copy without trusting stale session tickets (D59).
+            let _ = w.apply_download_event(s, ticket, .Complete { attempt }) catch { vehicoule.SourceConflict { .. } => {
+                return [wire_refused(id, s, .DownloadConflict)]
+            } }
+            let verified = w.apply_download_event(s, ticket, .Verified { attempt }) catch { vehicoule.SourceConflict { .. } => {
+                return [wire_refused(id, s, .DownloadConflict)]
+            } }
+            match verified {
+                .Published { .. } => {}
+                _ => return [wire_protocol_error(.Some(id), s, .NotReady, .None)]
+            }
+            w.download_revision += 1
+            w.seq += 1
+            [
+                wire_download_restore_result(id, s, args.job, args.source_id),
+                wire_download_transition_event(s, w.seq, args.job, "published", item)
+            ]
+        }
+    }
+}

@@ -7,6 +7,17 @@ pub struct DownloadAttempt {
     priv serial: u64
 }
 
+/// Rebuild an attempt identity from its raw parts. Hosts that carry attempt
+/// serials across calls (for example a wire pump) reconstruct the identity
+/// through this constructor; the machine still fences stale serials (D34).
+pub fn DownloadAttempt.new(job: u64, serial: u64) -> DownloadAttempt {
+    DownloadAttempt { job, serial }
+}
+
+pub fn DownloadAttempt.job(a: DownloadAttempt) -> u64 { a.job }
+
+pub fn DownloadAttempt.serial(a: DownloadAttempt) -> u64 { a.serial }
+
 @derive(Copy, Eq)
 pub enum DownloadPhase {
     Idle
@@ -26,6 +37,9 @@ pub enum DownloadError {
     IdentityMismatch
     Corrupted
     Transfer
+    /// The host refused the stream before the first byte (non-audio MIME,
+    /// segmented/progressive flag, missing or expired URL, non-HTTPS).
+    Unsupported
 }
 
 @derive(Copy, Eq)
