@@ -40,7 +40,7 @@ fi
 VCP_LIVE=${VCP_LIVE:-0}
 export VCP_LIVE
 
-VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist vcp_artwork vcp_resolve_playback_url vcp_close"
+VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_lyrics_search vcp_last_error vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist vcp_artwork vcp_resolve_playback_url vcp_close"
 
 build_providers_macos() {
     [ "$(uname -s)" = Darwin ] || fail "providers-macos requires macOS"

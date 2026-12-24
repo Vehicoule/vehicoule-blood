@@ -111,6 +111,14 @@ void main(List<String> args) {
         ProviderHostException.notActive,
         'catalogPlaylist before activate',
       );
+      _expectErrorCode(
+        () => host1.lyricsSearch(
+          ProviderHost.ytmPluginId,
+          lyricQuery: 'caught in a landslide no escape from reality',
+        ),
+        ProviderHostException.notActive,
+        'lyricsSearch before activate',
+      );
 
       // ---------------------------------------------------------------------
       // 2. Activate both YTM & LRCLIB and verify status
@@ -196,6 +204,103 @@ void main(List<String> args) {
       _expect(!lyrics.instrumental, 'Bohemian Rhapsody is not instrumental');
       _expect(lyrics.hasSyncedLyrics, 'LRCLIB returned synced lyrics');
       _expect(lyrics.hasPlainLyrics, 'LRCLIB returned plain lyrics');
+
+      // ---------------------------------------------------------------------
+      // 5b. Lyrics search via YTM Wasm guest + typed error detail preservation
+      // ---------------------------------------------------------------------
+      final lyricsSearch = host1.lyricsSearch(
+        ProviderHost.ytmPluginId,
+        lyricQuery: 'caught in a landslide no escape from reality',
+        limit: 5,
+      );
+      _expect(
+        lyricsSearch.pluginId == ProviderHost.ytmPluginId,
+        'lyricsSearch pluginId matches',
+      );
+      _expect(
+        lyricsSearch.query == 'caught in a landslide no escape from reality',
+        'lyricsSearch query echoes input',
+      );
+      _expect(
+        lyricsSearch.candidates.isNotEmpty,
+        'lyricsSearch returns recorded candidates',
+      );
+      _expect(
+        lyricsSearch.candidates.length <= 5,
+        'lyricsSearch respects the limit',
+      );
+      _expect(
+        lyricsSearch.candidates.every(
+          (c) => c.pluginId == ProviderHost.ytmPluginId,
+        ),
+        'lyricsSearch candidate pluginId matches',
+      );
+      _expect(
+        lyricsSearch.candidates.any(
+          (c) => c.title.contains('Bohemian Rhapsody'),
+        ),
+        'lyricsSearch finds Bohemian Rhapsody for the lyric line',
+      );
+      _expect(
+        lyricsSearch.candidates.every(
+          (c) =>
+              c.artworkAsset == null ||
+              !c.artworkAsset!.contains('https://'),
+        ),
+        'lyricsSearch candidates never expose raw artwork URLs',
+      );
+
+      // LRCLIB lacks the lyrics-search capability: the guest rejects the method
+      // with unsupported_format -> unsupported (-5), and the typed contract
+      // error code is preserved across the C ABI via vcp_last_error.
+      try {
+        host1.lyricsSearch(
+          ProviderHost.lrclibPluginId,
+          lyricQuery: 'caught in a landslide no escape from reality',
+        );
+        throw StateError(
+          'Expected ProviderHostException(unsupported) for LRCLIB lyricsSearch',
+        );
+      } on ProviderHostException catch (e) {
+        _expect(
+          e.code == ProviderHostException.unsupported,
+          'LRCLIB lyricsSearch maps to unsupported, got ${e.code}',
+        );
+        _expect(
+          e.errorCode == 'unsupported_format',
+          'typed errorCode preserved across the ABI, got ${e.errorCode}',
+        );
+        _expect(e.providerCode == null, 'no providerCode for unsupported_format');
+        _expect(e.retryAfterMs == null, 'no retryAfterMs for unsupported_format');
+      }
+
+      // LRCLIB no_match (recorded 404 TrackNotFound) preserves the vetted
+      // provider code across the C ABI on the generic host error code.
+      try {
+        host1.lyrics(
+          ProviderHost.lrclibPluginId,
+          title: 'Time',
+          artist: 'Hans Zimmer',
+          durationMs: 100000,
+        );
+        throw StateError(
+          'Expected ProviderHostException(hostError) for LRCLIB no_match',
+        );
+      } on ProviderHostException catch (e) {
+        _expect(
+          e.code == ProviderHostException.hostError,
+          'LRCLIB no_match maps to hostError, got ${e.code}',
+        );
+        _expect(
+          e.errorCode == 'no_match',
+          'typed errorCode no_match preserved, got ${e.errorCode}',
+        );
+        _expect(
+          e.providerCode == 'TrackNotFound',
+          'providerCode TrackNotFound preserved, got ${e.providerCode}',
+        );
+        _expect(e.retryAfterMs == null, 'no retryAfterMs for no_match');
+      }
 
       // ---------------------------------------------------------------------
       // 6. Deactivate YTM and confirm grant retirement & peer isolation
@@ -345,7 +450,8 @@ void main(List<String> args) {
     print(
       'PASS Dart provider_client E2E (${liveBuild ? 'live' : 'offline'} build): '
       'open, status, nativeHandle, activate (YTM+LRCLIB), search+artworkAsset, '
-      'catalog gating, artwork checks, resolve, lyrics, deactivate, '
+      'catalog gating, artwork checks, resolve, lyrics, lyricsSearch, '
+      'typed error details (errorCode/providerCode), deactivate, '
       'offline persistence/reactivate, tamper refusal, close',
     );
   } finally {

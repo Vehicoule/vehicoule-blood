@@ -11,8 +11,10 @@ use std::sync::OnceLock;
 use vehicoule_contract::{
     CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
     CatalogHomeInput, CatalogHomeOutput, CatalogItemRef, CatalogPlaylistInput,
-    CatalogPlaylistOutput, CatalogShelf, CatalogTrack,
+    CatalogPlaylistOutput, CatalogShelf, CatalogTrack, LyricsSearchInput, LyricsSearchOutput,
+    TrackCandidate,
 };
+use vehicoule_plugins_host::host_error_to_contract;
 
 /// Successful status code for integer-returning `vcp_*` functions.
 pub const VCP_OK: i32 = 0;
@@ -120,6 +122,7 @@ struct SdkSession {
     verified: Mutex<Option<VerifiedIndex>>,
     artwork_urls: Mutex<BoundedLru<(String, String)>>,
     artwork_cache: Mutex<BoundedLru<Vec<u8>>>,
+    last_error: Mutex<Option<SdkErrorDetail>>,
     #[cfg(feature = "live")]
     tokio_rt: Option<tokio::runtime::Runtime>,
 }
@@ -343,6 +346,7 @@ fn open_session_impl(trust_dir: Option<PathBuf>, live_mode: bool) -> Result<SdkS
         verified: Mutex::new(verified),
         artwork_urls: Mutex::new(BoundedLru::new(SDK_MAX_ARTWORK_URLS)),
         artwork_cache: Mutex::new(BoundedLru::new(SDK_MAX_ARTWORK_CACHE)),
+        last_error: Mutex::new(None),
         #[cfg(feature = "live")]
         tokio_rt,
     })
@@ -360,6 +364,79 @@ fn map_host_error(err: &HostError) -> i32 {
         HostError::BadSignature(_) | HostError::Trust { .. } => VCP_ERR_TAMPERED,
         _ => VCP_ERR_HOST,
     }
+}
+
+/// snake_case wire text for a contract [`ErrorCode`] (CONTRACT.md §4).
+fn error_code_str(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::NoMatch => "no_match",
+        ErrorCode::Unavailable => "unavailable",
+        ErrorCode::Offline => "offline",
+        ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::Transient => "transient",
+        ErrorCode::UnsupportedFormat => "unsupported_format",
+        ErrorCode::PluginFailure => "plugin_failure",
+    }
+}
+
+/// Structured detail for the most recent failed plugin invocation on a session,
+/// preserved across the C ABI via `vcp_last_error`. Optional fields are omitted
+/// from the JSON payload when the host has no typed value for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SdkErrorDetail {
+    /// `VCP_ERR_*` code returned by the failed call.
+    code: i32,
+    /// Contract error code (e.g. `"rate_limited"`, `"no_match"`) when the failure
+    /// carried a typed domain or host error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    /// Vetted upstream provider code (e.g. `"HTTP_429"`, `"TrackNotFound"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_code: Option<String>,
+    /// Upstream `Retry-After` hint in milliseconds when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
+}
+
+impl SdkErrorDetail {
+    /// Minimal detail carrying only the mapped `VCP_ERR_*` code; gate rejections
+    /// (not-active, cooling-down) never reach a typed domain error.
+    fn for_code(code: i32) -> Self {
+        Self {
+            code,
+            error_code: None,
+            provider_code: None,
+            retry_after_ms: None,
+        }
+    }
+}
+
+/// Builds the preserved error detail for a failed invocation from the canonical
+/// CONTRACT.md §2 mapping, keeping typed `providerCode` / `retryAfterMs` intact.
+fn error_detail_for(err: &HostError, code: i32) -> SdkErrorDetail {
+    let contract = host_error_to_contract(err);
+    SdkErrorDetail {
+        code,
+        error_code: Some(error_code_str(contract.code).to_string()),
+        provider_code: contract.provider_code,
+        retry_after_ms: contract.retry_after_ms,
+    }
+}
+
+fn record_last_error(session: &SdkSession, detail: SdkErrorDetail) {
+    let mut guard = session
+        .last_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(detail);
+}
+
+fn clear_last_error(session: &SdkSession) {
+    let mut guard = session
+        .last_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
 }
 
 fn is_valid_https_url(raw: &str, live_mode: bool, expires_at: Option<u64>) -> bool {
@@ -423,9 +500,11 @@ where
     O: DeserializeOwned,
 {
     if !session.runtime.is_active(plugin_id) {
+        record_last_error(session, SdkErrorDetail::for_code(VCP_ERR_NOT_ACTIVE));
         return Err(VCP_ERR_NOT_ACTIVE);
     }
     if session.cooldown.check(plugin_id).is_err() {
+        record_last_error(session, SdkErrorDetail::for_code(VCP_ERR_COOLING_DOWN));
         return Err(VCP_ERR_COOLING_DOWN);
     }
     let result = if session.live_mode {
@@ -456,10 +535,15 @@ where
             .invoke_with_custom_transport(plugin_id, operation, input, transport)
     };
     match result {
-        Ok(output) => Ok(output),
+        Ok(output) => {
+            clear_last_error(session);
+            Ok(output)
+        }
         Err(err) => {
             session.cooldown.observe_host_error(plugin_id, &err);
-            Err(map_host_error(&err))
+            let code = map_host_error(&err);
+            record_last_error(session, error_detail_for(&err, code));
+            Err(code)
         }
     }
 }
@@ -560,6 +644,41 @@ struct SdkLyricsInput {
     duration_ms: Option<u64>,
     #[serde(default)]
     isrc: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkLyricsSearchInput {
+    #[serde(alias = "lyricQuery")]
+    lyric_query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Sanitized lyrics-search candidate: raw `artworkUrl` is replaced with an opaque
+/// `artwork_asset` token so zero raw URLs cross the ABI.
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkLyricsSearchCandidate {
+    provider_id: String,
+    plugin_id: String,
+    title: String,
+    artists: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isrc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork_asset: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkLyricsSearchOutput {
+    query: String,
+    plugin_id: String,
+    candidates: Vec<SdkLyricsSearchCandidate>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1228,6 +1347,63 @@ fn lyrics_impl(session: &SdkSession, plugin_id: &str, input_json: &str) -> Resul
     serde_json::to_vec(&output).map_err(|_| VCP_ERR_HOST)
 }
 
+fn sanitize_lyrics_search_candidate(
+    session: &SdkSession,
+    plugin_id: &str,
+    candidate: TrackCandidate,
+) -> SdkLyricsSearchCandidate {
+    let artwork_asset = session.register_artwork(plugin_id, candidate.artwork_url.as_deref());
+    SdkLyricsSearchCandidate {
+        provider_id: candidate.provider_id,
+        plugin_id: plugin_id.to_string(),
+        title: candidate.title,
+        artists: candidate.artists,
+        album: candidate.album,
+        duration_ms: candidate.duration_ms,
+        isrc: candidate.isrc,
+        explicit: candidate.edition_hints.explicit,
+        artwork_asset,
+    }
+}
+
+fn lyrics_search_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: SdkLyricsSearchInput =
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
+    let query = parsed.lyric_query.trim();
+    if query.is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+    let limit = parsed.limit.unwrap_or(SDK_DEFAULT_SEARCH_LIMIT);
+    if limit == 0 || limit > SDK_MAX_SEARCH_LIMIT {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+
+    let contract_input = LyricsSearchInput {
+        lyric_query: query.to_string(),
+        limit,
+    };
+
+    let output: LyricsSearchOutput =
+        invoke_plugin(session, plugin_id, "lyricsSearch", &contract_input)?;
+
+    let sanitized = SdkLyricsSearchOutput {
+        query: output.query,
+        plugin_id: plugin_id.to_string(),
+        candidates: output
+            .candidates
+            .into_iter()
+            .take(limit)
+            .map(|candidate| sanitize_lyrics_search_candidate(session, plugin_id, candidate))
+            .collect(),
+    };
+
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
 fn catalog_home_impl(
     session: &SdkSession,
     plugin_id: &str,
@@ -1459,6 +1635,47 @@ pub unsafe extern "C" fn vcp_status(handle: u64, out_ptr: *mut u8, out_len: usiz
                 unsafe { write_out_buffer(&bytes, out_ptr, out_len) }
             }
             Err(code) => i64::from(code),
+        }
+    });
+    res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
+}
+
+/// Writes structured detail JSON (`SdkErrorDetail`) for the most recent failed plugin
+/// invocation on `handle` into the caller-owned buffer, preserving typed `provider_code`
+/// and `retry_after_ms` across the ABI. Optional fields are omitted when absent.
+///
+/// Follows the size-probing contract: returns required byte length (`>= 0`); returns `0`
+/// (empty payload) when no plugin invocation has failed since the session opened or the
+/// most recent one succeeded. Returns a negative error code on invalid handle.
+///
+/// # Safety
+/// If `out_len > 0`, `out_ptr` must be non-null and writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_last_error(handle: u64, out_ptr: *mut u8, out_len: usize) -> i64 {
+    if out_ptr.is_null() && out_len > 0 {
+        return i64::from(VCP_ERR_INVALID_ARGS);
+    }
+    let res = std::panic::catch_unwind(|| {
+        let Some(session) = lookup_session(handle) else {
+            return i64::from(VCP_ERR_INVALID_ARGS);
+        };
+        let detail = {
+            let guard = session
+                .last_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        match detail {
+            Some(detail) => match serde_json::to_vec(&detail) {
+                Ok(bytes) => {
+                    // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes when
+                    // `out_len > 0`, and we rejected `(null, >0)` above.
+                    unsafe { write_out_buffer(&bytes, out_ptr, out_len) }
+                }
+                Err(_) => i64::from(VCP_ERR_HOST),
+            },
+            None => 0,
         }
     });
     res.unwrap_or_else(|_| i64::from(VCP_ERR_PANIC))
@@ -1880,6 +2097,41 @@ pub unsafe extern "C" fn vcp_catalog_playlist(
     }
 }
 
+/// Invokes a provider plugin's `lyricsSearch` operation (candidate tracks matching a lyric
+/// line) and writes sanitized JSON (raw `artworkUrl` values replaced with opaque
+/// `artwork_asset` tokens) into `out_ptr`.
+///
+/// Returns required byte length (`>= 0`), or negative error code.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be readable
+/// for `input_json_len` bytes, and if `out_len > 0`, `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_lyrics_search(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            false,
+            lyrics_search_impl,
+        )
+    }
+}
+
 /// Fetches HD artwork bytes for an opaque artwork token (`"media:remote:<32-hex>"` or
 /// `"remote:<32-hex>"`) through the owning plugin's allowlisted `EgressClient` and revocable
 /// grant. Writes a 4-byte header `[accent_r, accent_g, accent_b, is_fallback]` followed by raw
@@ -2031,6 +2283,20 @@ mod tests {
         let written = unsafe { vcp_status(handle, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(written, required);
         serde_json::from_slice(&buf).expect("valid status json")
+    }
+
+    fn call_last_error(handle: u64) -> Option<SdkErrorDetail> {
+        // SAFETY: `(null, 0)` is explicitly allowed by the size-probing contract.
+        let required = unsafe { vcp_last_error(handle, std::ptr::null_mut(), 0) };
+        assert!(required >= 0, "vcp_last_error failed with {required}");
+        if required == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; required as usize];
+        // SAFETY: `buf` is writable for `buf.len()` bytes.
+        let written = unsafe { vcp_last_error(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(written, required);
+        Some(serde_json::from_slice(&buf).expect("valid error detail json"))
     }
 
     #[test]
@@ -2887,6 +3153,443 @@ mod tests {
             .is_some_and(|t| t.starts_with("media:remote:")));
 
         drop(session);
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn lyrics_search_input_parsing_and_output_serialization() {
+        // Snake_case input with explicit limit.
+        let parsed: SdkLyricsSearchInput =
+            serde_json::from_str(r#"{"lyric_query":"caught in a landslide","limit":5}"#).unwrap();
+        assert_eq!(parsed.lyric_query, "caught in a landslide");
+        assert_eq!(parsed.limit, Some(5));
+
+        // CamelCase alias + omitted limit.
+        let parsed: SdkLyricsSearchInput =
+            serde_json::from_str(r#"{"lyricQuery":"dites moi d'ou il vient"}"#).unwrap();
+        assert_eq!(parsed.lyric_query, "dites moi d'ou il vient");
+        assert_eq!(parsed.limit, None);
+
+        // Optional fields are omitted from the serialized output when absent.
+        let output = SdkLyricsSearchOutput {
+            query: "q".into(),
+            plugin_id: YTM_ID.into(),
+            candidates: vec![SdkLyricsSearchCandidate {
+                provider_id: "abc".into(),
+                plugin_id: YTM_ID.into(),
+                title: "Bohemian Rhapsody".into(),
+                artists: vec!["Queen".into()],
+                album: None,
+                duration_ms: None,
+                isrc: None,
+                explicit: None,
+                artwork_asset: None,
+            }],
+        };
+        let json = serde_json::to_string(&output).unwrap();
+        assert!(!json.contains("album"));
+        assert!(!json.contains("duration_ms"));
+        assert!(!json.contains("isrc"));
+        assert!(!json.contains("explicit"));
+        assert!(!json.contains("artwork_asset"));
+        let roundtrip: SdkLyricsSearchOutput = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.query, "q");
+        assert_eq!(roundtrip.candidates.len(), 1);
+        assert_eq!(roundtrip.candidates[0].provider_id, "abc");
+        assert_eq!(roundtrip.candidates[0].artwork_asset, None);
+    }
+
+    #[test]
+    fn lyrics_search_sanitization_strips_raw_artwork_urls() {
+        use vehicoule_contract::EditionHints;
+
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        let session = lookup_session(handle).expect("session exists");
+
+        let candidate = |art: Option<&str>| TrackCandidate {
+            provider_id: "BSTsnWoslP4".into(),
+            title: "Bohemian Rhapsody".into(),
+            artists: vec!["Queen".into()],
+            album: Some("A Night At The Opera".into()),
+            duration_ms: Some(354_000),
+            isrc: None,
+            artwork_url: art.map(|u| u.to_string()),
+            edition_hints: EditionHints {
+                live: None,
+                remix: None,
+                remaster: None,
+                acoustic: None,
+                instrumental: None,
+                radio_edit: None,
+                explicit: Some(false),
+                clean: None,
+                music_video: None,
+                labels: Vec::new(),
+            },
+        };
+
+        let sanitized = sanitize_lyrics_search_candidate(
+            &session,
+            YTM_ID,
+            candidate(Some("https://lh3.googleusercontent.com/cover=w544")),
+        );
+        assert!(sanitized
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+        assert_eq!(sanitized.explicit, Some(false));
+        assert_eq!(sanitized.album.as_deref(), Some("A Night At The Opera"));
+
+        // Insecure or absent artwork URLs never produce a token.
+        let insecure = sanitize_lyrics_search_candidate(
+            &session,
+            YTM_ID,
+            candidate(Some("http://insecure.example/cover.jpg")),
+        );
+        assert!(insecure.artwork_asset.is_none());
+        let absent = sanitize_lyrics_search_candidate(&session, YTM_ID, candidate(None));
+        assert!(absent.artwork_asset.is_none());
+
+        let json = serde_json::to_string(&SdkLyricsSearchOutput {
+            query: "caught in a landslide".into(),
+            plugin_id: YTM_ID.into(),
+            candidates: vec![sanitized, insecure, absent],
+        })
+        .unwrap();
+        assert!(!json.contains("https://"));
+        assert!(!json.contains("http://"));
+        assert!(!json.contains("artwork_url") && !json.contains("artworkUrl"));
+
+        drop(session);
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn vcp_lyrics_search_ffi_happy_path_validation_and_error_detail() {
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        let mut out = vec![0u8; 65_536];
+        let req = br#"{"lyric_query":"caught in a landslide no escape from reality","limit":5}"#;
+
+        // Unknown handle is rejected for both new entry points.
+        // SAFETY: Invalid handles are safely rejected before lookup.
+        assert_eq!(
+            unsafe {
+                vcp_lyrics_search(
+                    999_999,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    req.as_ptr(),
+                    req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            i64::from(VCP_ERR_INVALID_ARGS)
+        );
+        // SAFETY: Invalid handles are safely rejected before lookup.
+        assert_eq!(
+            unsafe { vcp_last_error(999_999, std::ptr::null_mut(), 0) },
+            i64::from(VCP_ERR_INVALID_ARGS)
+        );
+
+        // Before activation -> VCP_ERR_NOT_ACTIVE (-7) with a minimal recorded detail.
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let rc = unsafe {
+            vcp_lyrics_search(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_NOT_ACTIVE));
+        let detail = call_last_error(handle).expect("gate failure records a detail");
+        assert_eq!(detail.code, VCP_ERR_NOT_ACTIVE);
+        assert_eq!(detail.error_code, None);
+        assert_eq!(detail.provider_code, None);
+        assert_eq!(detail.retry_after_ms, None);
+
+        // Activate both plugins.
+        // SAFETY: Valid plugin ID byte slices.
+        assert_eq!(
+            unsafe { vcp_activate(handle, YTM_ID.as_ptr(), YTM_ID.len()) },
+            VCP_OK
+        );
+        // SAFETY: Valid plugin ID byte slices.
+        assert_eq!(
+            unsafe { vcp_activate(handle, LRCLIB_ID.as_ptr(), LRCLIB_ID.len()) },
+            VCP_OK
+        );
+
+        // Invalid JSON / empty query / out-of-range limit all fail with -1.
+        for bad in [
+            &br#"{not json"#[..],
+            &br#"{"lyric_query":"   "}"#[..],
+            &br#"{"lyric_query":"x","limit":0}"#[..],
+            &br#"{"lyric_query":"x","limit":51}"#[..],
+        ] {
+            // SAFETY: All pointers are valid for their respective slice lengths.
+            let rc = unsafe {
+                vcp_lyrics_search(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    bad.as_ptr(),
+                    bad.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert_eq!(rc, i64::from(VCP_ERR_INVALID_ARGS), "input {bad:?}");
+        }
+
+        // Size-probing contract: null/0 returns the required length.
+        // SAFETY: `(null, 0)` is explicitly allowed by the size-probing contract.
+        let required = unsafe {
+            vcp_lyrics_search(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(required > 0, "expected positive size, got {required}");
+
+        // Undersized buffer must stay untouched.
+        let mut sentinel = [0xAAu8; 8];
+        // SAFETY: `sentinel` is writable for 8 bytes.
+        let needed = unsafe {
+            vcp_lyrics_search(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                sentinel.as_mut_ptr(),
+                sentinel.len(),
+            )
+        };
+        assert!(needed > sentinel.len() as i64);
+        assert_eq!(sentinel, [0xAAu8; 8]);
+
+        // Happy path via the recorded YTM fixture (lyric-line search exchange).
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let written = unsafe {
+            vcp_lyrics_search(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(written > 0, "vcp_lyrics_search failed with {written}");
+        let raw = std::str::from_utf8(&out[..written as usize]).unwrap();
+        assert!(!raw.contains("https://"), "raw URLs must be stripped");
+        assert!(!raw.contains("artwork_url") && !raw.contains("artworkUrl"));
+        let parsed: SdkLyricsSearchOutput = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.plugin_id, YTM_ID);
+        assert_eq!(parsed.query, "caught in a landslide no escape from reality");
+        assert!(!parsed.candidates.is_empty());
+        assert!(parsed.candidates.len() <= 5);
+        assert!(parsed.candidates.iter().all(|c| c.plugin_id == YTM_ID));
+        assert!(parsed
+            .candidates
+            .iter()
+            .any(|c| c.title.contains("Bohemian Rhapsody")));
+
+        // A successful invocation clears any previously recorded error detail.
+        assert!(call_last_error(handle).is_none());
+
+        // LRCLIB does not implement `lyricsSearch`: the guest rejects the method with
+        // `unsupported_format` before any network call -> VCP_ERR_UNSUPPORTED (-5), and the
+        // typed contract error code is preserved across the ABI via vcp_last_error.
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let rc = unsafe {
+            vcp_lyrics_search(
+                handle,
+                LRCLIB_ID.as_ptr(),
+                LRCLIB_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_UNSUPPORTED));
+        let detail = call_last_error(handle).expect("domain failure records a detail");
+        assert_eq!(detail.code, VCP_ERR_UNSUPPORTED);
+        assert_eq!(detail.error_code.as_deref(), Some("unsupported_format"));
+        assert_eq!(detail.provider_code, None);
+        assert_eq!(detail.retry_after_ms, None);
+
+        // Cooldown gate failures also record a minimal detail.
+        let session = lookup_session(handle).expect("session present");
+        session
+            .cooldown
+            .record_cooldown_at(YTM_ID, 30_000, Instant::now());
+        drop(session);
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let rc = unsafe {
+            vcp_lyrics_search(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_COOLING_DOWN));
+        let detail = call_last_error(handle).expect("cooldown gate records a detail");
+        assert_eq!(detail.code, VCP_ERR_COOLING_DOWN);
+        assert_eq!(detail.provider_code, None);
+        assert_eq!(detail.retry_after_ms, None);
+
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+        // SAFETY: Closed handle is rejected.
+        assert_eq!(
+            unsafe { vcp_last_error(handle, std::ptr::null_mut(), 0) },
+            i64::from(VCP_ERR_INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn vcp_lyrics_no_match_preserves_provider_code_across_abi() {
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        // SAFETY: Valid plugin ID byte slice.
+        assert_eq!(
+            unsafe { vcp_activate(handle, LRCLIB_ID.as_ptr(), LRCLIB_ID.len()) },
+            VCP_OK
+        );
+
+        // Recorded fixture exchange: LRCLIB 404 TrackNotFound (no album, so the guest
+        // does not retry with a relaxed URL and the no_match error propagates).
+        let req = br#"{"title":"Time","artist":"Hans Zimmer","duration_ms":100000}"#;
+        let mut out = vec![0u8; 65_536];
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let rc = unsafe {
+            vcp_lyrics(
+                handle,
+                LRCLIB_ID.as_ptr(),
+                LRCLIB_ID.len(),
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        // no_match has no dedicated VCP_ERR_* code; it maps to the generic host error.
+        assert_eq!(rc, i64::from(VCP_ERR_HOST));
+        // The typed domain detail survives the C ABI: contract code + provider code.
+        let detail = call_last_error(handle).expect("domain failure records a detail");
+        assert_eq!(detail.code, VCP_ERR_HOST);
+        assert_eq!(detail.error_code.as_deref(), Some("no_match"));
+        assert_eq!(detail.provider_code.as_deref(), Some("TrackNotFound"));
+        assert_eq!(detail.retry_after_ms, None);
+
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn error_detail_preserves_provider_code_and_retry_after_ms() {
+        use vehicoule_contract::ContractError;
+
+        // Typed domain error with provider code + retry hint survives mapping.
+        let err = HostError::Domain(
+            ContractError::rate_limited("Upstream rate limit exceeded", Some(30_000))
+                .with_provider_code("HTTP_429"),
+        );
+        let detail = error_detail_for(&err, VCP_ERR_RATE_LIMITED);
+        assert_eq!(detail.code, VCP_ERR_RATE_LIMITED);
+        assert_eq!(detail.error_code.as_deref(), Some("rate_limited"));
+        assert_eq!(detail.provider_code.as_deref(), Some("HTTP_429"));
+        assert_eq!(detail.retry_after_ms, Some(30_000));
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(json.contains("\"error_code\":\"rate_limited\""));
+        assert!(json.contains("\"provider_code\":\"HTTP_429\""));
+        assert!(json.contains("\"retry_after_ms\":30000"));
+
+        // rate_limited without a retry hint omits retry_after_ms from the payload.
+        let err = HostError::Domain(ContractError::rate_limited("slow down", None));
+        let detail = error_detail_for(&err, VCP_ERR_RATE_LIMITED);
+        assert_eq!(detail.error_code.as_deref(), Some("rate_limited"));
+        assert_eq!(detail.retry_after_ms, None);
+        assert_eq!(detail.provider_code, None);
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(!json.contains("retry_after_ms"));
+        assert!(!json.contains("provider_code"));
+
+        // no_match carries its contract code but no provider code.
+        let err = HostError::Domain(ContractError::no_match("No matching track"));
+        let detail = error_detail_for(&err, VCP_ERR_HOST);
+        assert_eq!(detail.error_code.as_deref(), Some("no_match"));
+        assert_eq!(detail.provider_code, None);
+        assert_eq!(detail.retry_after_ms, None);
+
+        // unsupported_format maps to VCP_ERR_UNSUPPORTED and keeps its contract code.
+        let err = HostError::Domain(ContractError::unsupported("bad method"));
+        let code = map_host_error(&err);
+        assert_eq!(code, VCP_ERR_UNSUPPORTED);
+        let detail = error_detail_for(&err, code);
+        assert_eq!(detail.error_code.as_deref(), Some("unsupported_format"));
+
+        // Host-side upstream timeout synthesizes the canonical provider code.
+        let err = HostError::UpstreamTimeout("deadline".into());
+        let detail = error_detail_for(&err, VCP_ERR_TIMEOUT);
+        assert_eq!(detail.error_code.as_deref(), Some("transient"));
+        assert_eq!(detail.provider_code.as_deref(), Some("UPSTREAM_TIMEOUT"));
+        assert_eq!(detail.retry_after_ms, None);
+
+        // Session-level round trip through the vcp_last_error FFI entry point.
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        // No failed invocation yet -> empty payload.
+        assert!(call_last_error(handle).is_none());
+
+        let session = lookup_session(handle).expect("session exists");
+        record_last_error(
+            &session,
+            SdkErrorDetail {
+                code: VCP_ERR_RATE_LIMITED,
+                error_code: Some("rate_limited".into()),
+                provider_code: Some("HTTP_429".into()),
+                retry_after_ms: Some(30_000),
+            },
+        );
+        drop(session);
+        let detail = call_last_error(handle).expect("recorded detail must be readable");
+        assert_eq!(detail.code, VCP_ERR_RATE_LIMITED);
+        assert_eq!(detail.error_code.as_deref(), Some("rate_limited"));
+        assert_eq!(detail.provider_code.as_deref(), Some("HTTP_429"));
+        assert_eq!(detail.retry_after_ms, Some(30_000));
+
+        // Clearing restores the empty payload.
+        let session = lookup_session(handle).expect("session exists");
+        clear_last_error(&session);
+        drop(session);
+        assert!(call_last_error(handle).is_none());
+
         // SAFETY: Clean session teardown.
         assert!(unsafe { vcp_close(handle) });
     }
