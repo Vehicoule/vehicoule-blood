@@ -1,0 +1,202 @@
+namespace app
+
+// Cross-domain video journeys through public Application actions: episode and
+// cut selection, track replacement, stale callback fencing, per-cut progress,
+// session restart and the independent music queue. Single-domain behaviors
+// stay in their sibling suites; these tests chain them as one journey.
+
+priv fn video_journey_catalog() -> vehicoule.VideoCatalog {
+    let catalog = vehicoule.VideoCatalog.new()
+    let series = vehicoule.Series { id: 1 }
+    let season = vehicoule.Season { id: 2 }
+    let first_episode = vehicoule.Episode { id: 1 }
+    let second_episode = vehicoule.Episode { id: 2 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    assert catalog.set_episodes(season, [first_episode, second_episode])
+    assert catalog.set_episode_cuts(first_episode, [vehicoule.Cut { id: 101 }])
+    assert catalog.set_episode_cuts(second_episode, [vehicoule.Cut { id: 201 }, vehicoule.Cut { id: 202 }])
+    catalog
+}
+
+priv fn video_journey_start(mut app: Application, catalog: vehicoule.VideoCatalog, episode: vehicoule.Episode, cut: vehicoule.Cut) -> vehicoule.Playback fails { NotFound } {
+    let .Some(playback) = app.play_catalog_video(catalog, .Episode(episode), cut) else { fail NotFound {} }
+    playback
+}
+
+/// Walk to the next episode and apply an explicit cut choice. The fixture
+/// offers two cuts for the target episode, so the choice is always ambiguous.
+priv fn video_journey_select_next(mut app: Application, catalog: vehicoule.VideoCatalog, current: vehicoule.Load, cut: vehicoule.Cut) -> vehicoule.Playback fails { NotFound } {
+    let .SelectCut { load, episode, cuts } = app.next_episode(catalog, current) else { fail NotFound {} }
+    assert load == current && cuts.len() == 2
+    let .Playing { playback } = app.select_episode_cut(catalog, load, episode, cut) else { fail NotFound {} }
+    playback
+}
+
+/// Replacing the cut through episode selection resets the track state to the
+/// new load and cut, fences every callback tagged with the retired load and
+/// keeps per-cut progress and the music queue independent.
+test "episode cut replacement resets tracks, fences retired callbacks and keeps per-cut progress and the music queue" {
+    let catalog = video_journey_catalog()
+    let first_episode = vehicoule.Episode { id: 1 }
+    let first_cut = vehicoule.Cut { id: 101 }
+    let chosen_cut = vehicoule.Cut { id: 202 }
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(820))
+    let entry = app.enqueue(vehicoule.Recording { id: 7 })?
+    let other_entry = app.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.position(music.load, 450) == .Position(music.load)
+
+    // Episode one plays through the catalogue with tracks and a confirmed seek.
+    let first = video_journey_start(mut app, catalog, first_episode, first_cut)?
+    let original = vehicoule.AudioTrack { id: 1 }
+    let commentary = vehicoule.AudioTrack { id: 2 }
+    let english = vehicoule.SubtitleTrack { id: 1 }
+    assert app.refresh_video_tracks(first.load, [original, commentary], [english])
+    assert app.select_audio(first.load, commentary)
+    assert app.select_subtitle(first.load, .Some(english))
+    assert app.position(first.load, 500) == .Position(first.load)
+    let .Some(request) = app.seek(first.load, 900) else { fail NotFound {} }
+    assert app.finish_seek(request, .Some(899))
+    assert app.position_after_seek(request, 910) == .Position(first.load)
+
+    // The explicit cut choice for the next episode replaces the load and cut.
+    let second = video_journey_select_next(mut app, catalog, first.load, chosen_cut)?
+    assert second.playing == .Video(chosen_cut) && second.load != first.load
+    assert second.position_ms == 0
+
+    // The replacement scopes fresh tracks to the new load and cut.
+    let .Some(tracks) = app.video_tracks() else { fail NotFound {} }
+    assert tracks.load() == second.load && tracks.cut() == chosen_cut
+    assert tracks.audio_tracks().is_empty() && tracks.subtitle_tracks().is_empty()
+    assert tracks.audio_selection().is_none() && tracks.subtitle_selection().is_none()
+
+    // Every callback tagged with the retired load is fenced, seek state included.
+    assert app.pending_seek().is_none()
+    assert !app.finish_seek(request, .Some(900))
+    assert app.position_after_seek(request, 950) == .None
+    assert app.seek(first.load, 1000).is_none()
+    assert app.position(first.load, 999) == .None
+    assert !app.pause(first.load)
+    assert app.ended(first.load) == .Ignored
+    assert !app.refresh_video_tracks(first.load, [original], [english])
+    assert !app.select_audio(first.load, original)
+    assert !app.select_subtitle(first.load, .None)
+    assert app.next_episode(catalog, first.load) == .Stale
+    assert app.previous_episode(catalog, first.load) == .Stale
+
+    // Progress stays per cut and the music queue is untouched by the switch.
+    assert app.video_ms(first_cut) == .Some(910)
+    assert app.video_ms(chosen_cut).is_none()
+    assert app.selected() == .Some(entry)
+    assert app.sessions_view().music_ms() == 450
+    let queue = app.queue()
+    assert queue.len() == 2 && queue[0] == entry && queue[1] == other_entry
+
+    // The new cut offers different tracks; selections never leak across cuts.
+    let french = vehicoule.SubtitleTrack { id: 2 }
+    assert app.refresh_video_tracks(second.load, [original], [english, french])
+    assert app.select_audio(second.load, original)
+    assert app.select_subtitle(second.load, .Some(french))
+    assert app.position(second.load, 300) == .Position(second.load)
+
+    // A natural end clears only the finished cut, retires its pending seek and never resumes music.
+    let .Some(late) = app.seek(second.load, 1200) else { fail NotFound {} }
+    assert app.ended(second.load) == .Stopped
+    assert app.active().is_none()
+    assert app.pending_seek().is_none()
+    assert !app.finish_seek(late, .Some(1200))
+    assert app.video_tracks().is_none()
+    assert app.video_ms(chosen_cut).is_none()
+    assert app.video_ms(first_cut) == .Some(910)
+    assert app.selected() == .Some(entry)
+    assert app.sessions_view().music_ms() == 450
+    let .Some(resumed) = app.play_music(entry) else { fail NotFound {} }
+    assert resumed.position_ms == 450
+    assert app.video_ms(first_cut) == .Some(910)
+}
+
+/// A restart in the middle of the journey restores per-cut progress and the
+/// music queue under a fresh session ID, retires every pre-restart callback
+/// across all domains and resumes each cut at its own saved position.
+test "restart mid-journey restores per-cut progress and the music queue and retires every pre-restart callback" {
+    let catalog = video_journey_catalog()
+    let first_episode = vehicoule.Episode { id: 1 }
+    let second_episode = vehicoule.Episode { id: 2 }
+    let first_cut = vehicoule.Cut { id: 101 }
+    let alternate_cut = vehicoule.Cut { id: 201 }
+    let chosen_cut = vehicoule.Cut { id: 202 }
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(830))
+    let song = vehicoule.Recording { id: 7 }
+    let other_song = vehicoule.Recording { id: 8 }
+    let entry = app.enqueue(song)?
+    let other_entry = app.enqueue(other_song)?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.position(music.load, 450) == .Position(music.load)
+
+    // Two cuts into the journey, with tracks selected and a seek still pending.
+    let first = video_journey_start(mut app, catalog, first_episode, first_cut)?
+    let original = vehicoule.AudioTrack { id: 1 }
+    let english = vehicoule.SubtitleTrack { id: 1 }
+    assert app.refresh_video_tracks(first.load, [original], [english])
+    assert app.select_audio(first.load, original)
+    assert app.position(first.load, 500) == .Position(first.load)
+    let second = video_journey_select_next(mut app, catalog, first.load, chosen_cut)?
+    let french = vehicoule.SubtitleTrack { id: 2 }
+    assert app.refresh_video_tracks(second.load, [original], [french])
+    assert app.select_subtitle(second.load, .Some(french))
+    assert app.position(second.load, 700) == .Position(second.load)
+    let .Some(pending) = app.seek(second.load, 1200) else { fail NotFound {} }
+
+    // The host restarts with a fresh session ID and restores the checkpoint.
+    let saved = app.sessions_view().encode()
+    let restored = Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(saved, 831)?)
+    assert restored.sessions_view().session_id() == 831
+    assert restored.active().is_none()
+    assert restored.video_tracks().is_none()
+    assert restored.pending_seek().is_none()
+    assert restored.video_ms(first_cut) == .Some(500)
+    assert restored.video_ms(chosen_cut) == .Some(700)
+    assert restored.sessions_view().music_ms() == 450
+    let queue = restored.queue()
+    assert queue.len() == 2
+    assert queue[0] != entry && queue[1] != other_entry
+    assert restored.queued_track(queue[0]) == .Some(song)
+    assert restored.queued_track(queue[1]) == .Some(other_song)
+    let .Some(restored_entry) = restored.selected() else { fail NotFound {} }
+    assert queue[0] == restored_entry
+
+    // Every pre-restart callback is retired across all domains.
+    assert restored.position(first.load, 999) == .None
+    assert restored.position(second.load, 999) == .None
+    assert !restored.pause(second.load)
+    assert restored.ended(first.load) == .Ignored
+    assert restored.ended(second.load) == .Ignored
+    assert !restored.finish_seek(pending, .Some(1200))
+    assert restored.seek(second.load, 1300).is_none()
+    assert !restored.refresh_video_tracks(second.load, [original], [english])
+    assert !restored.select_audio(second.load, original)
+    assert !restored.select_subtitle(second.load, .None)
+    assert restored.next_episode(catalog, second.load) == .Stale
+    assert restored.previous_episode(catalog, first.load) == .Stale
+    assert restored.select_episode_cut(catalog, second.load, second_episode, alternate_cut) == .Stale
+    assert restored.play_music(entry).is_none()
+    assert restored.video_ms(first_cut) == .Some(500)
+    assert restored.video_ms(chosen_cut) == .Some(700)
+
+    // Resume through the catalogue: each cut resumes its own progress on a fresh load.
+    let resumed_first = video_journey_start(mut restored, catalog, first_episode, first_cut)?
+    assert resumed_first.position_ms == 500 && resumed_first.load != first.load
+    let .Some(tracks) = restored.video_tracks() else { fail NotFound {} }
+    assert tracks.cut() == first_cut
+    assert tracks.audio_selection().is_none() && tracks.subtitle_selection().is_none()
+    let resumed_second = video_journey_select_next(mut restored, catalog, resumed_first.load, chosen_cut)?
+    assert resumed_second.position_ms == 700 && resumed_second.load != second.load
+
+    // The restored music queue stays independent of video progress.
+    let .Some(resumed_music) = restored.play_music(restored_entry) else { fail NotFound {} }
+    assert resumed_music.position_ms == 450
+    assert restored.video_ms(first_cut) == .Some(500)
+    assert restored.video_ms(chosen_cut) == .Some(700)
+    assert restored.queue().len() == 2
+}
