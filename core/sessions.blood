@@ -429,3 +429,7 @@ pub fn Sessions.decode(data: str, session: u64) -> Sessions fails { InvalidSessi
 
 /// Export the load serial for correlation. Only Sessions can mint a Load.
 pub fn Load.serial_number(load: Load) -> u64 { load.serial }
+
+/// Export the entry session and serial for wire correlation. Only Sessions can mint an Entry.
+pub fn Entry.session_id(entry: Entry) -> u64 { entry.session }
+pub fn Entry.serial_number(entry: Entry) -> u64 { entry.serial }

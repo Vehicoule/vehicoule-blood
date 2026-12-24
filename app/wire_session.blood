@@ -31,7 +31,7 @@ priv fn wire_domain_item(item: WireItem) -> vehicoule.Item {
 /// Find the queue occurrence matching a wire entry identity.
 priv fn wire_find_entry(queue: [vehicoule.Entry], session: u64, serial: u64) -> Option<vehicoule.Entry> {
     for entry in queue {
-        if entry.session == session && entry.serial == serial { return .Some(entry) }
+        if entry.session_id() == session && entry.serial_number() == serial { return .Some(entry) }
     }
     .None
 }
@@ -156,10 +156,10 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
         let rows: Vec<WireQueueRow> = Vec.new()
         for entry in w.model.queue() {
             let .Some(track) = w.model.queued_track(entry) else { continue }
-            rows.push(WireQueueRow { session: entry.session, serial: entry.serial, track_id: track.id })
+            rows.push(WireQueueRow { session: entry.session_id(), serial: entry.serial_number(), track_id: track.id })
         }
         let selected: Option<WireLoad> = match w.model.selected() {
-            .Some(entry) => .Some(WireLoad { session: entry.session, serial: entry.serial })
+            .Some(entry) => .Some(WireLoad { session: entry.session_id(), serial: entry.serial_number() })
             .None => .None
         }
         return [wire_queue_list(id, s, rows.view_of(), selected, w.model.active())]
@@ -171,8 +171,8 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
         w.seq += 1
         let queue_len = w.model.queue().len()
         return [
-            wire_queue_enqueued(id, s, entry.session, entry.serial, args.track_id, queue_len),
-            wire_queue_enqueued_event(s, w.seq, entry.session, entry.serial, args.track_id, queue_len)
+            wire_queue_enqueued(id, s, entry.session_id(), entry.serial_number(), args.track_id, queue_len),
+            wire_queue_enqueued_event(s, w.seq, entry.session_id(), entry.serial_number(), args.track_id, queue_len)
         ]
     }
     if cmd.op is .QueueRemove(args) {
@@ -183,8 +183,8 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
         w.seq += 1
         let queue_len = w.model.queue().len()
         return [
-            wire_queue_removed(id, s, entry.session, entry.serial, queue_len),
-            wire_queue_removed_event(s, w.seq, entry.session, entry.serial, queue_len)
+            wire_queue_removed(id, s, entry.session_id(), entry.serial_number(), queue_len),
+            wire_queue_removed_event(s, w.seq, entry.session_id(), entry.serial_number(), queue_len)
         ]
     }
     if cmd.op is .QueueMove(args) {
@@ -289,7 +289,7 @@ priv fn WireSession.dispatch_playlist_list(w: WireSession, id: u64, s: u64) -> V
     for playlist in w.model.playlists() {
         let name = ""
         if w.model.playlist_name(playlist) is .Some(n) { name.push(n) }
-        let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { 0 }
+        let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { 0 }
         let count = if w.model.tracks(playlist) is .Some(rows) { rows.len() } else { 0 }
         summaries.push(WirePlaylistSummary { id: playlist.id, name: move name, revision, count })
     }
@@ -301,7 +301,7 @@ priv fn WireSession.dispatch_playlist_page(w: WireSession, id: u64, s: u64, clie
     let .Some(current) = w.model.playlist_revision(playlist) else {
         return [wire_refused(id, s, .MissingPlaylist)]
     }
-    if current.token != args.revision {
+    if current.token_value() != args.revision {
         return [wire_refused(id, s, .StaleRevision)]
     }
     match w.model.occurrence_page(client, playlist, current, args.start, args.limit) {
@@ -320,7 +320,7 @@ priv fn WireSession.dispatch_playlist_create(mut w: WireSession, id: u64, s: u64
     if w.model.create_playlist(playlist, trimmed.clone()) == .None {
         return [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
     }
-    let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { 0 }
+    let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { 0 }
     w.seq += 1
     [
         wire_playlist_created(id, s, playlist_id, trimmed, revision),
@@ -333,13 +333,13 @@ priv fn WireSession.dispatch_playlist_rename(mut w: WireSession, id: u64, s: u64
     let .Some(current) = w.model.playlist_revision(playlist) else {
         return [wire_refused(id, s, .MissingPlaylist)]
     }
-    if current.token != args.revision {
+    if current.token_value() != args.revision {
         return [wire_refused(id, s, .StaleRevision)]
     }
     let trimmed = args.name.trim()
     match w.model.set_playlist_name_checked(playlist, args.name.clone(), current) {
         .Success => {
-            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { current.token }
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
             w.seq += 1
             [
                 wire_playlist_renamed(id, s, args.playlist, trimmed, revision),
@@ -360,7 +360,7 @@ priv fn WireSession.dispatch_playlist_add(mut w: WireSession, id: u64, s: u64, a
     let .Some(current) = w.model.playlist_revision(playlist) else {
         return [wire_refused(id, s, .MissingPlaylist)]
     }
-    if current.token != args.revision {
+    if current.token_value() != args.revision {
         return [wire_refused(id, s, .StaleRevision)]
     }
     match w.model.append_track_checked(playlist, vehicoule.Recording { id: args.track_id }, current) {
@@ -370,7 +370,7 @@ priv fn WireSession.dispatch_playlist_add(mut w: WireSession, id: u64, s: u64, a
             }
             if rows.is_empty() { return [wire_protocol_error(.Some(id), s, .NotRunning, .None)] }
             let entry_serial = rows[rows.len() - 1].entry.key()
-            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { current.token }
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
             w.seq += 1
             [
                 wire_playlist_added(id, s, args.playlist, s, entry_serial, args.track_id, revision),
@@ -391,7 +391,7 @@ priv fn WireSession.dispatch_playlist_remove(mut w: WireSession, id: u64, s: u64
     let .Some(current) = w.model.playlist_revision(playlist) else {
         return [wire_refused(id, s, .MissingPlaylist)]
     }
-    if current.token != args.revision {
+    if current.token_value() != args.revision {
         return [wire_refused(id, s, .StaleRevision)]
     }
     let .Some(rows) = w.model.tracks(playlist) else {
@@ -402,7 +402,7 @@ priv fn WireSession.dispatch_playlist_remove(mut w: WireSession, id: u64, s: u64
     }
     match w.model.remove_occurrence_checked(playlist, entry, current) {
         .Success => {
-            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { current.token }
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
             w.seq += 1
             [
                 wire_playlist_removed(id, s, args.playlist, args.entry.session, args.entry.serial, revision),
@@ -423,7 +423,7 @@ priv fn WireSession.dispatch_playlist_move(mut w: WireSession, id: u64, s: u64, 
     let .Some(current) = w.model.playlist_revision(playlist) else {
         return [wire_refused(id, s, .MissingPlaylist)]
     }
-    if current.token != args.revision {
+    if current.token_value() != args.revision {
         return [wire_refused(id, s, .StaleRevision)]
     }
     let .Some(rows) = w.model.tracks(playlist) else {
@@ -443,7 +443,7 @@ priv fn WireSession.dispatch_playlist_move(mut w: WireSession, id: u64, s: u64, 
     }
     match w.model.move_occurrence_checked(playlist, entry, before_entry, current) {
         .Success => {
-            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token } else { current.token }
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
             w.seq += 1
             [
                 wire_playlist_moved(id, s, args.playlist, args.entry, args.before, revision),

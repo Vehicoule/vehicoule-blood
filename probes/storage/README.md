@@ -1,7 +1,7 @@
 # Library and session restart probe
 
 Run `./dev setup` then `./dev test storage --verbose` from the repository root.
-This exercises [D20](../../docs/MIGRATION.md#storage-experiment-for-d20) with Blood 0.0.21 and bsqlite 0.1.0.
+This exercises [D20](../../docs/MIGRATION.md#storage-experiment-for-d20) with Blood 0.0.22 and bsqlite 0.1.0.
 
 The [runner](roundtrip.mjs) builds the probe in a temporary directory. Each case starts with a fresh database. A writer uses the [storage adapter](../../storage/checkpoint.blood) to save a real [domain fixture](domain.blood) with a favorite, a named playlist containing a duplicate, a shuffled queue with repeat enabled, video progress, a named bookmark and a distinct reading passage.
 

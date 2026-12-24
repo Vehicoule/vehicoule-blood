@@ -190,7 +190,7 @@ priv fn api_problem(signatures: str) -> str {
 }
 
 priv fn version_problem(name: str, version: str) -> str {
-    if name == "blood" && !version.starts_with("blood 0.0.21 ") { return "Expected Blood 0.0.21" }
+    if name == "blood" && !version.starts_with("blood 0.0.22 ") { return "Expected Blood 0.0.22" }
     if name == "node" {
         if version.len() < 2 || !version.starts_with("v") { return "Expected Node 22+" }
         let parts = version[1..version.len()].clone().split(".")

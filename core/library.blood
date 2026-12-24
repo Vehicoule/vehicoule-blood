@@ -184,6 +184,9 @@ priv fn move_row(mut rows: Vec<PlaylistRow>, entry: PlaylistEntry, before: Optio
 /// Stable view key within a library. Only the library can mint entries.
 pub fn PlaylistEntry.key(entry: PlaylistEntry) -> u64 { entry.serial }
 
+/// Export the revision token for wire comparison. Only the library can mint revisions.
+pub fn PlaylistRevision.token_value(rev: PlaylistRevision) -> u64 { rev.token }
+
 pub fn Library.is_saved(lib: Library, item: Item) -> bool { lib.saved.contains(item) }
 
 /// Replace rows atomically after merging. Existing local occurrence IDs stay

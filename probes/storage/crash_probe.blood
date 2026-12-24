@@ -143,29 +143,39 @@ priv fn phase3_torn_wal_frame(path: str) needs { std.sys.Fs } fails { bsqlite.Er
         let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
     }
     let second = wal_second_state()?
-    storage.save(path, second.library, second.sessions, second.metadata, second.history, second.resources)?
     let wal_path = "${path}-wal"
-    let exists = std.sys.Fs.exists(wal_path) catch { _ => fail bsqlite.Error.Io }
-    if !exists { fail bsqlite.Error.Corrupt }
-    let wal = std.sys.Fs.read(wal_path) catch { _ => fail bsqlite.Error.Io }
-    // The sidecar must hold more than a bare 32-byte header: committed frames.
-    if wal.len() <= 32 { fail bsqlite.Error.Corrupt }
-    let torn: Vec<u8> = []
-    torn.push(0)
-    torn.push(0)
-    torn.push(0)
-    torn.push(2)
-    torn.push(0)
-    torn.push(0)
-    torn.push(0)
-    torn.push(0)
-    for i in 16..24 { torn.push(wal[i]) }
-    for i in 0..8 { torn.push(0xAB) }
-    for i in 0..104 { torn.push((i % 256).to_u8()) }
-    if torn.len() != 128 { fail bsqlite.Error.Corrupt }
-    let mutated = wal
-    for b in torn { mutated.push(b) }
-    std.sys.Fs.write(wal_path, mutated) catch { _ => fail bsqlite.Error.Io }
+    // Blood 0.0.22 added the SQLite wal_close protocol: when the last writable
+    // connection closes a named WAL database it checkpoints and retires -wal/-shm.
+    // Hold a read-only keeper open across the save and sidecar inspection so
+    // storage.save's writable close sees a peer and skips retirement; the
+    // read-only close itself never triggers wal_close. The keeper drops before
+    // verify_rich_state so the next open runs WAL recovery on the torn tail.
+    {
+        let keeper = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move keeper)
+        storage.save(path, second.library, second.sessions, second.metadata, second.history, second.resources)?
+        let exists = std.sys.Fs.exists(wal_path) catch { _ => fail bsqlite.Error.Io }
+        if !exists { fail bsqlite.Error.Corrupt }
+        let wal = std.sys.Fs.read(wal_path) catch { _ => fail bsqlite.Error.Io }
+        // The sidecar must hold more than a bare 32-byte header: committed frames.
+        if wal.len() <= 32 { fail bsqlite.Error.Corrupt }
+        let torn: Vec<u8> = []
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        torn.push(2)
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        for i in 16..24 { torn.push(wal[i]) }
+        for i in 0..8 { torn.push(0xAB) }
+        for i in 0..104 { torn.push((i % 256).to_u8()) }
+        if torn.len() != 128 { fail bsqlite.Error.Corrupt }
+        let mutated = wal
+        for b in torn { mutated.push(b) }
+        std.sys.Fs.write(wal_path, mutated) catch { _ => fail bsqlite.Error.Io }
+    }
     verify_rich_state(path, 4, wal_second_state()?)?
 }
 
