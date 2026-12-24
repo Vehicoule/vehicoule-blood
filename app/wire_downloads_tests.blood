@@ -61,6 +61,12 @@ priv fn wd_restore_args(job: u64, source_id: u64, kind: str, item_id: u64) -> st
     "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":${wd_item(kind, item_id)}}"
 }
 
+/// The byte offset of `needle` in `hay`, or std.u64.MAX when absent. Used to
+/// assert the relative order of rows inside one list reply.
+priv fn wd_find(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? std.u64.MAX
+}
+
 // ---------------------------------------------------------------------------
 // Strict decode
 // ---------------------------------------------------------------------------
@@ -525,7 +531,7 @@ test "download.list fences stale revisions across mutations" {
     assert fresh[0].contains("\"revision\":\"2\"")
 }
 
-test "download.list pages bounded rows in registration order" {
+test "download.list pages bounded rows in ascending job ID order" {
     let w = wd_session()
     let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(11, 101, "track", 42)))
     let _ = w.dispatch(wd_cmd(4, "download.start", wd_start_args(12, 102, "track", 43)))
@@ -542,6 +548,48 @@ test "download.list pages bounded rows in registration order" {
     // Limits cap at MAX_BROWSE_PAGE.
     let capped = w.dispatch(wd_cmd(8, "download.list", wd_list_args(0, 1000)))
     assert capped[0].contains("\"has_more\":false")
+}
+
+test "download.list pages stay stable across progress events" {
+    let w = wd_session()
+    // Three jobs started out of ascending job ID order: registration order is
+    // 30, 10, 20 while list pages must come back ordered by ascending job ID.
+    let _ = w.dispatch(wd_cmd(3, "download.start", wd_start_args(30, 300, "track", 40)))
+    let _ = w.dispatch(wd_cmd(4, "download.start", wd_start_args(10, 100, "track", 10)))
+    let _ = w.dispatch(wd_cmd(5, "download.start", wd_start_args(20, 200, "track", 20)))
+    // Page 1 carries the two lowest job IDs; three starts put the revision at 3.
+    let page1 = w.dispatch(wd_cmd(6, "download.list", wd_list_args(0, 2)))
+    assert page1[0].contains("\"total\":\"3\"")
+    assert page1[0].contains("\"has_more\":true")
+    assert page1[0].contains("\"revision\":\"3\"")
+    assert page1[0].contains("\"job\":\"10\"") && page1[0].contains("\"job\":\"20\"")
+    assert wd_find(page1[0], "\"job\":\"30\"") == std.u64.MAX
+    assert wd_find(page1[0], "\"job\":\"10\"") < wd_find(page1[0], "\"job\":\"20\"")
+    // Progress events between pages re-insert registry entries (Map.remove
+    // swap-removes) but never bump the revision; the page order must not move.
+    let _ = w.dispatch(wd_cmd(7, "download.event", wd_event_args(30, 300, 1, "progress", ",\"bytes\":\"256\"")))
+    let _ = w.dispatch(wd_cmd(8, "download.event", wd_event_args(10, 100, 1, "progress", ",\"bytes\":\"512\"")))
+    let _ = w.dispatch(wd_cmd(9, "download.event", wd_event_args(20, 200, 1, "progress", ",\"bytes\":\"128\"")))
+    // The revision-fenced continuation is still accepted and returns exactly
+    // the remaining row: no duplicate of a page-1 row, no skipped job.
+    let page2 = w.dispatch(wd_cmd(10, "download.list", wd_list_rev_args(2, 2, 3)))
+    assert page2[0].contains("\"status\":\"applied\"")
+    assert page2[0].contains("\"revision\":\"3\"")
+    assert page2[0].contains("\"total\":\"3\"")
+    assert page2[0].contains("\"has_more\":false")
+    assert page2[0].contains("\"job\":\"30\"")
+    assert wd_find(page2[0], "\"job\":\"10\"") == std.u64.MAX
+    assert wd_find(page2[0], "\"job\":\"20\"") == std.u64.MAX
+    // A full read back lists every job once, in ascending job ID order, with
+    // the pumped progress bytes on the right rows.
+    let all = w.dispatch(wd_cmd(11, "download.list", wd_list_args(0, 10)))
+    assert all[0].contains("\"total\":\"3\"")
+    assert all[0].contains("\"has_more\":false")
+    assert wd_find(all[0], "\"job\":\"10\"") < wd_find(all[0], "\"job\":\"20\"")
+    assert wd_find(all[0], "\"job\":\"20\"") < wd_find(all[0], "\"job\":\"30\"")
+    assert all[0].contains("\"bytes\":\"512\"")
+    assert all[0].contains("\"bytes\":\"128\"")
+    assert all[0].contains("\"bytes\":\"256\"")
 }
 
 test "download transition events carry increasing seq across ops" {

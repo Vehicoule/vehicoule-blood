@@ -256,7 +256,8 @@ pub fn DownloadCoordinator.job_ticket(c: DownloadCoordinator, job: u64) -> Optio
     .Some(entry.ticket)
 }
 
-/// One tracked job row for host listing, in registration order.
+/// One tracked job row for host listing. Rows come back ordered by ascending
+/// job ID (see DownloadCoordinator.rows).
 @derive(Copy, Eq)
 pub struct DownloadJobRow {
     pub ticket: DownloadTicket
@@ -266,9 +267,13 @@ pub struct DownloadJobRow {
     pub error: Option<vehicoule.DownloadError>
 }
 
-/// Every tracked job in registration order, including terminal jobs not yet
-/// removed. The registry Map keeps insertion order, so list pages walk a
-/// stable order until a remove retires a row.
+/// Every tracked job ordered by ascending job ID, including terminal jobs not
+/// yet removed. Job identities are single-use per session, so the order is
+/// total and deterministic. event() and begin() remove + re-insert entries
+/// and Map.remove swap-removes, which reorders the registry's iteration order
+/// under concurrent progress; sorting here keeps index-based list pages stable
+/// across progress events that do not bump the download revision, so pages
+/// cannot duplicate or skip rows.
 pub fn DownloadCoordinator.rows(c: DownloadCoordinator) -> Vec<DownloadJobRow> {
     let rows: Vec<DownloadJobRow> = Vec.new()
     for job in c.jobs.keys_view() {
@@ -281,6 +286,7 @@ pub fn DownloadCoordinator.rows(c: DownloadCoordinator) -> Vec<DownloadJobRow> {
             error: entry.download.error()
         })
     }
+    rows.sort_by { a, b => a.ticket.job.cmp(b.ticket.job) }
     move rows
 }
 

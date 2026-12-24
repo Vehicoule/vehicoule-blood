@@ -35,6 +35,12 @@ priv fn wd_restore_args(job: u64, source_id: u64, item_id: u64) -> str {
     "{\"job\":\"${job}\",\"source_id\":\"${source_id}\",\"item\":{\"kind\":\"track\",\"id\":\"${item_id}\"}}"
 }
 
+/// The byte offset of `needle` in `hay`, or std.u64.MAX when absent. Used to
+/// assert the relative order of rows inside one list reply.
+priv fn wd_find(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? std.u64.MAX
+}
+
 /// Assert the checkpoint file is byte-identical to the captured bytes.
 priv fn wd_assert_unchanged(db: str, before: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let after = std.sys.Fs.read(db)?
@@ -219,5 +225,60 @@ test "download jobs expire on restart and restore re-registers the copy" {
         assert list.contains("\"phase\":\"published\"")
         wd_assert_unchanged(db, before)?
         assert wire_close(h2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pagination stability under pumped progress
+// ---------------------------------------------------------------------------
+
+test "download.list pages stay stable across pumped progress over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wd-pages-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "downloads.db")
+        let h = app_open(92, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 92)?
+        let _ = bridge_send_ok(h, bridge_cmd(3, 92, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+
+        // Three jobs started out of ascending job ID order: registration order
+        // is 30, 10, 20 while list pages must come back ordered by job ID.
+        let _ = bridge_send_ok(h, bridge_cmd(4, 92, 1, "download.start", wd_start_args(30, 300, 40)))?
+        let _ = bridge_send_ok(h, bridge_cmd(5, 92, 1, "download.start", wd_start_args(10, 100, 10)))?
+        let _ = bridge_send_ok(h, bridge_cmd(6, 92, 1, "download.start", wd_start_args(20, 200, 20)))?
+        let page1 = bridge_send_ok(h, bridge_cmd(7, 92, 1, "download.list", wd_list_args(0, 2)))?
+        assert page1.contains("\"total\":\"3\"")
+        assert page1.contains("\"has_more\":true")
+        assert page1.contains("\"revision\":\"3\"")
+        assert page1.contains("\"job\":\"10\"") && page1.contains("\"job\":\"20\"")
+        assert wd_find(page1, "\"job\":\"30\"") == std.u64.MAX
+        assert wd_find(page1, "\"job\":\"10\"") < wd_find(page1, "\"job\":\"20\"")
+
+        // Pumped progress between pages never bumps the revision; the page
+        // order must not move, so the fenced continuation cannot duplicate or
+        // skip a row.
+        let _ = bridge_send_ok(h, bridge_cmd(8, 92, 1, "download.event", wd_event_args(30, 300, 1, "progress", ",\"bytes\":\"256\"")))?
+        let _ = bridge_send_ok(h, bridge_cmd(9, 92, 1, "download.event", wd_event_args(10, 100, 1, "progress", ",\"bytes\":\"512\"")))?
+        let _ = bridge_send_ok(h, bridge_cmd(10, 92, 1, "download.event", wd_event_args(20, 200, 1, "progress", ",\"bytes\":\"128\"")))?
+        let page2 = bridge_send_ok(h, bridge_cmd(11, 92, 1, "download.list", wd_list_rev_args(2, 2, 3)))?
+        assert page2.contains("\"status\":\"applied\"")
+        assert page2.contains("\"revision\":\"3\"")
+        assert page2.contains("\"total\":\"3\"")
+        assert page2.contains("\"has_more\":false")
+        assert page2.contains("\"job\":\"30\"")
+        assert wd_find(page2, "\"job\":\"10\"") == std.u64.MAX
+        assert wd_find(page2, "\"job\":\"20\"") == std.u64.MAX
+
+        // A full read back lists every job once, in ascending job ID order.
+        let all = bridge_send_ok(h, bridge_cmd(12, 92, 1, "download.list", wd_list_args(0, 10)))?
+        assert all.contains("\"total\":\"3\"")
+        assert all.contains("\"has_more\":false")
+        assert wd_find(all, "\"job\":\"10\"") < wd_find(all, "\"job\":\"20\"")
+        assert wd_find(all, "\"job\":\"20\"") < wd_find(all, "\"job\":\"30\"")
+
+        wd_assert_unchanged(db, before)?
+        assert wire_close(h)
     }
 }

@@ -350,7 +350,7 @@ test "job_ticket reconstructs full tickets from a job ID alone" {
     let _ = attempt
 }
 
-test "rows lists every tracked job in registration order with live state" {
+test "rows lists every tracked job in ascending job ID order with live state" {
     let catalog = vehicoule.Catalog.new()
     let a: vehicoule.Item = .Album(1)
     let b: vehicoule.Item = .Album(2)

@@ -550,8 +550,9 @@ priv fn reply_download_row(row: DownloadJobRow) -> ReplyDownloadRow {
 }
 
 /// Encode a download.list reply: the stable download revision, the total, the
-/// continuation flag and one bounded page of rows in registration order.
-/// Read-only: null change and no event.
+/// continuation flag and one bounded page of rows in ascending job ID order
+/// (DownloadCoordinator.rows sorts, so progress events that re-insert registry
+/// entries cannot reorder pages). Read-only: null change and no event.
 priv fn wire_download_list(id: u64, session: u64, revision: u64, total: u64, has_more: bool, move rows: Vec<ReplyDownloadRow>) -> str {
     std.json.encode(ReplyDownloadListResult {
         v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
