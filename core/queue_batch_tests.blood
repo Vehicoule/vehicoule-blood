@@ -1,0 +1,116 @@
+namespace vehicoule
+
+priv fn queue_batch_order(s: Sessions) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for entry in s.queue() { out.push(entry) }
+    out
+}
+
+priv fn queue_batch_expect_order(s: Sessions, expected: [Entry]) {
+    let actual = s.queue()
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual[i] == expected[i] }
+}
+
+test "queue batch enqueue returns the first entry and keeps duplicates distinct" {
+    let s = Sessions.new(11)
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let existing = s.enqueue(a)?
+    let before = s.encode()
+    assert s.enqueue_many([])?.is_none()
+    assert s.encode() == before
+
+    let .Some(first) = s.enqueue_many([b, a, b])? else { fail NotFound {} }
+    let queue = s.queue()
+    assert queue.len() == 4
+    assert queue[0] == existing
+    assert queue[1] == first
+    let second = queue[2]
+    let third = queue[3]
+    assert first != second && first != third && second != third
+    assert s.track(existing) == .Some(a)
+    assert s.track(first) == .Some(b)
+    assert s.track(second) == .Some(a)
+    assert s.track(third) == .Some(b)
+    queue_batch_expect_order(s, [existing, first, second, third])
+}
+
+test "queue batch enqueue preserves shuffle and current playback in both orders" {
+    let s = Sessions.new(12)
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let existing: Vec<Entry> = []
+    for track in [a, b, a] { existing.push(s.enqueue(track)?) }
+    let selected = existing[1]
+    let .Some(playing) = s.play_music(selected) else { fail NotFound {} }
+    assert s.position(playing.load, 4_200)
+    assert s.set_shuffle(true, 19)
+    let .Some(current) = s.active() else { fail NotFound {} }
+    let effective_before = queue_batch_order(s)
+
+    let .Some(first) = s.enqueue_many([b, a])? else { fail NotFound {} }
+    let effective_after = queue_batch_order(s)
+    assert effective_after.len() == effective_before.len() + 2
+    for i in 0..effective_before.len() { assert effective_after[i] == effective_before[i] }
+    assert effective_after[effective_before.len()] == first
+    let second = effective_after[effective_before.len() + 1]
+    assert first != second
+    assert s.track(first) == .Some(b)
+    assert s.track(second) == .Some(a)
+    assert s.shuffled()
+    assert s.selected() == .Some(selected)
+    assert s.active() == .Some(current)
+    assert s.music_ms() == 4_200
+
+    assert s.set_shuffle(false, 0)
+    queue_batch_expect_order(s, [existing[0], existing[1], existing[2], first, second])
+    assert s.active() == .Some(current)
+}
+
+test "queue batch overflow rejects the whole input without changing playback or either order" {
+    let source = Sessions.new(1)
+    let first = source.enqueue(Recording { id: 10 })?
+    let second = source.enqueue(Recording { id: 11 })?
+    let .Some(playing) = source.play_music(second) else { fail NotFound {} }
+    assert source.position(playing.load, 600)
+    assert source.set_shuffle(true, 17)
+    assert source.track(first) == .Some(Recording { id: 10 })
+    let encoded = source.encode()
+    let near = encoded.replace("\"last_entry\":2", "\"last_entry\":18446744073709551613")
+    assert near != encoded
+    let s = Sessions.decode(near, 17)?
+    let .Some(selected) = s.selected() else { fail NotFound {} }
+    let .Some(active) = s.play_music(selected) else { fail NotFound {} }
+    assert s.position(active.load, 700)
+    let .Some(current) = s.active() else { fail NotFound {} }
+    let before = s.encode()
+    let order_before = queue_batch_order(s)
+    let song = Recording { id: 33 }
+
+    let .Err(QueueExhausted {}) = try s.enqueue_many([song, song]) else { fail NotFound {} }
+    assert s.encode() == before
+    queue_batch_expect_order(s, order_before.view_of())
+    assert s.shuffled()
+    assert s.selected() == .Some(selected)
+    assert s.active() == .Some(current)
+    assert s.enqueue_many([])?.is_none()
+    assert s.encode() == before
+
+    let .Some(last) = s.enqueue_many([song])? else { fail NotFound {} }
+    assert s.track(last) == .Some(song)
+    assert s.queue().len() == 3
+    assert s.queue()[2] == last
+    assert s.active() == .Some(current)
+    let after = s.encode()
+    let .Err(QueueExhausted {}) = try s.enqueue_many([song]) else { fail NotFound {} }
+    assert s.encode() == after
+    assert s.active() == .Some(current)
+    assert s.enqueue_many([])?.is_none()
+    assert s.encode() == after
+
+    let restored = Sessions.decode(after, 18)?
+    assert restored.set_shuffle(false, 0)
+    assert restored.queue().len() == 3
+    assert restored.track(restored.queue()[2]) == .Some(song)
+}

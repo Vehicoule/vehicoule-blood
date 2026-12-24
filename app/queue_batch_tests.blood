@@ -1,0 +1,75 @@
+namespace app
+
+priv fn app_queue_batch_order(app: Application) -> Vec<vehicoule.Entry> {
+    let out: Vec<vehicoule.Entry> = []
+    for entry in app.queue() { out.push(entry) }
+    out
+}
+
+test "application batch enqueue preserves occurrence order duplicates shuffle and playback" {
+    let sessions = vehicoule.Sessions.new(21)
+    let a = vehicoule.Recording { id: 1 }
+    let b = vehicoule.Recording { id: 2 }
+    let existing = sessions.enqueue(a)?
+    let .Some(playing) = sessions.play_music(existing) else { fail NotFound {} }
+    assert sessions.position(playing.load, 900)
+    assert sessions.set_shuffle(true, 5)
+    let app = Application.new(vehicoule.Library.new(), move sessions)
+    let .Some(current) = app.active() else { fail NotFound {} }
+    let effective_before = app_queue_batch_order(app)
+    let before = app.sessions_view().encode()
+    assert app.enqueue_many([])?.is_none()
+    assert app.sessions_view().encode() == before
+
+    let .Some(first) = app.enqueue_many([b, a, b])? else { fail NotFound {} }
+    let effective_after = app_queue_batch_order(app)
+    assert effective_after.len() == effective_before.len() + 3
+    for i in 0..effective_before.len() { assert effective_after[i] == effective_before[i] }
+    assert effective_after[effective_before.len()] == first
+    let second = effective_after[effective_before.len() + 1]
+    let third = effective_after[effective_before.len() + 2]
+    assert first != second && first != third && second != third
+    assert app.queued_track(existing) == .Some(a)
+    assert app.queued_track(first) == .Some(b)
+    assert app.queued_track(second) == .Some(a)
+    assert app.queued_track(third) == .Some(b)
+    assert app.shuffled()
+    assert app.selected() == .Some(existing)
+    assert app.active() == .Some(current)
+
+    assert app.set_shuffle(false, 0)
+    let canonical = app.queue()
+    assert canonical.len() == 4
+    assert canonical[0] == existing
+    assert canonical[1] == first
+    assert canonical[2] == second
+    assert canonical[3] == third
+    assert app.active() == .Some(current)
+}
+
+test "application batch enqueue overflow is atomic and empty input stays a no-op" {
+    let original = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let track = vehicoule.Recording { id: 5 }
+    let old = original.enqueue(track)?
+    let .Some(first) = original.play_music(old) else { fail NotFound {} }
+    assert original.position(first.load, 800) == .Position(first.load)
+    let data = original.sessions_view().encode()
+    let near = data.replace("\"last_entry\":1", "\"last_entry\":18446744073709551614")
+    assert near != data
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(near, 2)?)
+    let .Some(selected) = model.selected() else { fail NotFound {} }
+    let .Some(active) = model.play_music(selected) else { fail NotFound {} }
+    assert model.position(active.load, 900) == .Position(active.load)
+    let .Some(current) = model.active() else { fail NotFound {} }
+    let before = model.sessions_view().encode()
+    let order_before = app_queue_batch_order(model)
+
+    let .Err(vehicoule.QueueExhausted {}) = try model.enqueue_many([track, track]) else { fail NotFound {} }
+    assert model.sessions_view().encode() == before
+    assert app_queue_batch_order(model) == order_before
+    assert model.selected() == .Some(selected)
+    assert model.active() == .Some(current)
+    assert model.enqueue_many([])?.is_none()
+    assert model.sessions_view().encode() == before
+    assert model.active() == .Some(current)
+}

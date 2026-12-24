@@ -217,12 +217,17 @@ priv fn score_token(query: str, target: str) -> Option<TokenMatch> {
 
 /// The lowercased search fields for one item. Tracks search title, artist,
 /// and album; albums search title and artist; artists and playlists search
-/// title only. Empty fields are skipped.
+/// title only. Empty fields are skipped, and fields irrelevant to the item
+/// kind are ignored even when populated.
 priv fn item_fields(item: LocalSearchItem) -> Vec<str> {
     let fields: Vec<str> = Vec.new()
     if !item.title.is_empty() { fields.push(std.text.lower(item.title)) }
-    if !item.subtitle.is_empty() { fields.push(std.text.lower(item.subtitle)) }
-    if !item.album.is_empty() { fields.push(std.text.lower(item.album)) }
+    if item.kind == .Track || item.kind == .Album {
+        if !item.subtitle.is_empty() { fields.push(std.text.lower(item.subtitle)) }
+    }
+    if item.kind == .Track && !item.album.is_empty() {
+        fields.push(std.text.lower(item.album))
+    }
     fields
 }
 

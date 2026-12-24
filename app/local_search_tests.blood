@@ -24,6 +24,10 @@ priv fn playlist(id: u64, name: str) -> LocalSearchItem {
     LocalSearchItem { kind: .Playlist, id, title: name.clone(), subtitle: "", album: "" }
 }
 
+priv fn search_item(kind: LocalItemKind, id: u64, title: str, subtitle: str, album: str) -> LocalSearchItem {
+    LocalSearchItem { kind, id, title: title.clone(), subtitle: subtitle.clone(), album: album.clone() }
+}
+
 // --- Tier ordering: exact > prefix > word-boundary > substring > subsequence > typo ---
 
 test "exact match outranks all other tiers" {
@@ -331,6 +335,32 @@ test "artist matches by name only" {
     ]
     assert search_local("beatles", .Artists, items).len() == 1
     assert search_local("abbey", .Artists, items).is_empty()
+}
+
+test "album ignores a populated irrelevant album field" {
+    let items: [LocalSearchItem] = [
+        search_item(.Album, 1, "Abbey Road", "The Beatles", "zzzzzz"),
+    ]
+    assert search_local("zzzzzz", .All, items).is_empty()
+    assert search_local("beatles", .Albums, items).len() == 1
+}
+
+test "artist ignores populated irrelevant subtitle and album fields" {
+    let items: [LocalSearchItem] = [
+        search_item(.Artist, 1, "The Beatles", "zzzzzz", "yyyyyy"),
+    ]
+    assert search_local("zzzzzz", .All, items).is_empty()
+    assert search_local("yyyyyy", .All, items).is_empty()
+    assert search_local("beatles", .Artists, items).len() == 1
+}
+
+test "playlist ignores populated irrelevant subtitle and album fields" {
+    let items: [LocalSearchItem] = [
+        search_item(.Playlist, 1, "Road Mix", "zzzzzz", "yyyyyy"),
+    ]
+    assert search_local("zzzzzz", .All, items).is_empty()
+    assert search_local("yyyyyy", .All, items).is_empty()
+    assert search_local("road", .Playlists, items).len() == 1
 }
 
 // --- Deterministic tie-breaking ---
