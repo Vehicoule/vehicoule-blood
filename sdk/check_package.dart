@@ -6,6 +6,7 @@ Future<void> main(List<String> args) async {
     'client',
     'wire',
     'owner',
+    'lifecycle',
     'shell_path',
     'provider_client',
     'vehicoule_blood_sdk',

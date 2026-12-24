@@ -7,15 +7,15 @@ import 'dart:math' show Random;
 import 'package:flutter/services.dart'
     show EventChannel, MethodChannel, PlatformException;
 
-import 'shell_path.dart';
+import 'package:vehicoule_blood_sdk/shell_path.dart';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart' show PlaybackShell, VehicouleApp;
 import 'package:vehicoule/playback.g.dart';
 
-import 'client.dart';
-import 'lifecycle.dart';
-import 'owner.dart';
+import 'package:vehicoule_blood_sdk/client.dart';
+import 'package:vehicoule_blood_sdk/lifecycle.dart';
+import 'package:vehicoule_blood_sdk/owner.dart';
 part 'acceptance.dart';
 
 Future<void> main() async {

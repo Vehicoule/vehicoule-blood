@@ -8,8 +8,8 @@ import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/music_library.dart';
 import 'package:vehicoule/playback.g.dart';
 
-import 'client.dart';
-import 'owner.dart';
+import 'package:vehicoule_blood_sdk/client.dart';
+import 'package:vehicoule_blood_sdk/owner.dart';
 
 class FavoriteHost extends PlaybackApi {
   FavoriteHost(this.client);
