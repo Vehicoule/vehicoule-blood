@@ -4,6 +4,7 @@
 ///   dart sdk/provider_client_test.dart [path/to/libvehicoule_providers.dylib]
 ///
 /// Defaults to `sdk/dist/macos/libvehicoule_providers.dylib` relative to this script.
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -423,13 +424,13 @@ void main(List<String> args) {
       }
 
       // ---------------------------------------------------------------------
-      // 5c. Wire 1.2 explore endpoints against wire 1.1 fixture plugins
-      // ---------------------------------------------------------------------
-      // The embedded YTM/LRCLIB guests implement wire 1.1 (CONTRACT_MINOR = 1
-      // in the pinned vehicoule-contract crate), so the host negotiates "1.1"
-      // and the guests reject the unknown explore methods with
-      // unsupported_format -> unsupported (-5), with the typed contract error
-      // code preserved across the C ABI via vcp_last_error.
+      // Published YTM rejects these methods before HTTP. The dev guest
+      // understands them but the offline transport has no browse recordings.
+      final hasExplore = ytm1.capabilities.contains('catalog-explore');
+      _expect(
+        hasExplore == (Platform.environment['VCP_BLOOD_PLUGINS'] == '1'),
+        'YTM capabilities must match the selected guest build',
+      );
       for (final entry in [
         (
           'catalogExplore',
@@ -450,9 +451,16 @@ void main(List<String> args) {
         try {
           entry.$2();
           throw StateError(
-            'Expected ProviderHostException(unsupported) for YTM ${entry.$1}',
+            'Expected offline refusal for YTM ${entry.$1}',
           );
         } on ProviderHostException catch (e) {
+          if (hasExplore) {
+            _expect(
+              e.code == ProviderHostException.policyDenied,
+              'Unrecorded YTM ${entry.$1} must be denied offline, got $e',
+            );
+            continue;
+          }
           _expect(
             e.code == ProviderHostException.unsupported,
             'YTM ${entry.$1} maps to unsupported, got ${e.code}',
@@ -588,15 +596,20 @@ void main(List<String> args) {
     // 9. Fail-closed tamper refusal across a third open
     // -----------------------------------------------------------------------
     final tamperedDir = Directory('${tempRoot.path}/tampered')..createSync();
-    for (final entity in trustDir.listSync()) {
+    final suffix = Platform.environment['VCP_BLOOD_PLUGINS'] == '1' ? '/blood-v12' : '';
+    final source = Directory('${trustDir.path}$suffix');
+    final target = Directory('${tamperedDir.path}$suffix')..createSync();
+    for (final entity in source.listSync()) {
       if (entity is File) {
         final name = entity.uri.pathSegments.last;
-        entity.copySync('${tamperedDir.path}/$name');
+        entity.copySync('${target.path}/$name');
       }
     }
-    File('${tamperedDir.path}/org.vehicoule.ytm.installed.json').writeAsStringSync(
-      '{"version":"0.4.1","sha256":"${'0' * 64}"}',
-    );
+    final installed = File('${target.path}/org.vehicoule.ytm.installed.json');
+    final record = jsonDecode(installed.readAsStringSync()) as Map<String, dynamic>;
+    _expect(record['sha256'] is String, 'installed record has a digest');
+    record['sha256'] = '0' * 64;
+    installed.writeAsStringSync(jsonEncode(record));
 
     final host3 = ProviderHost.open(lib, trustDir: tamperedDir.path);
     try {
