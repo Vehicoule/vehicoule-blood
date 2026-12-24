@@ -1,0 +1,197 @@
+namespace providerprobe
+
+// End-to-end multi-provider journey on the shared signed-guest runtime:
+// device settings gating, YTM search → opaque binding → stream resolution →
+// save/favorite → playback → seek, LRCLIB timed lyrics on active playback,
+// device opt-out isolation during playback, and cold snapshot restart with
+// offline reauthorization. Error codes 100-199 are reserved for this journey.
+// Both guests are already active on the session when this runs; the journey
+// deactivates YTM for the opt-out phase and reactivates it afterwards.
+
+pub fn check_e2e_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.mem.Arena } {
+    return e2e_journey(session, mut out, persisted) catch {
+        vehicoule.BindConflict.PluginBound { .. } => return 100
+        vehicoule.BindConflict.ProviderBound { .. } => return 100
+        vehicoule.BindConflict.MediaBound { .. } => return 101
+        vehicoule.BindConflict.EntryBound { .. } => return 101
+        vehicoule.InvalidProviderRefsSnapshot { .. } => return 102
+        vehicoule.InvalidStreamSnapshot { .. } => return 103
+        vehicoule.InvalidLibrarySnapshot { .. } => return 104
+        vehicoule.InvalidSession { .. } => return 105
+        vehicoule.InvalidDeviceSettings { .. } => return 106
+        vehicoule.UnsupportedStream { .. } => return 107
+        vehicoule.SourceConflict { .. } => return 108
+        vehicoule.QueueExhausted { .. } => return 109
+        std.Malformed { .. } => return 110
+        std.json.Bad { .. } => return 111
+    }
+}
+
+priv fn e2e_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.mem.Arena } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.InvalidStreamSnapshot, vehicoule.InvalidLibrarySnapshot, vehicoule.InvalidSession, vehicoule.InvalidDeviceSettings, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.QueueExhausted, std.Malformed, std.json.Bad } {
+    let plugin_ytm = "org.vehicoule.ytm"
+    let plugin_lrclib = "org.vehicoule.lrclib"
+    let ytm = vehicoule.Provider { id: 2 }
+    let lrclib = vehicoule.Provider { id: 1 }
+    let media = "BSTsnWoslP4"
+    let recording = vehicoule.Recording { id: 42 }
+    let track: vehicoule.Item = .Track(recording)
+
+    // === Step 1: Device settings & planning ===
+    let settings = vehicoule.DeviceSettings.new()
+    if !settings.set_region("FR") { return 120 }
+    if settings.r#region() != "FR" { return 121 }
+    if !settings.allows_provider(ytm, true) { return 122 }
+    if !settings.allows_provider(lrclib, true) { return 123 }
+    if settings.allows_provider(ytm, false) { return 124 }
+    if settings.allows_provider(lrclib, false) { return 125 }
+
+    let catalog = vehicoule.Catalog.for_host()
+    catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, settings.allows_provider(ytm, true))
+    catalog.configure(lrclib, vehicoule.ProviderAccess { lyrics: true }, settings.allows_provider(lrclib, true))
+
+    // === Step 2: Search → opaque binding → stream resolution → save/favorite → playback ===
+
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider(plugin_ytm.clone(), ytm)?
+    refs.bind_media(plugin_ytm.clone(), media.clone(), 7)?
+    catalog.link_stream(track, ytm, 7)?
+
+    let search = app.SearchCoordinator.new(7)
+    let .Some(request) = search.begin([ytm], 5) else { return 126 }
+
+    let n = Fixture.call(session, "search", mut out)
+    if n <= 0 || n.to_u64() > out.len() { return 127 }
+    let payload = std.bytes.to_str(out[0..n.to_u64()])?
+
+    let .Received { .. } = search.receive_provider_search(refs, catalog, request, plugin_ytm, payload)? else { return 128 }
+    let .Some(result) = search.results(request) else { return 129 }
+    if result.items.len() != 1 || result.items[0] != track { return 130 }
+
+    let .Some(.Stream { provider, entry }) = catalog.resolve(track) else { return 131 }
+    if provider != ytm || entry != 7 { return 132 }
+
+    let .Some(resolved_media) = refs.media_for(plugin_ytm, entry) else { return 133 }
+    let count = Fixture.call(session, resolved_media, mut out)
+    if count <= 0 || count.to_u64() > out.len() { return 134 }
+    if std.bytes.to_str(out[0..count.to_u64()])? != resolved_media { return 135 }
+
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(7))
+    if model.save(track) != .Saved(track) { return 136 }
+    if model.set_favorite(track, true) != .Favorite(track) { return 137 }
+    let queue_entry = model.enqueue(recording)?
+    let .Some(active) = model.play_music(queue_entry) else { return 138 }
+
+    let .Some(seek) = model.seek(active.load, 45000) else { return 139 }
+    if !model.finish_seek(seek, .Some(45000)) { return 140 }
+    let .Some(current) = model.active() else { return 141 }
+    if current.position_ms != 45000 { return 142 }
+
+    // === Step 3: Timed lyrics on active playback ===
+
+    let c = app.LyricsCoordinator.new()
+    let .Some(plan) = model.plan_lyrics(mut c, catalog, [lrclib]) else { return 143 }
+    let .Fetch { request: lyric_request, provider: allowed } = model.authorize_lyrics(mut c, catalog, plan) else { return 144 }
+    if allowed != lrclib { return 145 }
+
+    let ln = Fixture.call(session, "lyrics", mut out)
+    if ln <= 0 || ln.to_u64() > out.len() { return 146 }
+    let lyric_text = std.bytes.to_str(out[0..ln.to_u64()])?
+
+    let reply = model.receive_provider_lyrics(mut c, lyric_request, lrclib, lyric_text)?
+    let .Applied { load, .. } = reply else { return 147 }
+    if load != active.load { return 148 }
+    let .Some(timeline) = model.lyrics() else { return 149 }
+    if timeline.lines().len() < 2 { return 150 }
+
+    // === Step 4: Device opt-out gating during active playback (D30/D21) ===
+
+    settings.set_disabled(ytm, true)
+    if settings.allows_provider(ytm, true) { return 151 }
+    catalog.set_enabled(ytm, false)
+    if catalog.resolve(track).is_some() { return 152 }
+
+    // Active playback and lyrics stay intact under the opt-out.
+    let .Some(still_active) = model.active() else { return 153 }
+    if still_active.position_ms != 45000 { return 154 }
+    if model.lyrics().is_none() { return 155 }
+
+    // Deactivate the YTM guest; LRCLIB must remain warm on the shared runtime.
+    if Fixture.deactivate(session, plugin_ytm) != 0 { return 156 }
+    if Fixture.call(session, media, mut out) != -7 { return 157 }
+    if Fixture.call(session, "lyrics", mut out) <= 0 { return 158 }
+
+    // === Step 5: Cold snapshot restart & offline reauthorization ===
+
+    let settings_data = settings.encode()
+    let streams_data = catalog.encode_streams()
+    let refs_data = refs.encode()?
+    let library_data = model.library_view().encode()
+    let sessions_data = model.sessions_view().encode()
+
+    let restored_settings = vehicoule.DeviceSettings.decode(settings_data)?
+    let restored_catalog = vehicoule.Catalog.decode_streams(streams_data)?
+    let restored_refs = vehicoule.ProviderRefs.decode(refs_data)?
+    let restored_library = vehicoule.Library.decode(library_data)?
+    let restored_sessions = vehicoule.Sessions.decode(sessions_data, 8)?
+
+    // Restored settings keep region FR and the YTM opt-out.
+    if restored_settings.r#region() != "FR" { return 159 }
+    if restored_settings.allows_provider(ytm, true) { return 160 }
+    // Restored library keeps Recording 42 saved & favorited.
+    if !restored_library.is_saved(track) { return 161 }
+    if !restored_library.is_favorite(track) { return 162 }
+    // Restored sessions keep the 45000 ms resume point with no active load.
+    if restored_sessions.music_ms() != 45000 { return 163 }
+    if restored_sessions.active().is_some() { return 164 }
+    // Restored catalog has zero grants until explicitly reconfigured.
+    if restored_catalog.resolve(track).is_some() { return 165 }
+
+    // Clearing the opt-out never grants without a host declaration.
+    restored_settings.set_disabled(ytm, false)
+    if restored_settings.allows_provider(ytm, false) { return 166 }
+    if !restored_settings.allows_provider(ytm, true) { return 167 }
+
+    // Reconfigure the catalog with explicit grants.
+    restored_catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, true)
+    restored_catalog.configure(lrclib, vehicoule.ProviderAccess { lyrics: true }, true)
+
+    // Reactivate the YTM guest on the shared runtime.
+    let reactivated = if persisted {
+        Fixture.reactivate(session, plugin_ytm)
+    } else {
+        Fixture.activate(session, plugin_ytm)
+    }
+    if reactivated != 0 { return 168 }
+
+    // Re-resolve Recording 42 via the real YTM guest.
+    let .Some(.Stream { provider: rp, entry: re }) = restored_catalog.resolve(track) else { return 169 }
+    if rp != ytm || re != 7 { return 170 }
+    let .Some(rm) = restored_refs.media_for(plugin_ytm, re) else { return 171 }
+    let rcount = Fixture.call(session, rm, mut out)
+    if rcount <= 0 || rcount.to_u64() > out.len() { return 172 }
+    if std.bytes.to_str(out[0..rcount.to_u64()])? != rm { return 173 }
+
+    // Re-fetch lyrics via the real LRCLIB guest on resumed playback.
+    let restored_model = app.Application.new(move restored_library, move restored_sessions)
+    if restored_model.active().is_some() { return 174 }
+    let .Some(restored_entry) = restored_model.selected() else { return 175 }
+    let .Some(resumed) = restored_model.play_music(restored_entry) else { return 176 }
+    if resumed.position_ms != 45000 { return 177 }
+
+    let rc = app.LyricsCoordinator.new()
+    let .Some(rplan) = restored_model.plan_lyrics(mut rc, restored_catalog, [lrclib]) else { return 178 }
+    let .Fetch { request: rreq, provider: rallowed } = restored_model.authorize_lyrics(mut rc, restored_catalog, rplan) else { return 179 }
+    if rallowed != lrclib { return 180 }
+
+    let rln = Fixture.call(session, "lyrics", mut out)
+    if rln <= 0 || rln.to_u64() > out.len() { return 181 }
+    let rlyric_text = std.bytes.to_str(out[0..rln.to_u64()])?
+
+    let rreply = restored_model.receive_provider_lyrics(mut rc, rreq, lrclib, rlyric_text)?
+    let .Applied { load: rload, .. } = rreply else { return 182 }
+    if rload != resumed.load { return 183 }
+    let .Some(rtimeline) = restored_model.lyrics() else { return 184 }
+    if rtimeline.lines().len() < 2 { return 185 }
+
+    0
+}

@@ -668,6 +668,8 @@ mod cancellation;
 #[cfg(test)]
 mod deadlines;
 #[cfg(test)]
+mod journey;
+#[cfg(test)]
 mod lifecycle;
 #[cfg(test)]
 mod limits;
