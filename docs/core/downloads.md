@@ -9,7 +9,7 @@
 
 This model performs no network, disk or integrity operations. The adapter still owns transfer cancellation, resumption validators, cleanup, storage quotas, durable recovery and access checks. A revoked job may start again only after the host obtains fresh access.
 
-The [application coordinator](../../app/download_coordinator.blood) bounds active, paused and verifying jobs per session. A ticket identifies the session, job, source and item. A published copy is visible only while its catalog link exists. Duplicate callbacks and retired attempts cannot publish a copy. The coordinator is in memory only. API v1 and the Flutter Blood host still lack a transfer adapter and durable job recovery.
+The [application coordinator](../../app/download_coordinator.blood) bounds active, paused and verifying jobs per session. A ticket identifies the session, job, source and item. A published copy is visible only while its catalog link exists. Duplicate callbacks and retired attempts cannot publish a copy. The coordinator is in memory only. API v1 still lacks `download.*` commands and provider content has no authorized byte source. The Flutter Blood host separately imports user-picked local audio through its [OfflineStore](../../../vehicoule/apps/flutter/lib/blood/offline_store.dart) (verified SHA-256 copy, durable local catalog, native `LocalAudioPort` playback) without wiring a Blood core transfer adapter.
 
 ## Android media diagnostic
 
