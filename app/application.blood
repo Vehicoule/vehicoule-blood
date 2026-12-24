@@ -13,6 +13,7 @@ pub struct Application {
     priv metadata: vehicoule.Metadata
     priv library: vehicoule.Library
     priv sessions: vehicoule.Sessions
+    priv settings: vehicoule.DeviceSettings = vehicoule.DeviceSettings.new()
 }
 
 pub fn Application.new(move library: vehicoule.Library, move sessions: vehicoule.Sessions) -> Application {
@@ -20,11 +21,18 @@ pub fn Application.new(move library: vehicoule.Library, move sessions: vehicoule
 }
 
 pub fn Application.restore(move library: vehicoule.Library, move sessions: vehicoule.Sessions, move metadata: vehicoule.Metadata) -> Application {
+    Application.restore_with_settings(move library, move sessions, move metadata, vehicoule.DeviceSettings.new())
+}
+
+pub fn Application.restore_with_settings(move library: vehicoule.Library, move sessions: vehicoule.Sessions, move metadata: vehicoule.Metadata, move settings: vehicoule.DeviceSettings) -> Application {
     let video: Option<vehicoule.VideoTracks> = .None
     if sessions.active() is .Some(current) {
         if current.playing is .Video(cut) { video = .Some(vehicoule.VideoTracks.new(current.load, cut)) }
     }
-    Application { video: move video, metadata: move metadata, library: move library, sessions: move sessions }
+    Application {
+        video: move video, metadata: move metadata, library: move library,
+        sessions: move sessions, settings: move settings
+    }
 }
 
 /// Refresh only consumers of the returned identity. Repeated inputs are silent.
@@ -128,6 +136,26 @@ pub fn Application.sessions_view(app: Application) -> view vehicoule.Sessions fr
 
 pub fn Application.metadata_view(app: Application) -> view vehicoule.Metadata from { app } {
     app.metadata
+}
+
+pub fn Application.settings_view(app: Application) -> view vehicoule.DeviceSettings from { app } {
+    app.settings
+}
+
+pub fn Application.set_language(mut app: Application, move language: str) -> bool {
+    app.settings.set_language(move language)
+}
+
+pub fn Application.set_theme(mut app: Application, theme: vehicoule.DeviceTheme) {
+    app.settings.set_theme(theme)
+}
+
+pub fn Application.set_region(mut app: Application, move value: str) -> bool {
+    app.settings.set_region(move value)
+}
+
+pub fn Application.set_provider_disabled(mut app: Application, provider: vehicoule.Provider, disabled: bool) {
+    app.settings.set_disabled(provider, disabled)
 }
 
 priv fn Application.invalidate_saved_pages(mut app: Application) {

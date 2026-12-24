@@ -9,6 +9,7 @@ pub enum ReplyRefusal {
     MissingPlaylist
     MissingOccurrence
     InvalidName
+    InvalidSetting
 }
 
 @derive(Copy, Eq)
@@ -236,6 +237,7 @@ priv fn reply_refusal_code(refusal: ReplyRefusal) -> str {
         .MissingPlaylist => "missing_playlist"
         .MissingOccurrence => "missing_occurrence"
         .InvalidName => "invalid_name"
+        .InvalidSetting => "invalid_setting"
     }
 }
 
@@ -1259,4 +1261,111 @@ pub fn wire_bookmark_removed_event(session: u64, seq: u64, bookmark_id: u64) -> 
         change: reply_bookmark_removed_change(bookmark_id)
     })
 }
+
+priv fn reply_theme(theme: vehicoule.DeviceTheme) -> str {
+    match theme {
+        .System => "system"
+        .Zinc => "zinc"
+        .Graphite => "graphite"
+    }
+}
+
+priv fn reply_u64_list(values: [u64]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for value in values {
+        out.push(reply_u64(value))
+    }
+    move out
+}
+
+@derive(std.Json)
+priv struct ReplySettingsValue {
+    language: str
+    theme: str
+    r#region: str
+    disabled_providers: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ReplySettingsGetResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplySettingsValue
+}
+
+@derive(std.Json)
+priv struct ReplySettingsChange {
+    kind: str
+    language: str
+    theme: str
+    r#region: str
+    disabled_providers: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ReplySettingsSetResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: ReplySettingsChange
+}
+
+@derive(std.Json)
+priv struct ReplySettingsEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: ReplySettingsChange
+}
+
+priv fn reply_settings_change(settings: vehicoule.DeviceSettings) -> ReplySettingsChange {
+    let disabled = settings.disabled_providers_ids()
+    ReplySettingsChange {
+        kind: "settings",
+        language: settings.language(),
+        theme: reply_theme(settings.theme()),
+        r#region: settings.r#region(),
+        disabled_providers: reply_u64_list(disabled.view_of())
+    }
+}
+
+/// Encode a settings.get reply. Read-only: null change and no event.
+pub fn wire_settings_get(id: u64, session: u64, settings: vehicoule.DeviceSettings) -> str {
+    let disabled = settings.disabled_providers_ids()
+    std.json.encode(ReplySettingsGetResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplySettingsValue {
+            language: settings.language(),
+            theme: reply_theme(settings.theme()),
+            r#region: settings.r#region(),
+            disabled_providers: reply_u64_list(disabled.view_of())
+        }
+    })
+}
+
+/// Encode a settings.set result carrying the effective device settings.
+pub fn wire_settings_changed(id: u64, session: u64, settings: vehicoule.DeviceSettings) -> str {
+    std.json.encode(ReplySettingsSetResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied",
+        change: reply_settings_change(settings)
+    })
+}
+
+/// Encode a settings.set event carrying the effective device settings.
+pub fn wire_settings_event(session: u64, seq: u64, settings: vehicoule.DeviceSettings) -> str {
+    std.json.encode(ReplySettingsEvent {
+        v: 1, kind: "event", session: reply_u64(session), seq: reply_u64(seq),
+        change: reply_settings_change(settings)
+    })
+}
+
 

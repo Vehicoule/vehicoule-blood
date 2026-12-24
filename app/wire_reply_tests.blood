@@ -221,3 +221,21 @@ test "bookmark list added and removed replies and events match API v1" {
     assert wire_bookmark_removed_event(6, 2, 1) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"bookmark_removed\",\"id\":\"1\"}}"
 }
 
+test "settings get set event and invalid_setting refusal match API v1" {
+    assert wire_refused(14, 6, .InvalidSetting) == "{\"v\":1,\"kind\":\"result\",\"id\":\"14\",\"session\":\"6\",\"status\":\"refused\",\"refusal\":\"invalid_setting\"}"
+
+    let defaults = vehicoule.DeviceSettings.new()
+    assert wire_settings_get(7, 6, defaults) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"world\",\"disabled_providers\":[]}}"
+
+    assert defaults.set_language("fr")
+    defaults.set_theme(.Graphite)
+    assert defaults.set_region("FR")
+    defaults.set_disabled(vehicoule.Provider { id: std.u64.MAX }, true)
+    defaults.set_disabled(vehicoule.Provider { id: 2 }, true)
+    defaults.set_disabled(vehicoule.Provider { id: 0 }, true)
+    assert wire_settings_get(8, 6, defaults) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"0\",\"2\",\"18446744073709551615\"]}}"
+    assert wire_settings_changed(9, 6, defaults) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"settings\",\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"0\",\"2\",\"18446744073709551615\"]}}"
+    assert wire_settings_event(6, 3, defaults) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"3\",\"change\":{\"kind\":\"settings\",\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"0\",\"2\",\"18446744073709551615\"]}}"
+}
+
+

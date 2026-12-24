@@ -9,8 +9,8 @@ namespace bridgeprobe
 // vc_wire_read returns the response size in bytes; a caller buffer at least that
 // large is filled with the JSON array of raw reply envelopes and consumes the
 // response once, while an undersized buffer stays untouched and the response
-// stays pending. Only persistent handles write through on favorite, save,
-// position or queue-selection edits.
+// stays pending. Only persistent handles write through on mutating API v1
+// commands and roll back in-memory state if persistence fails.
 
 priv struct WireBridge {
     priv session: app.WireSession
@@ -56,13 +56,6 @@ pub fn wire_send(handle: u64, input: [u8]) -> i32 {
 
 priv const MAX_WIRE_RESPONSE_BYTES: u64 = 65536
 
-priv fn queue_contains(entries: [vehicoule.Entry], target: vehicoule.Entry) -> bool {
-    for entry in entries {
-        if entry == target { return true }
-    }
-    false
-}
-
 priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
     if input.len() > app.MAX_WIRE_COMMAND_BYTES { return -1 }
     let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
@@ -70,25 +63,13 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
         if bridge.pending is .Some(_) {
             0
         } else {
-            let edits: WireEdits = if bridge.checkpoint.is_some() {
-                wire_edits(text)
-            } else { WireEdits { favorite: .None, save: .None, queue_enqueue: false, queue_remove: false } }
-            let prev_fav = if edits.favorite is .Some(key) { bridge.session.model.is_favorite(key) } else { false }
-            let prev_saved = if edits.save is .Some(key) { bridge.session.model.library_view().is_saved(key) } else { false }
+            let mutating = bridge.checkpoint.is_some() && is_mutating_command(text)
+            let rollback_session: Option<app.WireSession> = if mutating {
+                .Some(bridge.session.clone())
+            } else { .None }
+            let rollback_last_seek = bridge.last_seek
             let prev_active = bridge.session.model.active()
             let prev_selected = bridge.session.model.selected()
-            let prev_music_ms = bridge.session.model.sessions_view().music_ms()
-            let prev_queue_len = bridge.session.model.queue().len()
-            let prev_entries: Vec<vehicoule.Entry> = []
-            let prev_tracks: Vec<vehicoule.Recording> = []
-            if edits.queue_remove {
-                for entry in bridge.session.model.queue() {
-                    if bridge.session.model.queued_track(entry) is .Some(track) {
-                        prev_entries.push(entry)
-                        prev_tracks.push(track)
-                    }
-                }
-            }
             let replies = bridge.session.dispatch(text)
             let confirmed_seek: Option<app.Seek> = .None
             if bridge.session.model.pending_seek() is .Some(token) {
@@ -97,104 +78,24 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
                     confirmed_seek = .Some(token)
                 }
             }
-            let fav_changed = if edits.favorite is .Some(key) {
-                prev_fav != bridge.session.model.is_favorite(key)
-            } else { false }
-            let save_changed = if edits.save is .Some(key) {
-                prev_saved != bridge.session.model.library_view().is_saved(key)
-            } else { false }
-            let pos_changed = if prev_active is .Some(prev) {
-                if bridge.session.model.active() is .Some(curr) {
-                    curr.position_ms != prev.position_ms
-                } else { false }
-            } else { false }
-            let curr_queue_len = bridge.session.model.queue().len()
-            let queue_enqueued = edits.queue_enqueue && curr_queue_len == prev_queue_len + 1
-            let queue_removed = edits.queue_remove && curr_queue_len + 1 == prev_queue_len
-            let selected_changed = prev_selected != bridge.session.model.selected()
-            if fav_changed || save_changed || pos_changed || selected_changed || queue_enqueued || queue_removed {
-                if bridge.checkpoint is .Some(checkpoint) {
-                    if !persist(checkpoint, bridge.session.model) {
-                        if fav_changed {
-                            if edits.favorite is .Some(key) {
-                                let _ = bridge.session.model.set_favorite(key, prev_fav)
-                            }
-                        }
-                        if save_changed {
-                            if edits.save is .Some(key) {
-                                if prev_saved {
-                                    let _ = bridge.session.model.save(key)
-                                } else {
-                                    let _ = bridge.session.model.unsave(key)
-                                }
-                            }
-                        }
-                        if queue_enqueued {
-                            let added: Option<vehicoule.Entry> = if bridge.session.model.queue().len() > prev_queue_len {
-                                let q = bridge.session.model.queue()
-                                .Some(q[q.len() - 1])
-                            } else { .None }
-                            if added is .Some(entry) {
-                                let _ = bridge.session.model.remove_queued(entry)
-                            }
-                        } else if queue_removed {
-                            let missing: Option<u64> = .None
-                            for i in 0..prev_entries.len() {
-                                if !queue_contains(bridge.session.model.queue(), prev_entries[i]) {
-                                    missing = .Some(i)
-                                    break
-                                }
-                            }
-                            if missing is .Some(i) {
-                                let entry = prev_entries[i]
-                                let restored = bridge.session.model.enqueue(prev_tracks[i]) catch {
-                                    vehicoule.QueueExhausted { .. } => return -3
-                                }
-                                if i + 1 < prev_entries.len() {
-                                    let _ = bridge.session.model.move_queued(restored, .Some(prev_entries[i + 1]))
-                                }
-                                if prev_selected == .Some(entry) {
-                                    bridge.last_seek = .None
-                                    if bridge.session.model.play_music(restored) is .Some(playback) {
-                                        if prev_music_ms != 0 {
-                                            let _ = bridge.session.model.position(playback.load, prev_music_ms)
-                                        }
-                                        if prev_active.is_none() {
-                                            let _ = bridge.session.model.pause(playback.load)
-                                        }
-                                    }
-                                }
-                            }
-                        } else if selected_changed {
-                            // Roll back to the previous queue entry on a fresh
-                            // load and restore its position; seek tokens from
-                            // the replaced load are retired.
-                            bridge.last_seek = .None
-                            if prev_selected is .Some(entry) {
-                                let _ = bridge.session.model.play_music(entry)
-                                if prev_active is .Some(prev) {
-                                    if bridge.session.model.active() is .Some(curr) {
-                                        let _ = bridge.session.model.position(curr.load, prev.position_ms)
-                                    }
-                                }
-                            }
-                        } else if pos_changed {
-                            if prev_active is .Some(prev) {
-                                if confirmed_seek is .Some(token) {
-                                    bridge.last_seek = .Some(token)
-                                    let _ = bridge.session.model.position_after_seek(token, prev.position_ms)
-                                } else if bridge.last_seek is .Some(token) {
-                                    let _ = bridge.session.model.position_after_seek(token, prev.position_ms)
-                                } else {
-                                    let _ = bridge.session.model.position(prev.load, prev.position_ms)
-                                }
-                            }
-                        }
-                        return -3
+            if mutating && replies.len() > 1 {
+                let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
+                let saved = persist(mut checkpoint, bridge.session.model)
+                bridge.checkpoint = .Some(move checkpoint)
+                if !saved {
+                    if rollback_session is .Some(prior) {
+                        bridge.session = move prior
                     }
+                    bridge.last_seek = rollback_last_seek
+                    return -3
                 }
             }
-            if selected_changed {
+            let load_changed = match (prev_active, bridge.session.model.active()) {
+                (.Some(a), .Some(b)) => a.load != b.load
+                (.None, .None) => false
+                _ => true
+            }
+            if prev_selected != bridge.session.model.selected() || load_changed {
                 bridge.last_seek = .None
             } else if confirmed_seek is .Some(token) {
                 bridge.last_seek = .Some(token)
@@ -216,6 +117,10 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
 /// response stays pending; a large enough buffer is filled and consumes it once.
 @export("vc_wire_read")
 pub fn wire_read(handle: u64, mut out: [u8]) -> u64 {
+    read_wire(handle, mut out)
+}
+
+priv fn read_wire(handle: u64, mut out: [u8]) -> u64 {
     let result = std.hot.try_with_box_mut<WireBridge, u64>(handle) { bridge =>
         let taken = std.mem.take(mut bridge.pending)
         match taken {
@@ -271,19 +176,19 @@ priv fn dispatch_set_region(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs 
     let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
     let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
         let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
-        let code = apply_region(mut checkpoint, move text, bridge.session.model)
+        let prior = bridge.session.model.settings_view().r#region()
+        let code: i32 = if !bridge.session.model.set_region(move text) {
+            -1
+        } else if persist(mut checkpoint, bridge.session.model) {
+            0
+        } else {
+            let _ = bridge.session.model.set_region(move prior)
+            -4
+        }
         bridge.checkpoint = .Some(move checkpoint)
         code
     }
     result ?? -1
-}
-
-priv fn apply_region(mut checkpoint: Checkpoint, move text: str, model: app.Application) -> i32 needs { std.sys.Fs } {
-    let prior = checkpoint.resources.settings.r#region()
-    if !checkpoint.resources.settings.set_region(move text) { return -1 }
-    if persist(checkpoint, model) { return 0 }
-    let _ = checkpoint.resources.settings.set_region(move prior)
-    -4
 }
 
 /// Probe-only: record or clear a provider opt-out on a durable handle and
@@ -297,20 +202,19 @@ pub fn wire_set_provider_disabled(handle: u64, provider_id: u64, disabled: bool)
 priv fn dispatch_set_provider_disabled(handle: u64, provider_id: u64, disabled: bool) -> i32 needs { std.sys.Fs } {
     let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
         let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
-        let code = apply_provider_disabled(mut checkpoint, provider_id, disabled, bridge.session.model)
+        let provider = vehicoule.Provider { id: provider_id }
+        let prior = bridge.session.model.settings_view().is_disabled(provider)
+        bridge.session.model.set_provider_disabled(provider, disabled)
+        let code: i32 = if persist(mut checkpoint, bridge.session.model) {
+            0
+        } else {
+            bridge.session.model.set_provider_disabled(provider, prior)
+            -4
+        }
         bridge.checkpoint = .Some(move checkpoint)
         code
     }
     result ?? -1
-}
-
-priv fn apply_provider_disabled(mut checkpoint: Checkpoint, provider_id: u64, disabled: bool, model: app.Application) -> i32 needs { std.sys.Fs } {
-    let provider = vehicoule.Provider { id: provider_id }
-    let prior = checkpoint.resources.settings.is_disabled(provider)
-    checkpoint.resources.settings.set_disabled(provider, disabled)
-    if persist(checkpoint, model) { return 0 }
-    checkpoint.resources.settings.set_disabled(provider, prior)
-    -4
 }
 
 /// Probe-only durable state snapshot written into the caller-owned buffer with
@@ -320,13 +224,14 @@ priv fn apply_provider_disabled(mut checkpoint: Checkpoint, provider_id: u64, di
 @export("vc_wire_device_check")
 pub fn wire_device_check(handle: u64, provider_id: u64, host_declared: bool, mut out: [u8]) -> i64 {
     let result = std.hot.try_with_box_mut<WireBridge, i64>(handle) { bridge =>
-        if bridge.checkpoint is .Some(checkpoint) {
+        if bridge.checkpoint is .Some(_) {
             let provider = vehicoule.Provider { id: provider_id }
             let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+            let settings = bridge.session.model.settings_view()
             let json = std.json.encode(DeviceCheck {
-                r#region: checkpoint.resources.settings.r#region(),
-                disabled: checkpoint.resources.settings.is_disabled(provider),
-                allowed: checkpoint.resources.settings.allows_provider(provider, host_declared),
+                r#region: settings.r#region(),
+                disabled: settings.is_disabled(provider),
+                allowed: settings.allows_provider(provider, host_declared),
                 saved: bridge.session.model.library_view().is_saved(item)
             })
             let size = json.len()
@@ -352,7 +257,7 @@ pub fn wire_set_saved(handle: u64, saved: bool) -> i32 {
 
 priv fn dispatch_set_saved(handle: u64, saved: bool) -> i32 needs { std.sys.Fs } {
     let result = std.hot.try_with_box_mut<WireBridge, i32>(handle) { bridge =>
-        if bridge.checkpoint is .None { return -1 }
+        let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
         let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
         let prior = bridge.session.model.library_view().is_saved(item)
         let changed = if saved {
@@ -360,11 +265,8 @@ priv fn dispatch_set_saved(handle: u64, saved: bool) -> i32 needs { std.sys.Fs }
         } else {
             bridge.session.model.unsave(item)
         }
-        let persisted = if bridge.checkpoint is .Some(checkpoint) {
-            persist(checkpoint, bridge.session.model)
-        } else {
-            false
-        }
+        let persisted = persist(mut checkpoint, bridge.session.model)
+        bridge.checkpoint = .Some(move checkpoint)
         if persisted { return 0 }
         if changed != .None {
             if prior {

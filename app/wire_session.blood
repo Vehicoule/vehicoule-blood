@@ -233,6 +233,12 @@ pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     if cmd.op is .BookmarkRemove(args) {
         return w.dispatch_bookmark_remove(id, s, args)
     }
+    if cmd.op is .SettingsGet {
+        return w.dispatch_settings_get(id, s)
+    }
+    if cmd.op is .SettingsSet(args) {
+        return w.dispatch_settings_set(id, s, args)
+    }
     let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
     let serial = p.load.serial_number()
     let current = WireLoad { session: s, serial }
@@ -559,6 +565,60 @@ priv fn WireSession.dispatch_bookmark_remove(mut w: WireSession, id: u64, s: u64
     [
         wire_bookmark_removed(id, s, args.id),
         wire_bookmark_removed_event(s, w.seq, args.id)
+    ]
+}
+
+priv fn WireSession.dispatch_settings_get(w: WireSession, id: u64, s: u64) -> Vec<str> {
+    [wire_settings_get(id, s, w.model.settings_view())]
+}
+
+priv fn WireSession.dispatch_settings_set(mut w: WireSession, id: u64, s: u64, args: WireSettingsSet) -> Vec<str> {
+    if args.language is .Some(lang) {
+        if !vehicoule.DeviceSettings.valid_language(lang) {
+            return [wire_refused(id, s, .InvalidSetting)]
+        }
+    }
+    if args.r#region is .Some(reg) {
+        if !vehicoule.DeviceSettings.valid_region(reg) {
+            return [wire_refused(id, s, .InvalidSetting)]
+        }
+    }
+    let changed = false
+    if args.language is .Some(lang) {
+        if w.model.settings_view().language() != lang {
+            let _ = w.model.set_language(lang.clone())
+            changed = true
+        }
+    }
+    if args.theme is .Some(theme) {
+        let domain_theme: vehicoule.DeviceTheme = match theme {
+            .System => .System
+            .Zinc => .Zinc
+            .Graphite => .Graphite
+        }
+        if w.model.settings_view().theme() != domain_theme {
+            w.model.set_theme(domain_theme)
+            changed = true
+        }
+    }
+    if args.r#region is .Some(reg) {
+        if w.model.settings_view().r#region() != reg {
+            let _ = w.model.set_region(reg.clone())
+            changed = true
+        }
+    }
+    if args.provider is .Some(opt) {
+        let provider = vehicoule.Provider { id: opt.provider_id }
+        if w.model.settings_view().is_disabled(provider) != opt.disabled {
+            w.model.set_provider_disabled(provider, opt.disabled)
+            changed = true
+        }
+    }
+    if !changed { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_settings_changed(id, s, w.model.settings_view()),
+        wire_settings_event(s, w.seq, w.model.settings_view())
     ]
 }
 

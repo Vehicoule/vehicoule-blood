@@ -128,3 +128,24 @@ test "device settings preserve an opt-out for a currently undeclared provider" {
     assert !restored.allows_provider(provider, true)
     assert restored.encode() == settings.encode()
 }
+
+test "device settings disabled_providers_ids returns sorted unique ids and validators match setters" {
+    let settings = DeviceSettings.new()
+    assert settings.disabled_providers_ids().is_empty()
+    settings.set_disabled(Provider { id: 99 }, true)
+    settings.set_disabled(Provider { id: 2 }, true)
+    settings.set_disabled(Provider { id: 15 }, true)
+    settings.set_disabled(Provider { id: 2 }, true)
+    let ids = settings.disabled_providers_ids()
+    assert ids.len() == 3
+    assert ids[0] == 2 && ids[1] == 15 && ids[2] == 99
+    assert DeviceSettings.valid_language("en")
+    assert DeviceSettings.valid_language("pt-BR")
+    assert !DeviceSettings.valid_language("")
+    assert !DeviceSettings.valid_language("fr--CA")
+    assert DeviceSettings.valid_region("world")
+    assert DeviceSettings.valid_region("FR")
+    assert !DeviceSettings.valid_region("fr")
+    assert !DeviceSettings.valid_region("FRA")
+}
+

@@ -498,5 +498,66 @@ test "wire command requires client and rejects unknown ops for playlist queue an
     assert wire_error(wire_cmd_with("playlist.delete", "{}"), WireDecodeError.UnknownOp)
     assert wire_error(wire_cmd_with("queue.shuffle", "{}"), WireDecodeError.UnknownOp)
     assert wire_error(wire_cmd_with("bookmark.rename", "{}"), WireDecodeError.UnknownOp)
+    assert wire_error(wire_cmd_with("settings.reset", "{}"), WireDecodeError.UnknownOp)
 }
+
+test "wire command decodes settings.get and settings.set single and combined args" {
+    let get = WireCommand.decode(wire_cmd_with("settings.get", "{}"))?
+    assert get.client == .Some(WireClient { session: 6, generation: 3 })
+    assert get.op == .SettingsGet
+
+    let lang = WireCommand.decode(wire_cmd_with("settings.set", "{\"language\":\"pt-BR\"}"))?
+    let .SettingsSet { args: lang_args } = lang.op else { fail NotFound {} }
+    assert lang_args.language == .Some("pt-BR") && lang_args.theme.is_none()
+    assert lang_args.r#region.is_none() && lang_args.provider.is_none()
+
+    for pair in [("system", WireTheme.System), ("zinc", WireTheme.Zinc), ("graphite", WireTheme.Graphite)] {
+        let cmd = WireCommand.decode(wire_cmd_with("settings.set", "{\"theme\":\"${pair.0}\"}"))?
+        let .SettingsSet { args: theme_args } = cmd.op else { fail NotFound {} }
+        assert theme_args.theme == .Some(pair.1)
+    }
+
+    let reg = WireCommand.decode(wire_cmd_with("settings.set", "{\"region\":\"FR\"}"))?
+    let .SettingsSet { args: reg_args } = reg.op else { fail NotFound {} }
+    assert reg_args.r#region == .Some("FR")
+
+    let prov = WireCommand.decode(wire_cmd_with("settings.set", "{\"provider_id\":\"18446744073709551615\",\"disabled\":true}"))?
+    let .SettingsSet { args: prov_args } = prov.op else { fail NotFound {} }
+    assert prov_args.provider == .Some(WireProviderOptOut { provider_id: std.u64.MAX, disabled: true })
+
+    let combined = WireCommand.decode(wire_cmd_with("settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"0\",\"disabled\":false}"))?
+    let .SettingsSet { args: all_args } = combined.op else { fail NotFound {} }
+    assert all_args.language == .Some("fr")
+    assert all_args.theme == .Some(.Graphite)
+    assert all_args.r#region == .Some("FR")
+    assert all_args.provider == .Some(WireProviderOptOut { provider_id: 0, disabled: false })
+}
+
+test "wire command rejects malformed settings.get and settings.set args and missing client" {
+    // settings.get
+    assert wire_error(wire_cmd_with("settings.get", "{\"extra\":true}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("settings.get", "{}").replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+
+    // settings.set: empty, missing client, invalid types/themes/combinations, overflow, unknown/duplicate.
+    assert wire_error(wire_cmd_with("settings.set", "{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":\"fr\"}").replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":123}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"theme\":\"dark\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"theme\":\"System\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"theme\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"region\":42}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"region\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"provider_id\":\"2\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"disabled\":true}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":\"fr\",\"disabled\":false}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":\"fr\",\"provider_id\":\"2\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"provider_id\":\"02\",\"disabled\":true}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"provider_id\":\"18446744073709551616\",\"disabled\":true}"), WireDecodeError.Overflow)
+    assert wire_error(wire_cmd_with("settings.set", "{\"provider_id\":\"2\",\"disabled\":1}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"provider_id\":\"2\",\"disabled\":null}"), WireDecodeError.Malformed)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":\"fr\",\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_cmd_with("settings.set", "{\"language\":\"fr\",\"language\":\"en\"}"), WireDecodeError.DuplicateField)
+}
+
 

@@ -193,6 +193,30 @@ pub struct WireBookmarkRemove {
     pub id: u64
 }
 
+/// The theme carried by settings.set.
+@derive(Copy, Eq)
+pub enum WireTheme {
+    System
+    Zinc
+    Graphite
+}
+
+/// The provider opt-out carried by settings.set.
+@derive(Copy, Eq)
+pub struct WireProviderOptOut {
+    pub provider_id: u64
+    pub disabled: bool
+}
+
+/// The partial settings update carried by settings.set.
+@derive(Eq)
+pub struct WireSettingsSet {
+    pub language: Option<str>
+    pub theme: Option<WireTheme>
+    pub r#region: Option<str>
+    pub provider: Option<WireProviderOptOut>
+}
+
 /// A decoded API v1 operation and its typed arguments.
 @derive(Eq)
 pub enum WireOp {
@@ -222,6 +246,8 @@ pub enum WireOp {
     BookmarkList { args: WireBookmarkList }
     BookmarkAdd { args: WireBookmarkAdd }
     BookmarkRemove { args: WireBookmarkRemove }
+    SettingsGet
+    SettingsSet { args: WireSettingsSet }
 }
 
 /// A strictly decoded API v1 command. The version is always 1.
@@ -545,6 +571,43 @@ priv fn wire_decode_bookmark_remove(c: std.json.Cursor) -> WireBookmarkRemove fa
     WireBookmarkRemove { id: wire_u64(wire_required(c, "id")?)? }
 }
 
+priv fn wire_decode_settings_set(c: std.json.Cursor) -> WireSettingsSet fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["language", "theme", "region", "provider_id", "disabled"])?
+    let language: Option<str> = match c.get_field("language")? {
+        .Some(value) => .Some(wire_string(value)?)
+        .None => .None
+    }
+    let theme: Option<WireTheme> = match c.get_field("theme")? {
+        .Some(value) => {
+            let parsed: WireTheme = match wire_string(value)? {
+                "system" => .System
+                "zinc" => .Zinc
+                "graphite" => .Graphite
+                _ => fail WireDecodeError.Malformed
+            }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    let r#region: Option<str> = match c.get_field("region")? {
+        .Some(value) => .Some(wire_string(value)?)
+        .None => .None
+    }
+    let pid_c = c.get_field("provider_id")?
+    let dis_c = c.get_field("disabled")?
+    let provider: Option<WireProviderOptOut> = if pid_c is .Some(pid_v) {
+        let .Some(dis_v) = dis_c else { fail WireDecodeError.Malformed }
+        .Some(WireProviderOptOut { provider_id: wire_u64(pid_v)?, disabled: wire_bool(dis_v)? })
+    } else {
+        if dis_c.is_some() { fail WireDecodeError.Malformed }
+        .None
+    }
+    if language.is_none() && theme.is_none() && r#region.is_none() && provider.is_none() {
+        fail WireDecodeError.Malformed
+    }
+    WireSettingsSet { language: move language, theme, r#region: move r#region, provider }
+}
+
 priv fn wire_known_op(op: str) -> bool {
     match op {
         "hello" => true
@@ -573,6 +636,8 @@ priv fn wire_known_op(op: str) -> bool {
         "bookmark.list" => true
         "bookmark.add" => true
         "bookmark.remove" => true
+        "settings.get" => true
+        "settings.set" => true
         _ => false
     }
 }
@@ -638,6 +703,11 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         "bookmark.list" => .BookmarkList { args: wire_decode_bookmark_list(args)? },
         "bookmark.add" => .BookmarkAdd { args: wire_decode_bookmark_add(args)? },
         "bookmark.remove" => .BookmarkRemove { args: wire_decode_bookmark_remove(args)? },
+        "settings.get" => {
+            wire_empty_object(args)?
+            .SettingsGet
+        }
+        "settings.set" => .SettingsSet { args: wire_decode_settings_set(args)? },
         _ => fail WireDecodeError.UnknownOp
     }
     WireCommand { v: version, id, session, client, op: move operation }

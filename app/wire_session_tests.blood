@@ -794,7 +794,9 @@ test "playlist queue move/mode and bookmark ops refuse a stale client" {
         wired_cmd(11, "queue.mode", "{\"shuffle\":true}"),
         wired_cmd(12, "bookmark.list", "{}"),
         wired_cmd(13, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"0\"}"),
-        wired_cmd(14, "bookmark.remove", "{\"id\":\"1\"}")
+        wired_cmd(14, "bookmark.remove", "{\"id\":\"1\"}"),
+        wired_cmd(15, "settings.get", "{}"),
+        wired_cmd(16, "settings.set", "{\"language\":\"fr\"}")
     ]
     for cmd in cases {
         let stale = cmd.replace("\"generation\":\"1\"", "\"generation\":\"99\"")
@@ -803,4 +805,96 @@ test "playlist queue move/mode and bookmark ops refuse a stale client" {
         assert replies[0].contains("stale_client")
     }
 }
+
+test "settings.get returns restored settings and settings.set applies atomic updates and no-ops" {
+    let initial = vehicoule.DeviceSettings.new()
+    assert initial.set_region("DE")
+    initial.set_disabled(vehicoule.Provider { id: 9 }, true)
+    let w = WireSession.new(Application.restore_with_settings(
+        vehicoule.Library.new(), vehicoule.Sessions.new(6), vehicoule.Metadata.new(), move initial
+    ))
+    let _ = w.dispatch(wired_hello(1))
+    let _ = w.dispatch(wired_attach(2))
+
+    // Read-only settings.get reflects restored settings and emits no event.
+    let got = w.dispatch(wired_cmd(3, "settings.get", "{}"))
+    assert got.len() == 1
+    assert got[0] == "{\"v\":1,\"kind\":\"result\",\"id\":\"3\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}}"
+
+    // No-op when setting already-effective values: null change, no event.
+    let noop1 = w.dispatch(wired_cmd(4, "settings.set", "{\"language\":\"en\",\"theme\":\"system\",\"region\":\"DE\",\"provider_id\":\"9\",\"disabled\":true}"))
+    assert noop1.len() == 1 && noop1[0].contains("\"change\":null")
+
+    // Update language only.
+    let lang = w.dispatch(wired_cmd(5, "settings.set", "{\"language\":\"pt-BR\"}"))
+    assert lang.len() == 2
+    assert lang[0].contains("\"change\":{\"kind\":\"settings\",\"language\":\"pt-BR\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}")
+    assert lang[1] == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"settings\",\"language\":\"pt-BR\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}}"
+
+    // Update theme only.
+    let theme = w.dispatch(wired_cmd(6, "settings.set", "{\"theme\":\"zinc\"}"))
+    assert theme.len() == 2
+    assert theme[0].contains("\"theme\":\"zinc\"")
+    assert theme[1].contains("\"seq\":\"2\"")
+
+    // Update region only.
+    let reg = w.dispatch(wired_cmd(7, "settings.set", "{\"region\":\"world\"}"))
+    assert reg.len() == 2
+    assert reg[0].contains("\"region\":\"world\"")
+    assert reg[1].contains("\"seq\":\"3\"")
+
+    // Provider opt-out adds provider 2 (sorted before 9) and clearing 9 leaves ["2"].
+    let dis2 = w.dispatch(wired_cmd(8, "settings.set", "{\"provider_id\":\"2\",\"disabled\":true}"))
+    assert dis2.len() == 2
+    assert dis2[0].contains("\"disabled_providers\":[\"2\",\"9\"]")
+    assert dis2[1].contains("\"seq\":\"4\"")
+
+    let en9 = w.dispatch(wired_cmd(9, "settings.set", "{\"provider_id\":\"9\",\"disabled\":false}"))
+    assert en9.len() == 2
+    assert en9[0].contains("\"disabled_providers\":[\"2\"]")
+    assert en9[1].contains("\"seq\":\"5\"")
+
+    // Repeating same opt-out is a no-op.
+    let noop2 = w.dispatch(wired_cmd(10, "settings.set", "{\"provider_id\":\"9\",\"disabled\":false}"))
+    assert noop2.len() == 1 && noop2[0].contains("\"change\":null")
+
+    // Combined atomic update changes all four fields in one event.
+    let combo = w.dispatch(wired_cmd(11, "settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"5\",\"disabled\":true}"))
+    assert combo.len() == 2
+    assert combo[0].contains("\"change\":{\"kind\":\"settings\",\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\",\"5\"]}")
+    assert combo[1].contains("\"seq\":\"6\"")
+
+    let final_get = w.dispatch(wired_cmd(12, "settings.get", "{}"))
+    assert final_get.len() == 1
+    assert final_get[0].contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\",\"5\"]}")
+}
+
+test "settings.set refuses invalid language or region atomically without partial mutation" {
+    let w = wired_session()
+
+    // Invalid language combined with valid theme, region and provider opt-out mutates nothing.
+    let bad_lang = w.dispatch(wired_cmd(3, "settings.set", "{\"language\":\"fr--CA\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"2\",\"disabled\":true}"))
+    assert bad_lang.len() == 1 && bad_lang[0].contains("\"refusal\":\"invalid_setting\"")
+
+    // Invalid region combined with valid language, theme and provider opt-out mutates nothing.
+    let bad_reg = w.dispatch(wired_cmd(4, "settings.set", "{\"language\":\"fr\",\"theme\":\"zinc\",\"region\":\"fr\",\"provider_id\":\"2\",\"disabled\":true}"))
+    assert bad_reg.len() == 1 && bad_reg[0].contains("\"refusal\":\"invalid_setting\"")
+
+    // Settings remain completely untouched at defaults, and next valid edit gets seq 1.
+    let check = w.dispatch(wired_cmd(5, "settings.get", "{}"))
+    assert check[0].contains("\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"world\",\"disabled_providers\":[]}")
+
+    let ok = w.dispatch(wired_cmd(6, "settings.set", "{\"region\":\"JP\"}"))
+    assert ok.len() == 2 && ok[1].contains("\"seq\":\"1\"")
+
+    // Malformed args produce protocol error without mutating settings.
+    let empty = w.dispatch(wired_cmd(7, "settings.set", "{}"))
+    assert empty.len() == 1 && empty[0].contains("\"error\":\"malformed\"")
+    let half = w.dispatch(wired_cmd(8, "settings.set", "{\"provider_id\":\"2\"}"))
+    assert half.len() == 1 && half[0].contains("\"error\":\"malformed\"")
+    let unknown = w.dispatch(wired_cmd(9, "settings.set", "{\"region\":\"US\",\"extra\":1}"))
+    assert unknown.len() == 1 && unknown[0].contains("\"error\":\"unknown_field\"")
+    assert w.model.settings_view().r#region() == "JP"
+}
+
 
