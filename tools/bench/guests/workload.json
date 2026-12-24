@@ -1,0 +1,157 @@
+{
+  "specVersion": 1,
+  "fuelPerInvocation": 250000000,
+  "iterations": 9,
+  "guests": [
+    {
+      "label": "rust-lrclib-0.3.0",
+      "pluginId": "org.vehicoule.lrclib",
+      "wasm": "guests/org.vehicoule.lrclib-0.3.0.wasm",
+      "fixtures": "fixtures/lrclib-recorded.json"
+    },
+    {
+      "label": "blood-lrclib-0.3.1",
+      "pluginId": "org.vehicoule.lrclib",
+      "wasm": "guests/lrclib.wasm",
+      "fixtures": "fixtures/lrclib-recorded.json"
+    },
+    {
+      "label": "rust-ytm-0.4.1",
+      "pluginId": "org.vehicoule.ytm",
+      "wasm": "guests/org.vehicoule.ytm-0.4.1.wasm",
+      "fixtures": "fixtures/ytm-recorded.json"
+    },
+    {
+      "label": "blood-ytm-0.5.0",
+      "pluginId": "org.vehicoule.ytm",
+      "wasm": "guests/ytm.wasm",
+      "fixtures": "fixtures/ytm-recorded.json"
+    }
+  ],
+  "operations": [
+    {
+      "id": "lrclib-manifest",
+      "pluginId": "org.vehicoule.lrclib",
+      "request": { "contractVersion": "1.0", "method": "manifest", "params": {} },
+      "allowNetwork": false,
+      "expect": {
+        "ok": true,
+        "resultFields": ["id", "name", "version", "contractVersion", "minHostVersion", "httpAllowlist"],
+        "resultSubset": { "id": "org.vehicoule.lrclib" }
+      }
+    },
+    {
+      "id": "lrclib-lyrics-hit",
+      "pluginId": "org.vehicoule.lrclib",
+      "request": {
+        "contractVersion": "1.0",
+        "method": "lyrics",
+        "params": {
+          "title": "Bohemian Rhapsody",
+          "artists": ["Queen"],
+          "album": "A Night At The Opera",
+          "durationMs": 354000,
+          "isrc": null
+        }
+      },
+      "allowNetwork": true,
+      "expect": {
+        "ok": true,
+        "resultFields": ["providerId", "trackName", "artistName", "instrumental", "syncedLyrics"],
+        "resultSubset": { "trackName": "Bohemian Rhapsody", "artistName": "Queen" }
+      }
+    },
+    {
+      "id": "lrclib-lyrics-miss",
+      "pluginId": "org.vehicoule.lrclib",
+      "request": {
+        "contractVersion": "1.0",
+        "method": "lyrics",
+        "params": {
+          "title": "Nonexistent Track 99999",
+          "artists": ["Nobody"],
+          "album": null,
+          "durationMs": 120000,
+          "isrc": null
+        }
+      },
+      "allowNetwork": true,
+      "expect": {
+        "ok": false,
+        "errorCode": "no_match"
+      }
+    },
+    {
+      "id": "ytm-manifest",
+      "pluginId": "org.vehicoule.ytm",
+      "request": { "contractVersion": "1.0", "method": "manifest", "params": {} },
+      "allowNetwork": false,
+      "expect": {
+        "ok": true,
+        "resultFields": ["id", "name", "version", "contractVersion", "minHostVersion", "httpAllowlist"],
+        "resultSubset": { "id": "org.vehicoule.ytm" }
+      }
+    },
+    {
+      "id": "ytm-search",
+      "pluginId": "org.vehicoule.ytm",
+      "request": {
+        "contractVersion": "1.0",
+        "method": "search",
+        "params": {
+          "query": "Queen Bohemian Rhapsody",
+          "universe": "music",
+          "kind": "track",
+          "limit": 5
+        }
+      },
+      "allowNetwork": true,
+      "expect": {
+        "ok": true,
+        "resultFields": ["query", "items"],
+        "resultSubset": { "query": "Queen Bohemian Rhapsody" },
+        "minItems": { "items": 1 }
+      }
+    },
+    {
+      "id": "ytm-candidates",
+      "pluginId": "org.vehicoule.ytm",
+      "request": {
+        "contractVersion": "1.0",
+        "method": "candidates",
+        "params": {
+          "title": "Bohemian Rhapsody",
+          "artists": ["Queen"],
+          "album": null,
+          "durationMs": 355000,
+          "isrc": null,
+          "verificationOnly": false,
+          "limit": 10
+        }
+      },
+      "allowNetwork": true,
+      "expect": {
+        "ok": true,
+        "resultFields": ["candidates"],
+        "resultSubset": { "candidates": [{ "providerId": "BSTsnWoslP4" }] },
+        "minItems": { "candidates": 1 }
+      }
+    },
+    {
+      "id": "ytm-resolve",
+      "pluginId": "org.vehicoule.ytm",
+      "request": {
+        "contractVersion": "1.0",
+        "method": "resolve",
+        "params": { "providerId": "BSTsnWoslP4", "preferredClient": null }
+      },
+      "allowNetwork": true,
+      "expect": {
+        "ok": true,
+        "resultFields": ["providerId", "streams"],
+        "resultSubset": { "providerId": "BSTsnWoslP4" },
+        "minItems": { "streams": 1 }
+      }
+    }
+  ]
+}
