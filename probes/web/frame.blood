@@ -33,7 +33,7 @@ priv fn button_label(surface: ui.web.Surface<Msg>) -> str {
     let control = surface.controls[0]
     let start = control.label_at.to_u64()
     let end = start + control.label_len.to_u64()
-    let names = surface.win.a11y.curr.bytes.view_of()
+    let names = ui.engine.SemTree.name_bytes(surface.win.a11y.curr)
     if end > names.len() { return "" }
     std.text.from_utf8_slice(names[start..end]) catch { std.Malformed { .. } => "<invalid UTF-8>" }
 }
