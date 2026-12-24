@@ -163,7 +163,7 @@ The [release suite](../probes/providers/MEASURE.md#one-lrclib-activation-on-maco
 
 ## Next
 
-1. Physical-device validation remains: provider resolution/download/playback and pause-resume UI, real folder pickers and persisted grants across reboot, audible local playback, screenshots approving word-level lyric styling, and dark launch of the Android `stage_blood_sdk.sh` APK and macOS bundle. Contract v2 trusted length/digest/ETag/headers and segmented-stream detection remain open decisions in the sibling repo. Per-copy local deletion UI and a recorded `./dev bench` baseline doc remain follow-ups.
+1. Physical-device validation remains: provider resolution/download/playback and pause-resume UI, real folder pickers and persisted grants across reboot, audible local playback, screenshots approving word-level lyric styling, and dark launch of the Android `stage_blood_sdk.sh` APK and macOS bundle. Contract v2 trusted length/digest/ETag/headers and segmented-stream detection remain open decisions in the sibling repo. Per-copy local deletion UI remains a follow-up; `./dev bench` baselines are now recorded in [performance-baseline.md](core/performance-baseline.md).
 2. Connect real Flutter reader/video UI beyond the native probes. D06 still needs cancellation during pure Wasm computation and wall-clock deadlines without HTTP (both tracked in the sibling runtime). Keep the trust code, contract and kernel in the sibling.
 3. Keep the [journey table](migration/parity.md) current. Supply-chain pin for the sibling `vehicoule-blood` checkout is recorded in the Flutter app repository. Sync transport remains open under D22.
 4. Keep the rendering and web probes frozen. Flutter remains the product UI. M7 and M8 are on hold indefinitely ([D63](DECISIONS.md#d63)).
