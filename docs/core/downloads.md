@@ -9,6 +9,8 @@
 
 This model performs no network, disk or integrity operations. The adapter still owns transfer cancellation, resumption validators, cleanup, storage quotas, durable recovery and access checks. A revoked job may start again only after the host obtains fresh access.
 
+The [application coordinator](../../app/download_coordinator.blood) bounds active, paused and verifying jobs per session. A ticket identifies the session, job, source and item. A published copy is visible only while its catalog link exists. Duplicate callbacks and retired attempts cannot publish a copy. The coordinator is in memory only. API v1 and the Flutter Blood host still lack a transfer adapter and durable job recovery.
+
 ## Android media diagnostic
 
 [OfflineCopy](../../probes/media/android/OfflineCopy.java) takes its expected length and SHA-256 from a generated local original. It writes a private temporary file in 64 KiB chunks, syncs it, reads it back and verifies the digest. The final authorization check precedes [exclusive rename](../../probes/media/android/check.c) with `RENAME_NOREPLACE` on API 30+. A concurrent publisher keeps its file. There is no overwrite fallback.

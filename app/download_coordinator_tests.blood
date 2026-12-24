@@ -1,0 +1,338 @@
+namespace app
+
+priv fn expect_bound(mut c: DownloadCoordinator, requested: u64, source_id: u64, item: vehicoule.Item, want: u64) fails { DownloadConflict, DownloadAttemptExhausted } {
+    let _ = c.begin(requested, source_id, item) catch {
+        DownloadBoundReached { limit } => {
+            assert limit == want
+            return
+        }
+        _ => ?,
+    }
+    assert false
+}
+
+priv fn expect_conflict(mut c: DownloadCoordinator, requested: u64, source_id: u64, item: vehicoule.Item, want: u64) fails { DownloadBoundReached, DownloadAttemptExhausted } {
+    let _ = c.begin(requested, source_id, item) catch {
+        DownloadConflict { job } => {
+            assert job == want
+            return
+        }
+        _ => ?,
+    }
+    assert false
+}
+
+priv fn expect_source_conflict(mut c: DownloadCoordinator, mut catalog: vehicoule.Catalog, ticket: DownloadTicket, event: vehicoule.DownloadEvent, want: vehicoule.Item) {
+    let _ = c.event(mut catalog, ticket, event) catch {
+        vehicoule.SourceConflict { existing } => {
+            assert existing == want
+            return
+        }
+    }
+    assert false
+}
+
+test "begin starts one job and a repeated begin is idempotent" {
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let c = DownloadCoordinator.new(7, 3)
+    assert c.session() == 7 && c.limit() == 3
+    assert c.active() == 0 && c.tracked() == 0
+    let .Started { ticket, attempt } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert ticket == DownloadTicket { session: 7, job: 1, source_id: 100, item }
+    assert c.phase(ticket) == .Some(.Active)
+    assert c.attempt(ticket) == .Some(attempt)
+    assert c.bytes(ticket) == .Some(0)
+    assert c.active() == 1 && c.tracked() == 1
+    assert c.ticket(item) == .Some(ticket)
+    // Repeating the same begin returns the current attempt and changes nothing.
+    let .Existing { ticket: again, attempt: same } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert again == ticket && same == attempt
+    assert c.active() == 1 && c.tracked() == 1
+}
+
+test "the bound counts only unfinished jobs" {
+    let catalog = vehicoule.Catalog.new()
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    let d: vehicoule.Item = .Album(3)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket: ta, attempt: aa } = c.begin(1, 100, a)? else { fail NotFound {} }
+    let .Started { ticket: tb, attempt: ab } = c.begin(2, 200, b)? else { fail NotFound {} }
+    assert c.active() == 2
+    expect_bound(mut c, 3, 300, d, 2)?
+    assert c.tracked() == 2
+    // Publishing frees a slot: terminal jobs never count against the bound.
+    assert c.event(mut catalog, ta, .Complete { attempt: aa })? == .Verifying { ticket: ta }
+    assert c.event(mut catalog, ta, .Verified { attempt: aa })? == .Published { ticket: ta }
+    assert c.active() == 1
+    let .Started { ticket: td, attempt: ad } = c.begin(3, 300, d)? else { fail NotFound {} }
+    assert c.attempt(td) == .Some(ad)
+    assert c.active() == 2 && c.tracked() == 3
+    // A published registration reports Existing and starts no new attempt.
+    let .Existing { ticket: ta2, attempt: aa2 } = c.begin(1, 100, a)? else { fail NotFound {} }
+    assert ta2 == ta && aa2 == aa
+    assert c.active() == 2
+    // Cancelling frees another slot for a fresh job on the released item.
+    assert c.cancel(mut catalog, tb)? == .Cancelled { ticket: tb }
+    assert c.active() == 1
+    let .Started { ticket: tf, attempt: af } = c.begin(4, 400, b)? else { fail NotFound {} }
+    assert c.attempt(tf) == .Some(af) && c.active() == 2
+}
+
+test "conflicting identities name the holding job" {
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    let c = DownloadCoordinator.new(1, 4)
+    let .Started { ticket, attempt } = c.begin(1, 100, a)? else { fail NotFound {} }
+    assert c.attempt(ticket) == .Some(attempt)
+    // Same item under another job, same job under another item or source, and
+    // a source already reserved all name the holding registration.
+    expect_conflict(mut c, 2, 200, a, 1)?
+    expect_conflict(mut c, 1, 999, a, 1)?
+    expect_conflict(mut c, 1, 100, b, 1)?
+    expect_conflict(mut c, 2, 100, b, 1)?
+    assert c.tracked() == 1 && c.active() == 1
+}
+
+test "removed identities stay retired for the session" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let c = DownloadCoordinator.new(1, 4)
+    let .Started { ticket, attempt } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert c.remove(ticket)
+    assert !c.remove(ticket)
+    assert c.tracked() == 0 && c.active() == 0
+    // Late events for the retired job are silent.
+    assert c.event(mut catalog, ticket, .Progress { attempt, bytes: 10 })? == .None
+    // Neither the job ID nor the source ID can be reused this session.
+    expect_conflict(mut c, 1, 100, item, 1)?
+    expect_conflict(mut c, 2, 100, item, 1)?
+    // Fresh identities succeed.
+    let .Started { ticket: fresh, attempt: fa } = c.begin(2, 200, item)? else { fail NotFound {} }
+    assert c.attempt(fresh) == .Some(fa)
+    assert c.tracked() == 1 && c.active() == 1
+}
+
+test "events fence stale sessions, foreign tickets and cross-job attempts" {
+    let catalog = vehicoule.Catalog.new()
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    let c = DownloadCoordinator.new(1, 4)
+    let other = DownloadCoordinator.new(2, 4)
+    let .Started { ticket: ta, attempt: aa } = c.begin(1, 100, a)? else { fail NotFound {} }
+    let .Started { ticket: tb, attempt: ab } = c.begin(2, 200, b)? else { fail NotFound {} }
+    // A ticket from another session is silent even when the job ID collides.
+    assert other.event(mut catalog, ta, .Progress { attempt: aa, bytes: 10 })? == .None
+    assert other.tracked() == 0
+    // A forged ticket with a mismatched item is silent.
+    let forged = DownloadTicket { session: 1, job: 1, source_id: 100, item: b }
+    assert c.event(mut catalog, forged, .Progress { attempt: aa, bytes: 10 })? == .None
+    // An unknown job is silent.
+    let unknown = DownloadTicket { session: 1, job: 99, source_id: 900, item: a }
+    assert c.event(mut catalog, unknown, .Progress { attempt: aa, bytes: 10 })? == .None
+    // An attempt minted for another job cannot drive this job (D34).
+    assert c.event(mut catalog, ta, .Progress { attempt: ab, bytes: 10 })? == .None
+    assert c.bytes(ta) == .Some(0) && c.bytes(tb) == .Some(0)
+    // The correctly tagged event applies.
+    assert c.event(mut catalog, ta, .Progress { attempt: aa, bytes: 10 })? == .Progress { ticket: ta, bytes: 10 }
+    assert c.bytes(ta) == .Some(10) && c.bytes(tb) == .Some(0)
+}
+
+test "a verified copy becomes visible only after publication" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert c.verified_copy(catalog, item).is_none()
+    assert catalog.resolve(item).is_none()
+    assert c.event(mut catalog, ticket, .Progress { attempt, bytes: 512 })? == .Progress { ticket, bytes: 512 }
+    // Duplicate and regressing progress are idempotent no-ops.
+    assert c.event(mut catalog, ticket, .Progress { attempt, bytes: 512 })? == .None
+    assert c.event(mut catalog, ticket, .Progress { attempt, bytes: 256 })? == .None
+    assert c.bytes(ticket) == .Some(512)
+    assert c.event(mut catalog, ticket, .Complete { attempt })? == .Verifying { ticket }
+    // Verification in flight still exposes no usable source (D31).
+    assert c.verified_copy(catalog, item).is_none()
+    assert catalog.resolve(item).is_none()
+    assert c.event(mut catalog, ticket, .Verified { attempt })? == .Published { ticket }
+    assert c.phase(ticket) == .Some(.Published)
+    assert c.verified_copy(catalog, item) == .Some(ticket)
+    assert catalog.resolve(item) == .Some(.Download(100))
+    assert availability(catalog, item) == .Download
+    // Publication is terminal for the bound but stays tracked.
+    assert c.active() == 0 && c.tracked() == 1
+}
+
+test "revocation hides the copy and falls back to the enabled stream" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 2 })
+    let provider = vehicoule.Provider { id: 1 }
+    let stream: vehicoule.Source = .Stream { provider, entry: 7 }
+    catalog.link(item, stream)?
+    catalog.set_enabled(provider, true)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt } = c.begin(1, 100, item)? else { fail NotFound {} }
+    c.event(mut catalog, ticket, .Complete { attempt })?
+    c.event(mut catalog, ticket, .Verified { attempt })?
+    assert catalog.resolve(item) == .Some(.Download(100))
+    assert c.event(mut catalog, ticket, .Revoked { attempt })? == .Revoked { ticket }
+    assert c.phase(ticket) == .Some(.Revoked)
+    assert c.verified_copy(catalog, item).is_none()
+    assert c.ticket(item).is_none()
+    assert catalog.resolve(item) == .Some(stream)
+    assert availability(catalog, item) == .Stream(provider)
+    // Late verification cannot republish the revoked copy.
+    assert c.event(mut catalog, ticket, .Verified { attempt })? == .None
+    assert catalog.resolve(item) == .Some(stream)
+}
+
+test "resume retires the previous attempt and keeps the byte count" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt: first } = c.begin(1, 100, item)? else { fail NotFound {} }
+    c.event(mut catalog, ticket, .Progress { attempt: first, bytes: 300 })?
+    assert c.event(mut catalog, ticket, .Pause { attempt: first })? == .Paused { ticket }
+    assert c.event(mut catalog, ticket, .Progress { attempt: first, bytes: 400 })? == .None
+    assert c.event(mut catalog, ticket, .Complete { attempt: first })? == .None
+    let .Resumed { ticket: rt, attempt: second } = c.event(mut catalog, ticket, .Resume { attempt: first })? else { fail NotFound {} }
+    assert rt == ticket && second != first
+    assert c.bytes(ticket) == .Some(300)
+    assert c.attempt(ticket) == .Some(second)
+    // Callbacks tagged with the retired attempt stay silent (D34).
+    assert c.event(mut catalog, ticket, .Progress { attempt: first, bytes: 500 })? == .None
+    assert c.event(mut catalog, ticket, .Complete { attempt: first })? == .None
+    assert c.bytes(ticket) == .Some(300)
+    assert c.event(mut catalog, ticket, .Progress { attempt: second, bytes: 600 })? == .Progress { ticket, bytes: 600 }
+    c.event(mut catalog, ticket, .Complete { attempt: second })?
+    assert c.event(mut catalog, ticket, .Verified { attempt: second })? == .Published { ticket }
+}
+
+test "cancel is idempotent and a dead registration restarts with a fresh attempt" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt: first } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert c.cancel(mut catalog, ticket)? == .Cancelled { ticket }
+    assert c.phase(ticket) == .Some(.Cancelled)
+    assert c.active() == 0
+    // Repeated cancels and late events are silent.
+    assert c.cancel(mut catalog, ticket)? == .None
+    assert c.event(mut catalog, ticket, .Progress { attempt: first, bytes: 10 })? == .None
+    // The same registration restarts with a fresh attempt identity.
+    let .Started { ticket: rt, attempt: second } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert rt == ticket && second != first
+    assert c.phase(ticket) == .Some(.Active)
+    assert c.active() == 1 && c.tracked() == 1
+    assert c.bytes(ticket) == .Some(0)
+    // Cancelling through the event path with the current attempt also works.
+    assert c.event(mut catalog, ticket, .Cancel { attempt: second })? == .Cancelled { ticket }
+    // Unknown tickets are silent.
+    let unknown = DownloadTicket { session: 1, job: 77, source_id: 700, item }
+    assert c.cancel(mut catalog, unknown)? == .None
+    assert !c.remove(unknown)
+}
+
+test "failed verification leaves no copy and allows a fresh attempt" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt: first } = c.begin(1, 100, item)? else { fail NotFound {} }
+    c.event(mut catalog, ticket, .Complete { attempt: first })?
+    assert c.event(mut catalog, ticket, .VerificationFailed { attempt: first })? == .Failed { ticket, error: .Corrupted }
+    assert c.phase(ticket) == .Some(.Failed)
+    assert c.verified_copy(catalog, item).is_none()
+    assert catalog.resolve(item).is_none()
+    assert c.active() == 0
+    let .Started { ticket: rt, attempt: second } = c.begin(1, 100, item)? else { fail NotFound {} }
+    assert rt == ticket && second != first
+    assert c.active() == 1
+}
+
+test "a source conflict during verification preserves the existing link" {
+    let catalog = vehicoule.Catalog.new()
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    // The host linked the source to another item outside the coordinator, so
+    // the conflict surfaces at verification through the core machine.
+    catalog.link(b, .Download(100))?
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt } = c.begin(1, 100, a)? else { fail NotFound {} }
+    c.event(mut catalog, ticket, .Complete { attempt })?
+    expect_source_conflict(mut c, mut catalog, ticket, .Verified { attempt }, b)
+    // The job stays in verification and the existing link is preserved.
+    assert c.phase(ticket) == .Some(.Verifying)
+    assert c.verified_copy(catalog, a).is_none()
+    assert catalog.owner(.Download(100)) == .Some(b)
+    assert catalog.resolve(b) == .Some(.Download(100))
+    // The host can still cancel the stuck attempt.
+    assert c.cancel(mut catalog, ticket)? == .Cancelled { ticket }
+    assert catalog.owner(.Download(100)) == .Some(b)
+}
+
+test "concurrent jobs never touch one another's copies" {
+    let catalog = vehicoule.Catalog.new()
+    let a: vehicoule.Item = .Album(1)
+    let b: vehicoule.Item = .Album(2)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket: ta, attempt: aa } = c.begin(1, 100, a)? else { fail NotFound {} }
+    let .Started { ticket: tb, attempt: ab } = c.begin(2, 200, b)? else { fail NotFound {} }
+    c.event(mut catalog, ta, .Complete { attempt: aa })?
+    c.event(mut catalog, ta, .Verified { attempt: aa })?
+    c.event(mut catalog, tb, .Complete { attempt: ab })?
+    c.event(mut catalog, tb, .Verified { attempt: ab })?
+    assert c.verified_copy(catalog, a) == .Some(ta) && c.verified_copy(catalog, b) == .Some(tb)
+    // Revoking one job leaves the other job's copy resolvable (D34).
+    assert c.event(mut catalog, ta, .Revoked { attempt: aa })? == .Revoked { ticket: ta }
+    assert c.verified_copy(catalog, a).is_none()
+    assert c.verified_copy(catalog, b) == .Some(tb)
+    assert catalog.resolve(b) == .Some(.Download(200))
+    assert c.phase(tb) == .Some(.Published)
+}
+
+test "a fresh session expires tickets from the previous process" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let old = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt } = old.begin(1, 100, item)? else { fail NotFound {} }
+    old.event(mut catalog, ticket, .Complete { attempt })?
+    old.event(mut catalog, ticket, .Verified { attempt })?
+    assert catalog.resolve(item) == .Some(.Download(100))
+    // After restart the new session fences the old ticket while the verified
+    // copy stays linked in the catalog (D59: downloads expire on restart).
+    let fresh = DownloadCoordinator.new(2, 2)
+    assert fresh.event(mut catalog, ticket, .Revoked { attempt })? == .None
+    assert fresh.verified_copy(catalog, item).is_none()
+    assert fresh.tracked() == 0
+    assert catalog.resolve(item) == .Some(.Download(100))
+    // The old coordinator still routes its own tickets.
+    assert old.verified_copy(catalog, item) == .Some(ticket)
+    // The fresh session mints its own identities and publishes a new copy.
+    let .Started { ticket: nt, attempt: na } = fresh.begin(1, 200, item)? else { fail NotFound {} }
+    assert nt.session == 2 && nt != ticket
+    assert fresh.event(mut catalog, nt, .Complete { attempt: na })? == .Verifying { ticket: nt }
+    assert fresh.event(mut catalog, nt, .Verified { attempt: na })? == .Published { ticket: nt }
+    assert fresh.verified_copy(catalog, item) == .Some(nt)
+    assert catalog.owner(.Download(200)) == .Some(item)
+}
+
+test "remove retires tracking but keeps a published copy linked" {
+    let catalog = vehicoule.Catalog.new()
+    let item: vehicoule.Item = .Album(1)
+    let c = DownloadCoordinator.new(1, 2)
+    let .Started { ticket, attempt } = c.begin(1, 100, item)? else { fail NotFound {} }
+    c.event(mut catalog, ticket, .Complete { attempt })?
+    c.event(mut catalog, ticket, .Verified { attempt })?
+    assert c.verified_copy(catalog, item) == .Some(ticket)
+    assert c.remove(ticket)
+    assert !c.remove(ticket)
+    assert c.tracked() == 0
+    // The coordinator stopped tracking, but the catalog link survives until
+    // the host revokes it; visibility is catalog-owned.
+    assert c.verified_copy(catalog, item).is_none()
+    assert c.ticket(item).is_none()
+    assert catalog.resolve(item) == .Some(.Download(100))
+    // Late events for the retired job are silent.
+    assert c.event(mut catalog, ticket, .Revoked { attempt })? == .None
+    assert catalog.resolve(item) == .Some(.Download(100))
+}
