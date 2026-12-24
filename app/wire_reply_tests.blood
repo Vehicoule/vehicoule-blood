@@ -96,3 +96,53 @@ test "playback changed covers position and max u64 values" {
     assert wire_playback_changed(1, 2, playing, 6, 12, 95000).contains("\"position_ms\":\"95000\"")
     assert wire_playback_changed(std.u64.MAX, std.u64.MAX, playing, std.u64.MAX, std.u64.MAX, std.u64.MAX).contains("\"position_ms\":\"18446744073709551615\"")
 }
+
+test "queue list reply matches API v1 with entries selected and active" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6))
+    let entry = model.enqueue(vehicoule.Recording { id: 42 })?
+    let .Some(playback) = model.play_music(entry) else { assert false; return }
+    let rows: Vec<WireQueueRow> = [
+        WireQueueRow { session: 6, serial: 1, track_id: 42 },
+        WireQueueRow { session: 6, serial: 2, track_id: 7 }
+    ]
+    let selected: Option<WireLoad> = .Some(WireLoad { session: 6, serial: 1 })
+    assert wire_queue_list(7, 6, rows.view_of(), selected, .Some(playback)) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"}],\"selected\":{\"session\":\"6\",\"serial\":\"1\"},\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"position_ms\":\"0\"}}}"
+
+    // Duplicate occurrences keep their distinct identities; empty state is null.
+    let duplicates: Vec<WireQueueRow> = [
+        WireQueueRow { session: 6, serial: 1, track_id: 42 },
+        WireQueueRow { session: 6, serial: 2, track_id: 42 }
+    ]
+    let listed = wire_queue_list(8, 6, duplicates.view_of(), .None, .None)
+    assert listed.contains("{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"42\"}")
+    assert listed.contains("\"selected\":null,\"active\":null")
+    let empty: Vec<WireQueueRow> = []
+    assert wire_queue_list(9, 6, empty.view_of(), .None, .None) == "{\"v\":1,\"kind\":\"result\",\"id\":\"9\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"entries\":[],\"selected\":null,\"active\":null}}"
+}
+
+test "queue enqueued and removed results and events match API v1" {
+    assert wire_queue_enqueued(7, 6, 6, 3, 42, 3) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\",\"queue_len\":\"3\"}}"
+    assert wire_queue_enqueued_event(6, 1, 6, 3, 42, 3) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\",\"queue_len\":\"3\"}}"
+    assert wire_queue_removed(8, 6, 6, 3, 2) == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":{\"kind\":\"removed\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"queue_len\":\"2\"}}"
+    assert wire_queue_removed_event(6, 2, 6, 3, 2) == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"2\",\"change\":{\"kind\":\"removed\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"queue_len\":\"2\"}}"
+}
+
+test "queue replies use canonical u64 strings at the extremes" {
+    assert wire_queue_enqueued(std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX) == "{\"v\":1,\"kind\":\"result\",\"id\":\"18446744073709551615\",\"session\":\"18446744073709551615\",\"status\":\"applied\",\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"18446744073709551615\",\"serial\":\"18446744073709551615\"},\"track_id\":\"18446744073709551615\",\"queue_len\":\"18446744073709551615\"}}"
+    assert wire_queue_removed_event(std.u64.MAX, std.u64.MAX, 0, 0, 0).contains("\"seq\":\"18446744073709551615\"")
+    let empty: Vec<WireQueueRow> = []
+    assert wire_queue_list(0, 0, empty.view_of(), .None, .None).contains("\"id\":\"0\",\"session\":\"0\"")
+}
+
+test "saved page reply matches API v1 with revision totals and favorite rows" {
+    let rows: Vec<SavedRow> = [
+        SavedRow { item: .Track(vehicoule.Recording { id: 42 }), favorite: true },
+        SavedRow { item: .Album(7), favorite: false }
+    ]
+    assert wire_saved_page(7, 6, 3, 2, false, rows.view_of()) == "{\"v\":1,\"kind\":\"result\",\"id\":\"7\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"revision\":\"3\",\"total\":\"2\",\"has_more\":false,\"rows\":[{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"favorite\":true},{\"item\":{\"kind\":\"album\",\"id\":\"7\"},\"favorite\":false}]}}"
+
+    // has_more and canonical extremes.
+    let empty: Vec<SavedRow> = []
+    let more = wire_saved_page(std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, true, empty.view_of())
+    assert more.contains("\"revision\":\"18446744073709551615\",\"total\":\"18446744073709551615\",\"has_more\":true,\"rows\":[]")
+}

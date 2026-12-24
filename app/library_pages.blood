@@ -111,3 +111,9 @@ pub fn Application.continue_saved_page(app: Application, revision: SavedRevision
     if app.saved_generation != revision.generation { return .Refused(.StaleRevision) }
     app.saved_page(revision.client, start, limit)
 }
+
+/// The generation number identifying this revision, exposed for wire replies.
+pub fn SavedRevision.generation_number(revision: SavedRevision) -> u64 { revision.generation }
+
+/// The current saved-library generation, for wire revision fencing.
+pub fn Application.saved_revision_number(app: Application) -> u64 { app.saved_generation }

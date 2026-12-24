@@ -74,6 +74,27 @@ pub struct WirePosition {
     pub seek_serial: Option<u64>
 }
 
+/// The track identity carried by queue.enqueue.
+@derive(Copy, Eq)
+pub struct WireQueueEnqueue {
+    pub track_id: u64
+}
+
+/// The queue occurrence identity carried by queue.remove.
+@derive(Copy, Eq)
+pub struct WireQueueRemove {
+    pub entry: WireLoad
+}
+
+/// The bounded page window carried by library.saved_page.
+@derive(Copy, Eq)
+pub struct WireSavedPage {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the library generation matches.
+    pub revision: Option<u64>
+}
+
 /// A decoded API v1 operation and its typed arguments.
 @derive(Copy, Eq)
 pub enum WireOp {
@@ -87,6 +108,10 @@ pub enum WireOp {
     PlaybackPrevious { args: WirePlaybackLoad }
     Seek { args: WireSeek }
     Position { args: WirePosition }
+    QueueList
+    QueueEnqueue { args: WireQueueEnqueue }
+    QueueRemove { args: WireQueueRemove }
+    LibrarySavedPage { args: WireSavedPage }
 }
 
 /// A strictly decoded API v1 command. The version is always 1.
@@ -261,6 +286,30 @@ priv fn wire_position(c: std.json.Cursor) -> WirePosition fails { std.json.Bad, 
     WirePosition { load, ms, seek_serial }
 }
 
+priv fn wire_queue_enqueue(c: std.json.Cursor) -> WireQueueEnqueue fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["track_id"])?
+    WireQueueEnqueue { track_id: wire_u64(wire_required(c, "track_id")?)? }
+}
+
+priv fn wire_queue_remove(c: std.json.Cursor) -> WireQueueRemove fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["entry"])?
+    WireQueueRemove { entry: wire_load(wire_required(c, "entry")?)? }
+}
+
+priv fn wire_library_saved_page(c: std.json.Cursor) -> WireSavedPage fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision"])?
+    let revision_cursor = c.get_field("revision")?
+    let revision: Option<u64> = match revision_cursor {
+        .Some(value) => .Some(wire_u64(value)?),
+        .None => .None
+    }
+    WireSavedPage {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision
+    }
+}
+
 priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
     let version = wire_version(wire_required(c, "v")?)?
@@ -272,7 +321,7 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
     let args = wire_required(c, "args")?
     let client_cursor = c.get_field("client")?
 
-    if op != "hello" && op != "attach" && op != "favorite.set" && op != "save.set" && op != "playback.play" && op != "playback.pause" && op != "playback.next" && op != "playback.previous" && op != "seek" && op != "position" {
+    if op != "hello" && op != "attach" && op != "favorite.set" && op != "save.set" && op != "playback.play" && op != "playback.pause" && op != "playback.next" && op != "playback.previous" && op != "seek" && op != "position" && op != "queue.list" && op != "queue.enqueue" && op != "queue.remove" && op != "library.saved_page" {
         fail WireDecodeError.UnknownOp
     }
     let client: Option<WireClient> = if op == "hello" || op == "attach" {
@@ -300,6 +349,13 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         "playback.previous" => .PlaybackPrevious { args: wire_playback_load(args)? },
         "seek" => .Seek { args: wire_seek(args)? },
         "position" => .Position { args: wire_position(args)? },
+        "queue.list" => {
+            wire_empty_object(args)?
+            .QueueList
+        }
+        "queue.enqueue" => .QueueEnqueue { args: wire_queue_enqueue(args)? },
+        "queue.remove" => .QueueRemove { args: wire_queue_remove(args)? },
+        "library.saved_page" => .LibrarySavedPage { args: wire_library_saved_page(args)? },
         _ => fail WireDecodeError.UnknownOp
     }
     WireCommand { v: version, id, session, client, op: operation }

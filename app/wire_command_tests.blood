@@ -216,3 +216,87 @@ test "wire command rejects unknown ops and missing client for new operations" {
     assert wire_error(wire_playback_play_empty().replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
     assert wire_error(wire_playback_load_cmd("playback.pause").replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
 }
+
+priv fn wire_queue_list_cmd() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"queue.list\",\"args\":{}}"
+}
+
+priv fn wire_queue_enqueue_cmd() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"queue.enqueue\",\"args\":{\"track_id\":\"42\"}}"
+}
+
+priv fn wire_queue_remove_cmd() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"queue.remove\",\"args\":{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}}"
+}
+
+priv fn wire_saved_page_cmd() -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"library.saved_page\",\"args\":{\"start\":\"0\",\"limit\":\"10\"}}"
+}
+
+test "wire command decodes queue.list queue.enqueue and queue.remove" {
+    let list = WireCommand.decode(wire_queue_list_cmd())?
+    assert list.client == .Some(WireClient { session: 6, generation: 3 })
+    assert list.op == .QueueList
+
+    let enqueue = WireCommand.decode(wire_queue_enqueue_cmd())?
+    assert enqueue.client == .Some(WireClient { session: 6, generation: 3 })
+    let .QueueEnqueue { args: enqueue_args } = enqueue.op else { fail NotFound {} }
+    assert enqueue_args.track_id == 42
+
+    let remove = WireCommand.decode(wire_queue_remove_cmd())?
+    let .QueueRemove { args: remove_args } = remove.op else { fail NotFound {} }
+    assert remove_args.entry == WireLoad { session: 6, serial: 2 }
+}
+
+test "wire command decodes library.saved_page with and without revision" {
+    let page = WireCommand.decode(wire_saved_page_cmd())?
+    assert page.client == .Some(WireClient { session: 6, generation: 3 })
+    let .LibrarySavedPage { args } = page.op else { fail NotFound {} }
+    assert args.start == 0 && args.limit == 10 && args.revision.is_none()
+
+    let with_revision = WireCommand.decode(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"10\",\"revision\":\"5\""))?
+    let .LibrarySavedPage { args: revised } = with_revision.op else { fail NotFound {} }
+    assert revised.start == 0 && revised.limit == 10
+    assert revised.revision == .Some(5)
+}
+
+test "wire command rejects malformed queue.list and queue.enqueue args" {
+    // queue.list: args must be a strict empty object.
+    assert wire_error(wire_queue_list_cmd().replace("\"args\":{}", "\"args\":{\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_queue_list_cmd().replace("\"args\":{}", "\"args\":[]"), WireDecodeError.Malformed)
+
+    // queue.enqueue: missing, unknown, duplicate, noncanonical and overflowing track_id.
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"args\":{\"track_id\":\"42\"}", "\"args\":{}"), WireDecodeError.Malformed)
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"track_id\":\"42\"", "\"track_id\":\"42\",\"extra\":0"), WireDecodeError.UnknownField)
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"track_id\":\"42\"", "\"track_id\":\"42\",\"track_id\":\"43\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"track_id\":\"42\"", "\"track_id\":\"042\""), WireDecodeError.Malformed)
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"track_id\":\"42\"", "\"track_id\":42"), WireDecodeError.Malformed)
+    assert wire_error(wire_queue_enqueue_cmd().replace("\"track_id\":\"42\"", "\"track_id\":\"18446744073709551616\""), WireDecodeError.Overflow)
+}
+
+test "wire command rejects malformed queue.remove and library.saved_page args" {
+    // queue.remove: the entry identity is strict like every other load.
+    assert wire_error(wire_queue_remove_cmd().replace("\"entry\":{\"session\":\"6\",\"serial\":\"2\"}", "\"entry\":{\"session\":\"6\"}"), WireDecodeError.Malformed)
+    assert wire_error(wire_queue_remove_cmd().replace("\"serial\":\"2\"", "\"serial\":\"2\",\"serial\":\"3\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_queue_remove_cmd().replace("\"serial\":\"2\"", "\"serial\":\"02\""), WireDecodeError.Malformed)
+    assert wire_error(wire_queue_remove_cmd().replace("\"entry\":{\"session\":\"6\",\"serial\":\"2\"}", "\"entry\":{\"session\":\"6\",\"serial\":\"2\",\"extra\":0}"), WireDecodeError.UnknownField)
+    assert wire_error(wire_queue_remove_cmd().replace("\"args\":{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}", "\"args\":{}"), WireDecodeError.Malformed)
+
+    // library.saved_page: only start, limit and revision are allowed.
+    assert wire_error(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"10\",\"extra\":0"), WireDecodeError.UnknownField)
+    assert wire_error(wire_saved_page_cmd().replace("\"start\":\"0\",", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_saved_page_cmd().replace(",\"limit\":\"10\"", ""), WireDecodeError.Malformed)
+    assert wire_error(wire_saved_page_cmd().replace("\"start\":\"0\"", "\"start\":\"00\""), WireDecodeError.Malformed)
+    assert wire_error(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"10\",\"limit\":\"20\""), WireDecodeError.DuplicateField)
+    assert wire_error(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"18446744073709551616\""), WireDecodeError.Overflow)
+    assert wire_error(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"10\",\"revision\":\"01\""), WireDecodeError.Malformed)
+    assert wire_error(wire_saved_page_cmd().replace("\"limit\":\"10\"", "\"limit\":\"10\",\"revision\":\"18446744073709551616\""), WireDecodeError.Overflow)
+}
+
+test "wire command requires a client and a known op for queue and saved_page" {
+    for cmd in [wire_queue_list_cmd(), wire_queue_enqueue_cmd(), wire_queue_remove_cmd(), wire_saved_page_cmd()] {
+        assert wire_error(cmd.replace("\"client\":{\"session\":\"6\",\"generation\":\"3\"},", ""), WireDecodeError.Malformed)
+    }
+    assert wire_error(wire_queue_list_cmd().replace("\"op\":\"queue.list\"", "\"op\":\"queue.clear\""), WireDecodeError.UnknownOp)
+    assert wire_error(wire_saved_page_cmd().replace("\"op\":\"library.saved_page\"", "\"op\":\"library.saved\""), WireDecodeError.UnknownOp)
+}
