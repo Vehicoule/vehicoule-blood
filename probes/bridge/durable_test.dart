@@ -191,6 +191,159 @@ Future<void> main(List<String> args) async {
     if (d30.readAsStringSync() != 'damaged') {
       throw StateError('Overwrote damaged D30 file');
     }
+
+    // M6: API v1 save.set and queue skips persist across cold SQLite v5
+    // restarts and roll back on a damaged checkpoint. The fixture queue holds
+    // three entries (42, 43, 42 duplicate) so playback.next/previous walk real
+    // duplicate-occurrence transitions, each on a fresh load serial.
+    final m6Path = selectShellPath(dir.path, 'probe-m6');
+    final m6 = File(m6Path);
+    final m6First = WireOwner(lib, 41, checkpoint: m6Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(m6First.exchange),
+        '41',
+        ItemRef('track', '42'),
+      );
+      try {
+        final state = await life.resume();
+        if (state.favorite || state.active?.positionMs != '0') {
+          throw StateError('Unexpected initial M6 state');
+        }
+        if (state.playing?.id != '42') {
+          throw StateError('Fresh M6 queue did not start on track 42');
+        }
+        // API v1 save.set(true)/(false) through dispatch_wire persist.
+        final saved = await life.setSaved(true);
+        if (!saved.changed || saved.saved != true) {
+          throw StateError('API v1 save.set(true) did not apply');
+        }
+        if ((await m6First.deviceCheck(2, false))['saved'] != true) {
+          throw StateError('API v1 save did not apply');
+        }
+        final unsaved = await life.setSaved(false);
+        if (!unsaved.changed || unsaved.saved != false) {
+          throw StateError('API v1 save.set(false) did not apply');
+        }
+        if ((await m6First.deviceCheck(2, false))['saved'] != false) {
+          throw StateError('API v1 unsave did not apply');
+        }
+        await life.setSaved(true);
+        // Queue skips: 42 -> 43 -> 42 (duplicate) -> 43, fresh load serials.
+        final next1 = await life.next();
+        if (!next1.changed ||
+            next1.playing?.id != '43' ||
+            next1.active?.load.serial != '2' ||
+            next1.active?.positionMs != '0') {
+          throw StateError('playback.next did not advance to track 43: $next1');
+        }
+        final next2 = await life.next();
+        if (!next2.changed ||
+            next2.playing?.id != '42' ||
+            next2.active?.load.serial != '3') {
+          throw StateError(
+            'playback.next did not advance to the duplicate: $next2',
+          );
+        }
+        final prev1 = await life.previous();
+        if (!prev1.changed ||
+            prev1.playing?.id != '43' ||
+            prev1.active?.load.serial != '4') {
+          throw StateError('playback.previous did not return to track 43: $prev1');
+        }
+        final sought = await life.seek('45000');
+        if (!sought.confirmed ||
+            sought.targetMs != '45000' ||
+            sought.load.serial != '4') {
+          throw StateError('M6 seek did not confirm on load 4');
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await m6First.close();
+    }
+    // Cold restart: the API v1 save and the track 43 selection at 45000 ms
+    // both survived; an API v1 unsave then persists too.
+    final m6Second = WireOwner(lib, 42, checkpoint: m6Path);
+    try {
+      if ((await m6Second.deviceCheck(2, false))['saved'] != true) {
+        throw StateError('API v1 save did not persist across restart');
+      }
+      final client = BridgeClient(m6Second.exchange);
+      try {
+        await client.connect('42');
+        final restored = await client.attach();
+        if (restored.playing?.id != '43') {
+          throw StateError('Cold restart did not restore track 43');
+        }
+        if (restored.active?.positionMs != '45000') {
+          throw StateError(
+            'Cold restart lost the sought position: ${restored.active?.positionMs}',
+          );
+        }
+        final unsaved = await client.setSaved(ItemRef('track', '42'), false);
+        if (!unsaved.changed || unsaved.saved != false) {
+          throw StateError('API v1 unsave after restart did not apply');
+        }
+      } finally {
+        await client.close();
+        client.detach();
+      }
+    } finally {
+      await m6Second.close();
+    }
+    // Second cold restart: the unsave persisted. A damaged checkpoint then
+    // refuses API v1 save.set and queue skips and rolls both back.
+    final m6Third = WireOwner(lib, 43, checkpoint: m6Path);
+    try {
+      if ((await m6Third.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('API v1 unsave did not persist across restart');
+      }
+      final client = BridgeClient(m6Third.exchange);
+      try {
+        await client.connect('43');
+        final restored = await client.attach();
+        if (restored.playing?.id != '43' ||
+            restored.active?.positionMs != '45000') {
+          throw StateError('Second restart lost the track 43 selection');
+        }
+        m6.writeAsStringSync('damaged');
+        try {
+          await client.setSaved(ItemRef('track', '42'), true);
+          throw StateError('Damaged checkpoint accepted an API v1 save');
+        } on BridgeTransportException {
+          if ((await m6Third.deviceCheck(2, false))['saved'] != false) {
+            throw StateError('Failed API v1 save was not rolled back');
+          }
+        }
+        try {
+          await client.previous(restored.active!.load);
+          throw StateError('Damaged checkpoint accepted a queue skip');
+        } on BridgeTransportException {
+          final rolledBack = await client.attach();
+          if (rolledBack.playing?.id != '43' ||
+              rolledBack.active?.positionMs != '45000') {
+            throw StateError('Failed queue skip was not rolled back');
+          }
+        }
+      } finally {
+        await client.close();
+        client.detach();
+      }
+    } finally {
+      await m6Third.close();
+    }
+    try {
+      final unexpected = WireOwner(lib, 44, checkpoint: m6Path);
+      await unexpected.close();
+      throw Exception('Opened corrupt M6 checkpoint');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (m6.readAsStringSync() != 'damaged') {
+      throw StateError('Overwrote damaged M6 file');
+    }
   } finally {
     dir.deleteSync(recursive: true);
   }
@@ -199,5 +352,8 @@ Future<void> main(List<String> args) async {
   );
   print(
     'PASS durable owner D30: save, favorite, seek, restart, unsave while playing, cold restart and save rollback',
+  );
+  print(
+    'PASS durable owner M6: API v1 save.set persist/rollback, duplicate-occurrence skips and cold restart restore',
   );
 }

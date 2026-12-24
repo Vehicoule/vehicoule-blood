@@ -107,6 +107,8 @@ private class BloodAudioBridge: NSObject, FlutterStreamHandler {
       result(doPause(args))
     case "seek":
       result(doSeek(args))
+    case "updateTrack":
+      result(doUpdateTrack(args))
     case "status":
       result(doStatus())
     case "dispatchSessionEvent":
@@ -161,6 +163,25 @@ private class BloodAudioBridge: NSObject, FlutterStreamHandler {
     lock.lock()
     let result: [String: Any] = ["positionMs": positionMs]
     lock.unlock()
+    return result
+  }
+
+  /// Applies a queue transition pushed from Dart: swaps the track metadata,
+  /// restarts the position base and republishes MPNowPlayingInfoCenter so the
+  /// OS now-playing center reflects the new track title.
+  private func doUpdateTrack(_ args: [String: Any]?) -> [String: Any] {
+    lock.lock()
+    if let value = args?["title"] as? String { title = value }
+    if let value = args?["artist"] as? String { artist = value }
+    if let value = int64(args?["durationMs"]) { durationMs = value }
+    positionMs = int64(args?["positionMs"]) ?? 0
+    seekBaseMs = positionMs
+    seekBaseFrames = framesWritten
+    let result: [String: Any] = [
+      "title": title, "artist": artist, "positionMs": positionMs,
+    ]
+    lock.unlock()
+    updateNowPlaying()
     return result
   }
 

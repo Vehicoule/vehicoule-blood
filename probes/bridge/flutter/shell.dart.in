@@ -76,6 +76,15 @@ class BloodShell extends StatefulWidget {
   State<BloodShell> createState() => _BloodShellState();
 }
 
+/// One fixture queue track: the media id published to PlaybackShell plus the
+/// title and artist pushed to the native audio bridge.
+class _FixtureTrack {
+  const _FixtureTrack(this.mediaId, this.title, this.artist);
+  final String mediaId;
+  final String title;
+  final String artist;
+}
+
 class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   final events = StreamController<PlaybackEvent>();
   final item = ItemRef('track', '42');
@@ -95,7 +104,21 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   bool osSkipPreviousReceived = false;
   Timer? positionTimer;
   StreamSubscription<dynamic>? audioEventsSub;
-  static const id = 'vehicoule-sillage';
+
+  /// The fixture queue maps recording ids onto shell tracks. Queue entries 0
+  /// and 2 are duplicate occurrences of recording 42; entry 1 is recording 43.
+  static const fixtureTracks = <String, _FixtureTrack>{
+    '42': _FixtureTrack('vehicoule-sillage', 'Sillage', 'A & B'),
+    '43': _FixtureTrack('vehicoule-lisiere', 'Lisière', 'C & D'),
+  };
+
+  /// The recording id of the now-playing queue entry, tracked from the Blood
+  /// attach snapshot and playback replies rather than hardcoded.
+  String currentTrackId = '42';
+
+  _FixtureTrack get currentTrack => fixtureTracks[currentTrackId]!;
+  String get currentMediaId => currentTrack.mediaId;
+
   static const durationMs = 180000;
   static const audioChannel = MethodChannel('bloodprobe/audio');
   static const audioEvents = EventChannel('bloodprobe/audio_events');
@@ -169,9 +192,11 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   }
 
   /// Confirms an OS-initiated queue skip through Blood API v1 playback.next /
-  /// playback.previous. The fixture queue holds a single entry, so the
-  /// boundary no-op keeps Blood state intact; a real transition adopts the
-  /// new load and position reported by the host.
+  /// playback.previous. A real transition adopts the new track, load and
+  /// position reported by the host, republishes the shell and pushes the new
+  /// track metadata to the native audio bridge so the OS media session and
+  /// now-playing center follow the queue; a boundary no-op keeps Blood state
+  /// intact.
   Future<void> confirmOsSkip({required bool next}) async {
     if (busy) return;
     busy = true;
@@ -182,9 +207,16 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       if (result.changed && active != null) {
         loadId = int.parse(active.load.serial);
         positionMs = int.parse(active.positionMs);
+        final playing = result.playing;
+        if (playing != null &&
+            playing.kind == 'track' &&
+            fixtureTracks.containsKey(playing.id)) {
+          currentTrackId = playing.id;
+        }
         debugPrint(
-          'Blood OS skip confirmed load=$loadId pos=$positionMs',
+          'Blood OS skip confirmed track=$currentTrackId load=$loadId pos=$positionMs',
         );
+        await pushTrackToNative();
         publish();
       } else {
         debugPrint('Blood OS skip ${next ? 'next' : 'previous'} boundary no-op');
@@ -193,6 +225,24 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       debugPrint('Blood OS skip failed: $error');
     } finally {
       busy = false;
+    }
+  }
+
+  /// Pushes the current track metadata and position to the native audio
+  /// bridge so the Android MediaSession + notification and the macOS
+  /// MPNowPlayingInfoCenter reflect queue transitions.
+  Future<void> pushTrackToNative() async {
+    if (!hasAudioBridge) return;
+    final track = currentTrack;
+    try {
+      await audioChannel.invokeMethod<void>('updateTrack', {
+        'title': track.title,
+        'artist': track.artist,
+        'durationMs': durationMs,
+        'positionMs': positionMs,
+      });
+    } on PlatformException catch (error) {
+      debugPrint('Blood audio track update failed: $error');
     }
   }
 
@@ -227,11 +277,17 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
       final snapshot = await lifecycle.resume();
       if (!mounted) return;
       liked = snapshot.favorite;
+      final playing = snapshot.playing;
+      if (playing != null &&
+          playing.kind == 'track' &&
+          fixtureTracks.containsKey(playing.id)) {
+        currentTrackId = playing.id;
+      }
       final active = snapshot.active!;
       loadId = int.parse(active.load.serial);
       positionMs = int.parse(active.positionMs);
       debugPrint(
-        'Blood attached generation ${snapshot.generation} load=$loadId pos=$positionMs',
+        'Blood attached generation ${snapshot.generation} track=$currentTrackId load=$loadId pos=$positionMs',
       );
       events.add(Connection(ready: true));
       publish();
@@ -244,10 +300,11 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   }
 
   void publish() {
+    final meta = currentTrack;
     final track = Track(
-      id: id,
-      title: 'Sillage',
-      artist: 'A & B',
+      id: meta.mediaId,
+      title: meta.title,
+      artist: meta.artist,
       liked: liked,
     );
     events.add(
@@ -288,9 +345,10 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
         debugPrint('Blood pause at pos=$positionMs');
       } else {
         if (hasAudioBridge) {
+          final meta = currentTrack;
           final result = await audioChannel.invokeMethod<Map>('start', {
-            'title': 'Sillage',
-            'artist': 'A & B',
+            'title': meta.title,
+            'artist': meta.artist,
             'durationMs': durationMs,
             'positionMs': positionMs,
           });
@@ -357,7 +415,7 @@ class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
   }
 
   Future<PlaybackProblem?> send(PlaybackCommand command) async {
-    if (busy || command.mediaId != id) return PlaybackProblem.unavailable;
+    if (busy || command.mediaId != currentMediaId) return PlaybackProblem.unavailable;
     if (command.action == PlaybackAction.favorite) {
       if (command.liked != liked) return PlaybackProblem.unavailable;
       busy = true;

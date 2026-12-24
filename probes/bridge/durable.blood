@@ -7,11 +7,14 @@ priv struct Checkpoint {
 }
 
 priv fn open_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
-    let track = vehicoule.Recording { id: 42 }
     let state = storage.load(path, session) catch {
         bsqlite.Error.NotFound => {
+            // Fresh fixture: a three-entry duplicate-occurrence queue so OS
+            // skip commands walk real transitions (42 -> 43 -> 42 duplicate).
             let sessions = vehicoule.Sessions.new(session)
-            let _ = sessions.enqueue(track) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            let _ = sessions.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            let _ = sessions.enqueue(vehicoule.Recording { id: 43 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            let _ = sessions.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
             storage.Restored {
                 library: vehicoule.Library.new(), sessions: move sessions,
                 metadata: vehicoule.Metadata.new(), history: vehicoule.History.new(0),
@@ -21,9 +24,16 @@ priv fn open_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
         e => return open_failed(e)
     }
     let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
-    if model.queue().len() != 1 { return 0 }
-    let entry = model.queue()[0]
-    if model.queued_track(entry) != .Some(track) || model.play_music(entry).is_none() { return 0 }
+    let queue = model.queue()
+    if queue.len() < 1 || queue.len() > 3 { return 0 }
+    for entry in queue {
+        let track = model.queued_track(entry)
+        if track != .Some(vehicoule.Recording { id: 42 }) && track != .Some(vehicoule.Recording { id: 43 }) { return 0 }
+    }
+    // Resume the persisted selection so a cold restart restores whichever
+    // queue entry was active before shutdown; a fresh queue starts on entry 0.
+    let target = model.selected() ?? queue[0]
+    if model.play_music(target).is_none() { return 0 }
     let checkpoint = Checkpoint { path: path.clone(), history: move state.history, resources: move state.resources }
     let bridge = WireBridge {
         session: app.WireSession.new(move model), pending: .None, checkpoint: .Some(move checkpoint)
@@ -46,15 +56,34 @@ priv fn persist(checkpoint: Checkpoint, model: app.Application) -> bool needs { 
         model.metadata_view(), checkpoint.history, checkpoint.resources)).is_ok()
 }
 
-priv fn changed_favorite(text: str) -> Option<vehicoule.Item> {
-    let .Ok(cmd) = try app.WireCommand.decode(text) else { return .None }
-    let .FavoriteSet(args) = cmd.op else { return .None }
-    .Some(match args.item {
+/// The library edits one wire command can apply, decoded up front so the
+/// dispatcher can snapshot the prior flags and roll them back on save failure.
+@derive(Copy)
+priv struct WireEdits {
+    favorite: Option<vehicoule.Item>
+    save: Option<vehicoule.Item>
+}
+
+priv fn wire_item(item: app.WireItem) -> vehicoule.Item {
+    match item {
         .Track(id) => .Track(vehicoule.Recording { id })
         .Album(id) => .Album(id)
         .Book(id) => .Book(vehicoule.Edition { id })
         .Video(id) => .Video(vehicoule.Cut { id })
-    })
+    }
+}
+
+priv fn wire_edits(text: str) -> WireEdits {
+    let .Ok(cmd) = try app.WireCommand.decode(text) else {
+        return WireEdits { favorite: .None, save: .None }
+    }
+    if cmd.op is .FavoriteSet(args) {
+        return WireEdits { favorite: .Some(wire_item(args.item)), save: .None }
+    }
+    if cmd.op is .SaveSet(args) {
+        return WireEdits { favorite: .None, save: .Some(wire_item(args.item)) }
+    }
+    WireEdits { favorite: .None, save: .None }
 }
 
 // Zero is the ABI sentinel for every non-recoverable storage failure.

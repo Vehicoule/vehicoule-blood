@@ -49,16 +49,50 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     // ─── Audible playback & MediaSession phase ───
     await runAudioPhase(state);
 
-    // Simulate a live backend load replacement while BloodShell holds load 1:
-    // seeking on the old load triggers stale_load -> automatic reattach onto load 2.
+    // ─── API v1 save.set & DeviceSettings phase ───
+    // save.set through the shell's own lifecycle (API v1 wire) persists to
+    // the SQLite v5 checkpoint in both directions; the fixture ends saved so
+    // the cold restart below proves persistence.
+    final savedOff = await state.lifecycle.setSaved(false);
+    if (!savedOff.changed || savedOff.saved != false) {
+      throw StateError('API v1 save.set(false) did not apply');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != false) {
+      throw StateError('API v1 unsave did not apply');
+    }
+    final savedOn = await state.lifecycle.setSaved(true);
+    if (!savedOn.changed || savedOn.saved != true) {
+      throw StateError('API v1 save.set(true) did not apply');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != true) {
+      throw StateError('API v1 save did not apply');
+    }
+    // Durable DeviceSettings: region and provider opt-out persist as well.
+    if (await owner.setRegion('FR') != 0) {
+      throw StateError('setRegion(FR) failed');
+    }
+    if (await owner.setProviderDisabled(2, true) != 0) {
+      throw StateError('setProviderDisabled(2, true) failed');
+    }
+    final settings = await owner.deviceCheck(2, false);
+    if (settings['region'] != 'FR' || settings['disabled'] != true) {
+      throw StateError('DeviceSettings did not apply: $settings');
+    }
+
+    // Simulate a live backend load replacement while BloodShell holds the
+    // current load: seeking on the old load triggers stale_load -> automatic
+    // reattach onto the fresh load.
+    final preReplaceLoad = state.loadId;
     final replacedSerial = await owner.replaceLoad();
-    if (replacedSerial != '2') {
-      throw StateError('Expected replaced load serial 2, got $replacedSerial');
+    if (replacedSerial != '${preReplaceLoad + 1}') {
+      throw StateError(
+        'Expected replaced load serial ${preReplaceLoad + 1}, got $replacedSerial',
+      );
     }
     final soughtAfterReplace = await state.send(
       PlaybackCommand(
         action: PlaybackAction.seek,
-        mediaId: 'vehicoule-sillage',
+        mediaId: state.currentMediaId,
         loadId: state.loadId,
         playing: false,
         liked: false,
@@ -66,15 +100,16 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
       ),
     );
     if (soughtAfterReplace != null ||
-        state.loadId != 2 ||
+        state.loadId != preReplaceLoad + 1 ||
         state.positionMs != 90000) {
       throw StateError(
         'Seek after load replacement failed: $soughtAfterReplace load=${state.loadId} pos=${state.positionMs}',
       );
     }
-    // Simulate background/resume reattachment preserving sought position and load 2.
+    // Simulate background/resume reattachment preserving sought position and
+    // the replaced load.
     await state.attach();
-    if (state.loadId != 2 || state.positionMs != 90000) {
+    if (state.loadId != preReplaceLoad + 1 || state.positionMs != 90000) {
       throw StateError(
         'Resume lost load/position: load=${state.loadId} pos=${state.positionMs}',
       );
@@ -115,6 +150,12 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
       // The save survived the restart too.
       if ((await next.deviceCheck(2, false))['saved'] != true) {
         throw StateError('Lost save after restart');
+      }
+      // DeviceSettings survived the cold restart too.
+      final restoredSettings = await next.deviceCheck(2, false);
+      if (restoredSettings['region'] != 'FR' ||
+          restoredSettings['disabled'] != true) {
+        throw StateError('Lost DeviceSettings after restart: $restoredSettings');
       }
       // D30: unsave while playing keeps the favorite, load and position.
       final load = restored.active!.load;
@@ -205,7 +246,7 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     dir.deleteSync(recursive: true);
   }
   const summary =
-      'PASS · audio, mediasession, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
+      'PASS · audio, mediasession, queue skips, save.set, settings, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
   runApp(
     const MaterialApp(
@@ -307,49 +348,13 @@ Future<void> runAndroidAudioPhase(_BloodShellState state) async {
     throw StateError('Playback stopped while backgrounded');
   }
 
-  // Verify the MediaSession queue skip round-trips: transportControls
-  // skipToNext/skipToPrevious reach the session callback, forward
-  // skip_next/skip_previous over the event channel, and the Blood API v1
-  // playback.next/playback.previous dispatch stays clean (boundary no-op on
-  // the single-entry fixture queue).
-  state.osSkipNextReceived = false;
-  state.osSkipPreviousReceived = false;
-  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'skip_next'});
-  var skipNextOk = false;
-  for (var i = 0; i < 60; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    if (state.osSkipNextReceived) {
-      skipNextOk = true;
-      break;
-    }
-  }
-  if (!skipNextOk) {
-    throw StateError('OS skip_next not received over the event channel');
-  }
-  await audio.invokeMethod<void>('dispatchSessionEvent', {
-    'action': 'skip_previous',
-  });
-  var skipPreviousOk = false;
-  for (var i = 0; i < 60; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    if (state.osSkipPreviousReceived) {
-      skipPreviousOk = true;
-      break;
-    }
-  }
-  if (!skipPreviousOk) {
-    throw StateError('OS skip_previous not received over the event channel');
-  }
-  // Let the Blood-side skip confirmations settle; the single-entry fixture
-  // queue must keep the current load and playing state intact.
-  for (var i = 0; i < 100 && state.busy; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-  }
-  if (state.busy) {
-    throw StateError('Blood skip confirmation did not settle');
-  }
+  // Verify the MediaSession queue skip round-trips walk the real
+  // duplicate-occurrence queue: 42 -> 43 -> 42 (duplicate) -> 43 -> 42, each
+  // transition on a fresh load serial, with the MediaSession metadata and
+  // foreground-service notification following the track title.
+  await runSkipChain(state, audio);
   if (!state.mounted || !state.playing) {
-    throw StateError('Skip round-trip broke Blood shell state');
+    throw StateError('Skip chain broke Blood shell state');
   }
 
   // Trigger a real MediaSession transportControls.seekTo(95000) round-trip.
@@ -554,40 +559,11 @@ Future<void> runMacosAudioPhase(_BloodShellState state) async {
     throw StateError('Focus restore gain expected 1.0, got $restoredGain');
   }
 
-  // Verify the nextTrack/previousTrack skip round-trips stay clean on the
-  // single-entry fixture queue.
-  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'skip_next'});
-  var skipNextOk = false;
-  for (var i = 0; i < 60; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    if (state.osSkipNextReceived) {
-      skipNextOk = true;
-      break;
-    }
-  }
-  if (!skipNextOk) {
-    throw StateError('macOS skip_next not received over the event channel');
-  }
-  await audio.invokeMethod<void>('dispatchSessionEvent', {
-    'action': 'skip_previous',
-  });
-  var skipPreviousOk = false;
-  for (var i = 0; i < 60; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    if (state.osSkipPreviousReceived) {
-      skipPreviousOk = true;
-      break;
-    }
-  }
-  if (!skipPreviousOk) {
-    throw StateError('macOS skip_previous not received over the event channel');
-  }
-  for (var i = 0; i < 100 && state.busy; i++) {
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-  }
-  if (state.busy) {
-    throw StateError('macOS Blood skip confirmation did not settle');
-  }
+  // Verify the nextTrack/previousTrack skip round-trips walk the real
+  // duplicate-occurrence queue: 42 -> 43 -> 42 (duplicate) -> 43 -> 42, each
+  // transition on a fresh load serial, with MPNowPlayingInfoCenter following
+  // the track title.
+  await runSkipChain(state, audio);
 
   final finalStatus = await audio.invokeMethod<Map>('status');
   debugPrint(
@@ -598,4 +574,93 @@ Future<void> runMacosAudioPhase(_BloodShellState state) async {
     'nowPlayingTitle=${finalStatus?['nowPlayingTitle']} '
     'pos=${state.positionMs} gain=${finalStatus?['gain']}',
   );
+}
+
+/// Drives one real OS queue skip through the media session bridge and verifies
+/// the Blood-confirmed track id and load serial transition plus the native
+/// now-playing title. The skip must land on [expectedTrackId] with the load
+/// serial advanced by exactly one and the native bridge publishing
+/// [expectedTitle].
+Future<void> runOsSkip(
+  _BloodShellState state,
+  MethodChannel audio,
+  bool next,
+  String expectedTrackId,
+  String expectedMediaId,
+  String expectedTitle,
+) async {
+  final priorLoad = state.loadId;
+  final priorTrack = state.currentTrackId;
+  if (next) {
+    state.osSkipNextReceived = false;
+  } else {
+    state.osSkipPreviousReceived = false;
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': next ? 'skip_next' : 'skip_previous',
+  });
+  // Wait for the OS event to reach the shell and the Blood confirmation
+  // (including the native metadata push) to settle.
+  var confirmed = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final received = next
+        ? state.osSkipNextReceived
+        : state.osSkipPreviousReceived;
+    if (received && !state.busy) {
+      confirmed = true;
+      break;
+    }
+  }
+  if (!confirmed) {
+    throw StateError(
+      'OS skip ${next ? 'next' : 'previous'} not confirmed by Blood',
+    );
+  }
+  if (state.currentTrackId != expectedTrackId ||
+      state.currentMediaId != expectedMediaId) {
+    throw StateError(
+      'Skip landed on track ${state.currentTrackId} (${state.currentMediaId}), '
+      'expected $expectedTrackId ($expectedMediaId)',
+    );
+  }
+  if (state.loadId != priorLoad + 1) {
+    throw StateError(
+      'Skip did not advance the load serial: $priorLoad -> ${state.loadId}',
+    );
+  }
+  // The native bridge must publish the new track title through the real OS
+  // media session / now-playing center.
+  String? title;
+  for (var i = 0; i < 60; i++) {
+    final status = await audio.invokeMethod<Map>('status');
+    title = status?['nowPlayingTitle'] as String?;
+    if (title == expectedTitle) break;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  if (title != expectedTitle) {
+    throw StateError('Native now-playing title $title, expected $expectedTitle');
+  }
+  debugPrint(
+    'OS skip verified: $priorTrack -> $expectedTrackId '
+    'load $priorLoad -> ${state.loadId} title=$title',
+  );
+}
+
+/// Exercises the real duplicate-occurrence queue chain through the OS media
+/// session bridge: skipToNext 42 -> 43 "Lisière", skipToNext 43 -> 42
+/// (duplicate occurrence), skipToPrevious back to 43, skipToPrevious back to
+/// 42 "Sillage". Every transition must confirm over API v1 playback.next /
+/// playback.previous on a fresh load serial with the native now-playing title
+/// following along.
+Future<void> runSkipChain(_BloodShellState state, MethodChannel audio) async {
+  if (state.currentTrackId != '42') {
+    throw StateError(
+      'Skip chain must start on track 42, got ${state.currentTrackId}',
+    );
+  }
+  await runOsSkip(state, audio, true, '43', 'vehicoule-lisiere', 'Lisière');
+  await runOsSkip(state, audio, true, '42', 'vehicoule-sillage', 'Sillage');
+  await runOsSkip(state, audio, false, '43', 'vehicoule-lisiere', 'Lisière');
+  await runOsSkip(state, audio, false, '42', 'vehicoule-sillage', 'Sillage');
 }

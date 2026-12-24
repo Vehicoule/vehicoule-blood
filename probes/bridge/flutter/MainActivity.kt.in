@@ -123,6 +123,7 @@ class AudioBridge(
                 "start" -> result.success(doStart(call.arguments as? Map<*, *>))
                 "pause" -> result.success(doPause(call.arguments as? Map<*, *>))
                 "seek" -> result.success(doSeek(call.arguments as? Map<*, *>))
+                "updateTrack" -> result.success(doUpdateTrack(call.arguments as? Map<*, *>))
                 "status" -> result.success(doStatus())
                 "dispatchSessionEvent" ->
                     result.success(doDispatchSessionEvent(call.arguments as? Map<*, *>))
@@ -460,10 +461,44 @@ class AudioBridge(
         }
     }
 
+    /// Applies a queue transition pushed from Dart: swaps the track metadata,
+    /// restarts the position base and republishes the MediaSession metadata,
+    /// playback state and foreground-service notification so the OS reflects
+    /// the new track title. Before the first start this only records state;
+    /// the metadata and playback-state helpers no-op without a session.
+    private fun doUpdateTrack(args: Map<*, *>?): Map<String, Any?> {
+        val active: Boolean
+        synchronized(stateLock) {
+            title = args?.get("title") as? String ?: title
+            artist = args?.get("artist") as? String ?: artist
+            durationMs = (args?.get("durationMs") as? Number)?.toLong() ?: durationMs
+            positionMs = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
+            seekBaseMs = positionMs
+            seekBaseFrames = framesWritten
+            updateMetadataLocked()
+            updatePlaybackStateLocked()
+            active = sessionActive
+        }
+        // Re-starting the foreground service reposts the notification with
+        // the new title and artist once a playback session is live.
+        if (active) startForegroundService()
+        synchronized(stateLock) {
+            return mapOf(
+                "title" to title,
+                "artist" to artist,
+                "positionMs" to positionMs,
+            )
+        }
+    }
+
     private fun doStatus(): Map<String, Any?> {
         synchronized(stateLock) {
             val track = audioTrack
             val playbackState = if (playing) STATE_PLAYING else STATE_PAUSED
+            // Read the title back from the real MediaSession metadata so
+            // acceptance verifies what the OS actually publishes.
+            val nowPlayingTitle = mediaSession?.controller?.metadata
+                ?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
             return mapOf(
                 "playing" to playing,
                 "sessionActive" to sessionActive,
@@ -473,6 +508,7 @@ class AudioBridge(
                 "positionMs" to positionMs,
                 "gain" to gain.toDouble(),
                 "foregroundActive" to BloodAudioService.foregroundActive,
+                "nowPlayingTitle" to nowPlayingTitle,
             )
         }
     }

@@ -145,4 +145,195 @@ void main() {
     expect(sent, count);
     await tap(false);
   });
+
+  testWidgets('two views share one owner across generations and stay consistent', (
+    tester,
+  ) async {
+    late WireOwner owner;
+    final ids = BridgeIdCounter();
+    late BridgeClient client1;
+    late BridgeClient client2;
+    await tester.runAsync(() async {
+      owner = WireOwner(
+        DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!),
+        7,
+        shell: true,
+      );
+      client1 = BridgeClient(owner.exchange, ids: ids);
+      client2 = BridgeClient(owner.exchange, ids: ids);
+      await client1.connect('7');
+      final first = await client1.attach();
+      expect(first.generation, '1');
+      expect(first.playing?.id, '42');
+      expect(first.favorite, false);
+    });
+    final item = ItemRef('track', '42');
+    final view1 = _View(client1, item);
+    final view2 = _View(client2, item);
+    view1.attachLibrary();
+    addTearDown(() async {
+      view1.dispose();
+      view2.dispose();
+      await client1.close();
+      await client2.close();
+      client1.detach();
+      client2.detach();
+      await owner.close();
+    });
+
+    // Both views mount in one tree against the same WireOwner session.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(children: [view1.build(), view2.build()]),
+        ),
+      ),
+    );
+    final button1 = find.byType(FavoriteButton).at(0);
+    final button2 = find.byType(FavoriteButton).at(1);
+
+    Future<void> tapView(_View view, Finder finder, bool target) async {
+      view.accepted = null;
+      await tester.runAsync(() async {
+        view.wireSubmit(Zone.current);
+      });
+      await tester.tap(finder);
+      await tester.pump();
+      expect(
+        await tester.runAsync(
+          () => view.submitted.timeout(const Duration(seconds: 10)),
+        ),
+        true,
+      );
+      await tester.pumpAndSettle();
+      expect(view.accepted, true);
+      expect(view.liked.value, target);
+    }
+
+    // View 1 commits a favorite on generation 1.
+    await tapView(view1, button1, true);
+
+    // View 2 attaches, takes over the session (generation 1 -> 2) and
+    // immediately sees view 1's favorite; a repeated set is a no-op.
+    await tester.runAsync(() async {
+      await client2.connect('7');
+      final second = await client2.attach();
+      expect(second.generation, '2');
+      expect(second.favorite, true);
+      expect((await client2.setFavorite(item, true)).changed, false);
+    });
+    view2.attachLibrary();
+
+    // View 2 saves the track through API v1 save.set on generation 2.
+    await tester.runAsync(() async {
+      final saved = await client2.setSaved(item, true);
+      expect(saved.changed, true);
+      expect(saved.saved, true);
+    });
+
+    // View 1's generation was taken over: its command is refused
+    // stale_client, the host reattaches (generation 2 -> 3) and retries, so
+    // the unfavorite applies cleanly instead of failing.
+    await tapView(view1, button1, false);
+    await tester.runAsync(() async {
+      expect(client1.generation, '3');
+      // The recovered state persisted host-side and view 2's save is
+      // visible from view 1: repeat probes are no-ops.
+      expect((await client1.setFavorite(item, false)).changed, false);
+      expect((await client1.setSaved(item, true)).changed, false);
+    });
+    view1.attachLibrary();
+
+    // View 2 reattaches (generation 3 -> 4) and sees view 1's recovered
+    // unfavorite; favorite and save stay consistent across both views.
+    await tester.runAsync(() async {
+      final third = await client2.attach();
+      expect(third.generation, '4');
+      expect(third.favorite, false);
+      expect((await client2.setFavorite(item, false)).changed, false);
+      expect((await client2.setSaved(item, true)).changed, false);
+    });
+    view2.attachLibrary();
+
+    // View 2 acts through its own button on the shared session.
+    await tapView(view2, button2, true);
+  });
+}
+
+/// A favorite host that recovers from a `stale_client` refusal by reattaching
+/// and retrying once, so a view whose generation was taken over by another
+/// view reconverges onto the shared session instead of failing.
+class RecoveringFavoriteHost extends PlaybackApi {
+  RecoveringFavoriteHost(this.client, this.item);
+  final BridgeClient client;
+  final ItemRef item;
+  int get revision => int.parse(client.generation!);
+  @override
+  Future<PlaybackProblem?> favoriteDestination(
+    int revision,
+    String id,
+    bool liked,
+  ) async {
+    if (revision != this.revision || id != 'vehicoule-sillage') {
+      return PlaybackProblem.unavailable;
+    }
+    try {
+      await client.setFavorite(item, liked);
+      return null;
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await client.attach();
+      await client.setFavorite(item, liked);
+      return null;
+    }
+  }
+}
+
+/// One mounted view: its own client, library, host and liked state, all
+/// sharing the one WireOwner session through a common BridgeIdCounter.
+class _View {
+  _View(this.client, this.item);
+  final BridgeClient client;
+  final ItemRef item;
+  late final host = RecoveringFavoriteHost(client, item);
+  late final library = MusicLibrary(host);
+  final liked = ValueNotifier(false);
+  bool? accepted;
+  late Future<bool> submitted;
+  late Future<bool> Function(bool) submit;
+
+  int get revision => int.parse(client.generation!);
+
+  void attachLibrary() => library.attach(revision);
+
+  /// Captures the real async zone so the button callback can reach the
+  /// native owner despite the widget test's fake async zone.
+  void wireSubmit(Zone zone) {
+    submit = (value) => submitted = zone.run(
+      () => library.favoriteDestination(library.value!, 'vehicoule-sillage', value),
+    );
+  }
+
+  Widget build() => ValueListenableBuilder<bool>(
+    valueListenable: liked,
+    builder: (_, value, _) => FavoriteButton(
+      track: Track(
+        id: 'vehicoule-sillage',
+        title: 'Sillage',
+        artist: 'A',
+        liked: value,
+      ),
+      onPressed: () {
+        submit(!value).then((ok) {
+          if (ok) liked.value = !value;
+          accepted = ok;
+        });
+      },
+    ),
+  );
+
+  void dispose() {
+    library.dispose();
+    liked.dispose();
+  }
 }

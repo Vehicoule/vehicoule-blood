@@ -223,3 +223,139 @@ test "durable device probes persist settings and saved flag across restart and r
         assert open_checkpoint(9, db) == 0
     }
 }
+
+test "durable wire persists API v1 save.set and queue skips across cold restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-durable-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "wire.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+
+        // Phase 1 (session 6, fresh checkpoint): the fixture opens a
+        // three-entry duplicate-occurrence queue with track 42 active on
+        // load serial 1 at position 0.
+        let handle = open_checkpoint(6, db)
+        assert handle != 0
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert n > 0 && n <= 4096
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(handle, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert attached.contains("\"position_ms\":\"0\"")
+        assert attached.contains("\"id\":\"42\"")
+        // API v1 save.set(true) applies and persists through dispatch_wire.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"saved\"")
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        // API v1 save.set(false) applies and persists too.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"unsaved\"")
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":false")
+        // Leave the fixture saved so the cold restart proves persistence.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"saved\"")
+        assert wire_close(handle)
+
+        // Phase 2 (session 7, cold restart): the API v1 save survived, and
+        // playback.next / playback.previous walk the duplicate-occurrence
+        // queue 42 -> 43 -> 42 (duplicate) -> 43, each on a fresh load serial.
+        let again = open_checkpoint(7, db)
+        assert again != 0
+        let n = wire_device_check(again, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"7\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(again, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"7\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(again, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"id\":\"42\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.next\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"1\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let next1 = std.text.from_utf8(room.slice(0, n))?
+        assert next1.contains("\"kind\":\"playback\"")
+        assert next1.contains("\"id\":\"43\"")
+        assert next1.contains("\"serial\":\"2\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.next\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"2\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let next2 = std.text.from_utf8(room.slice(0, n))?
+        assert next2.contains("\"id\":\"42\"")
+        assert next2.contains("\"serial\":\"3\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.previous\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"3\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let prev1 = std.text.from_utf8(room.slice(0, n))?
+        assert prev1.contains("\"id\":\"43\"")
+        assert prev1.contains("\"serial\":\"4\"")
+        // Seek on the restored track 43 load; the confirmed position persists.
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"6\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"4\"},\"target_ms\":\"45000\"}}")) == 1
+        let n = wire_read(again, mut room)
+        let sought = std.text.from_utf8(room.slice(0, n))?
+        assert sought.contains("\"target_ms\":\"45000\"")
+        assert sought.contains("\"seek_serial\":\"1\"")
+        assert wire_close(again)
+
+        // Phase 3 (session 8, cold restart): the queue selection and the
+        // sought position survive; track 43 is active again at 45000 ms.
+        let third = open_checkpoint(8, db)
+        assert third != 0
+        assert wire_send(third, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"8\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(third, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(third, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"8\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(third, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"id\":\"43\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert attached.contains("\"position_ms\":\"45000\"")
+        assert wire_close(third)
+
+        // Phase 4 (session 9, damaged checkpoint): API v1 save.set and queue
+        // skips refuse the write with -3 and roll the in-memory state back.
+        let fourth = open_checkpoint(9, db)
+        assert fourth != 0
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"9\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"9\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"id\":\"43\"")
+        assert attached.contains("\"position_ms\":\"45000\"")
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        // save.set(false) on the damaged checkpoint fails and rolls back.
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"9\",\"client\":{\"session\":\"9\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}}")) == -3
+        let n = wire_device_check(fourth, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        // playback.previous on the damaged checkpoint fails and rolls back to
+        // the previous entry (track 43) with its position on a fresh load.
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"9\",\"client\":{\"session\":\"9\",\"generation\":\"1\"},\"op\":\"playback.previous\",\"args\":{\"load\":{\"session\":\"9\",\"serial\":\"1\"}}}")) == -3
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"9\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        let reattached = std.text.from_utf8(room.slice(0, n))?
+        assert reattached.contains("\"generation\":\"2\"")
+        assert reattached.contains("\"id\":\"43\"")
+        assert reattached.contains("\"position_ms\":\"45000\"")
+        assert reattached.contains("\"serial\":\"3\"")
+        assert wire_close(fourth)
+        // The damaged file is refused on open.
+        assert open_checkpoint(10, db) == 0
+    }
+}
