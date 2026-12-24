@@ -13,11 +13,27 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
   final key = GlobalKey<_BloodShellState>();
   final closed = Completer<void>();
   final ready = Completer<void>();
+  final prevOnError = FlutterError.onError;
+  final flutterErrors = <FlutterErrorDetails>[];
+  FlutterError.onError = (details) {
+    flutterErrors.add(details);
+    debugPrint(
+      'Blood FlutterError: ${details.exceptionAsString()}\n'
+      'context=${details.context}',
+    );
+    prevOnError?.call(details);
+  };
   final owner = WireOwner(lib, 61, checkpoint: file.path);
+  final slot = ValueNotifier<Widget>(
+    BloodShell(owner, '61', key: key, ready: ready, closed: closed),
+  );
   try {
     runApp(
       VehicouleApp(
-        home: BloodShell(owner, '61', key: key, ready: ready, closed: closed),
+        home: ValueListenableBuilder<Widget>(
+          valueListenable: slot,
+          builder: (context, child, _) => child,
+        ),
       ),
     );
     await ready.future.timeout(const Duration(seconds: 10));
@@ -125,7 +141,7 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     );
     await Future<void>.delayed(Duration.zero);
     if (pending() != 1) throw StateError('Write did not reach native queue');
-    runApp(const SizedBox.shrink());
+    slot.value = const SizedBox.shrink();
     await closed.future.timeout(const Duration(seconds: 10));
     if (state.mounted || pending() != 1)
       throw StateError('Expected disposal during queued edit');
@@ -240,7 +256,14 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
     }
     if (file.readAsStringSync() != 'invalid checkpoint')
       throw StateError('Replaced damaged file');
+    if (flutterErrors.isNotEmpty) {
+      throw StateError(
+        'Unexpected FlutterError during acceptance: '
+        '${flutterErrors.first.exceptionAsString()}',
+      );
+    }
   } finally {
+    FlutterError.onError = prevOnError;
     gate(false);
     await owner.close();
     dir.deleteSync(recursive: true);
@@ -248,13 +271,9 @@ Future<void> runAcceptance(DynamicLibrary lib, String root) async {
   const summary =
       'PASS · audio, mediasession, queue skips, save.set, settings, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
   debugPrint(summary);
-  runApp(
-    const MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: Text(summary),
-        ),
-      ),
+  slot.value = const Scaffold(
+    body: Center(
+      child: Text(summary),
     ),
   );
 }
@@ -645,6 +664,10 @@ Future<void> runOsSkip(
     'OS skip verified: $priorTrack -> $expectedTrackId '
     'load $priorLoad -> ${state.loadId} title=$title',
   );
+  // Let PlaybackShell's 300ms AnimatedSwitcher (keyed on mediaId in the
+  // upstream shell) finish its outgoing transition before a duplicate
+  // occurrence of the same mediaId can re-enter the Stack.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
 }
 
 /// Exercises the real duplicate-occurrence queue chain through the OS media

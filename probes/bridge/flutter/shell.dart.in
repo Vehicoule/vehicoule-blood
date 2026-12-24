@@ -49,8 +49,8 @@ Future<void> main() async {
       checkpoint: checkpoint,
     );
     runApp(VehicouleApp(home: BloodShell(owner, session.toString())));
-  } catch (error) {
-    debugPrint('Blood startup failed: $error');
+  } catch (error, stack) {
+    debugPrint('Blood startup failed: $error\n$stack');
     runApp(
       const MaterialApp(
         home: Scaffold(
