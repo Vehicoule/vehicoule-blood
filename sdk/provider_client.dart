@@ -844,9 +844,13 @@ class ProviderHost {
     DynamicLibrary lib,
     String symbol,
   ) {
-    final pointer = lib.lookup<NativeFunction<_VcpInvokeNative>>(symbol);
-    if (pointer == nullptr) return null;
-    return pointer.asFunction<_VcpInvokeDart>();
+    try {
+      final pointer = lib.lookup<NativeFunction<_VcpInvokeNative>>(symbol);
+      if (pointer == nullptr) return null;
+      return pointer.asFunction<_VcpInvokeDart>();
+    } on ArgumentError {
+      return null;
+    }
   }
 
   /// Looks up the optional `vcp_last_error` symbol; null when the loaded
@@ -855,9 +859,13 @@ class ProviderHost {
     DynamicLibrary lib,
     String symbol,
   ) {
-    final pointer = lib.lookup<NativeFunction<_VcpLastErrorNative>>(symbol);
-    if (pointer == nullptr) return null;
-    return pointer.asFunction<_VcpLastErrorDart>();
+    try {
+      final pointer = lib.lookup<NativeFunction<_VcpLastErrorNative>>(symbol);
+      if (pointer == nullptr) return null;
+      return pointer.asFunction<_VcpLastErrorDart>();
+    } on ArgumentError {
+      return null;
+    }
   }
 
   /// Opens a provider host session from an already-loaded [DynamicLibrary].
