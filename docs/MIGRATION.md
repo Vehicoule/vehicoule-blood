@@ -1,6 +1,6 @@
 # What to carry forward from Vehicoule
 
-This review compares the Rust and Flutter checkout at `fdbb0820` with the Blood baseline at `1da3a38` and the playlist changes described below. It covers source and tests. The old application was not run for this review. Paths in the reference column are relative to the old checkout.
+This review compares the Rust and Flutter checkout at `fdbb0820` with the Blood baseline at `07b0e87` and the playlist changes described below. It covers source and tests. The old application was not run for this review. Paths in the reference column are relative to the old checkout.
 
 The music client is the reference for interaction and failure handling. Video and books still need their own end-to-end scenarios. The [roadmap](ROADMAP.md) tracks delivery.
 

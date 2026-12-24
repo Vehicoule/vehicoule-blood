@@ -11,7 +11,7 @@ cross-side output verification. Tooling lives in
 [tools/bench/queue/results-2026-12-24.json](../../tools/bench/queue/results-2026-12-24.json).
 
 Measured 2026-12-24 on Apple M5, macOS 27.3 (26C62), 16 GiB, arm64;
-`vehicoule-blood` @ `47c5ab7` (branch `core-first/foundation`, shared checkout
+`vehicoule-blood` @ `3a906c7` (branch `core-first/foundation`, shared checkout
 with concurrent tasks), `vehicoule` @ `2f991b8c`; Blood 0.0.22 (`#609f4152`),
 rustc/cargo 1.100.1. The host carried variable load from concurrent checkout
 tasks during the run (load average peaked near 9), so absolute numbers carry

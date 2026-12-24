@@ -1,6 +1,6 @@
 # Storage audit: durability, transactions, migrations, recovery, metadata, scalability
 
-Scope: Rust reference (`vehicoule` @ fdbb082), Blood baseline (`vehicoule-blood` @ aa716b5), plugin contract (`vehicoule-plugins` @ 5e7bdd4). Read-only inspection; no builds run. Paths are repo-relative.
+Scope: Rust reference (`vehicoule` @ fdbb082), Blood baseline (`vehicoule-blood` @ 7f1ceca), plugin contract (`vehicoule-plugins` @ 5e7bdd4). Read-only inspection; no builds run. Paths are repo-relative.
 
 ## Observed behavior matrix
 

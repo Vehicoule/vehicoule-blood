@@ -1,6 +1,6 @@
 # Runtime audit: Wasm execution, host integration, limits, cancellation, lifecycle, reuse
 
-Scope: code inspection only (no builds, no execution). Baselines per [inventory](../inventory.md): `vehicoule` fdbb082, `vehicoule-plugins` 5e7bdd4, `vehicoule-blood` aa716b5; paths are prefixed by checkout. The guest format stays Wasm per D28; runtime selection is open under D06 (`vehicoule-blood/docs/DECISIONS.md`). Target milestone: M5 "Run signed Wasm guests with host limits" (`vehicoule-blood/docs/ROADMAP.md`).
+Scope: code inspection only (no builds, no execution). Baselines per [inventory](../inventory.md): `vehicoule` fdbb082, `vehicoule-plugins` 5e7bdd4, `vehicoule-blood` 7f1ceca; paths are prefixed by checkout. The guest format stays Wasm per D28; runtime selection is open under D06 (`vehicoule-blood/docs/DECISIONS.md`). Target milestone: M5 "Run signed Wasm guests with host limits" (`vehicoule-blood/docs/ROADMAP.md`).
 
 ## Observed behavior
 

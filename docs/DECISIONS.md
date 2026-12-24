@@ -79,7 +79,7 @@ Book renderers and the [sync design](archive/PLAN.md#cross-device-sync) remain o
 
 ## Provider options
 
-The application core runs as native Blood. D28 retains Wasm for independently distributed providers. D06 concerns the engine that executes them. The original plan (commit `cd3b7de`, Providers section) also considered two alternatives for specific integrations.
+The application core runs as native Blood. D28 retains Wasm for independently distributed providers. D06 concerns the engine that executes them. The original plan (commit `1411b5e`, Providers section) also considered two alternatives for specific integrations.
 
 | Integration | When it fits | Trade-off |
 | --- | --- | --- |

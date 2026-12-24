@@ -1,6 +1,6 @@
 # Project status
 
-**M6 active (Wave 6 verified).** M5 passed real provider and platform media probes on macOS and Android 14. M4 passed the controlled favorite journey on macOS and the Android 14 emulator. M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (aa716b5). Use the [new milestones](ROADMAP.md#milestones).
+**M6 active (Wave 6 verified).** M5 passed real provider and platform media probes on macOS and Android 14. M4 passed the controlled favorite journey on macOS and the Android 14 emulator. M3 passed on Apple Silicon with 472 core and application tests, 31 storage scenarios and 17 [API v1 exchanges](core/api-v1.md) replayed between Dart and Blood. M2 passed the controlled headless scenarios on Apple Silicon (411 core and application tests). The M1 inventory and macOS Dart feasibility trial are complete. M0 was verified on Apple Silicon. The previous branch is preserved at tag `archive/pre-core-first` (7f1ceca). Use the [new milestones](ROADMAP.md#milestones).
 
 ## Flutter integration on 2026-12-24
 

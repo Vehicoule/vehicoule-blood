@@ -1,7 +1,7 @@
 # Audit: Settings, Provider Configuration, Account Boundaries, Per-Device State
 
 Scope: user preferences, provider configuration, account boundaries, per-device settings.
-Sources: `vehicoule` @ fdbb082 (Rust + Dart), `vehicoule-plugins` @ 5e7bdd4, `vehicoule-blood` @ aa716b5.
+Sources: `vehicoule` @ fdbb082 (Rust + Dart), `vehicoule-plugins` @ 5e7bdd4, `vehicoule-blood` @ 7f1ceca.
 Paths are repo-relative per checkout. Wasm guest format retained per D28.
 
 ## Observed behavior matrix

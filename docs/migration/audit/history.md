@@ -2,7 +2,7 @@
 
 Scope: listening/watching/reading history, progress retention, privacy, deletion.
 Sources: `vehicoule` @ fdbb0820 (Rust core, FFI, Flutter), `vehicoule-plugins` @ 5e7bdd4
-(contract, guests), `vehicoule-blood` @ 6490219 (Blood core/app/storage). Paths are
+(contract, guests), `vehicoule-blood` @ a56abb7 (Blood core/app/storage). Paths are
 repo-relative to each checkout. Read-only inspection; nothing was executed.
 
 ## Observed behavior

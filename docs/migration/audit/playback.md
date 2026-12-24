@@ -1,6 +1,6 @@
 # Playback audit: transport, cancellation, stale callbacks, seeking, audio focus, background
 
-Scope: Rust reference `vehicoule` @ fdbb082 (paths relative to it), plugin repo `vehicoule-plugins` @ 5e7bdd4, Blood `vehicoule-blood` @ 6490219 (paths relative to it). Read-only source and test inspection; nothing was executed. Wasm guest format (Contract v1.1, `vehicoule_invoke` JSON envelopes) is retained unchanged; guests never own transport (`contract/CONTRACT.md` §3, §5).
+Scope: Rust reference `vehicoule` @ fdbb082 (paths relative to it), plugin repo `vehicoule-plugins` @ 5e7bdd4, Blood `vehicoule-blood` @ a56abb7 (paths relative to it). Read-only source and test inspection; nothing was executed. Wasm guest format (Contract v1.1, `vehicoule_invoke` JSON envelopes) is retained unchanged; guests never own transport (`contract/CONTRACT.md` §3, §5).
 
 ## Observed behavior matrix (code inspection unless a test is cited)
 

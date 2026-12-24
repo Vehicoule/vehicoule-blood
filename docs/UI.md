@@ -6,7 +6,7 @@ Make playback or reading the primary action. Show the source and make saving and
 
 ## Art direction under review
 
-The compact Library at `1169c19` was rejected in visual review. Keep it as a rendering and input probe. Its layout, spacing and styling are not a design baseline for other screens.
+The compact Library at `ba3b7be` was rejected in visual review. Keep it as a rendering and input probe. Its layout, spacing and styling are not a design baseline for other screens.
 
 Use Material 3 Expressive for controls and implement them in Blood. Start with one compact Music layout in Zinc and Graphite. Use the [control references](CONTROLS.md) and Material 3 Design Kit pages **App bars**, **Buttons**, **Lists** and **Navigation** to check geometry, typography and states. FigCraft can read the supplied file. Some vector strokes, variable bindings and prototype actions were lost on import. Check those details against the original before implementing them.
 

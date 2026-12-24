@@ -1,6 +1,6 @@
 # Catalog audit: plugin distribution, update, rollback, installed state
 
-Scope: plugin distribution, signed-catalog update/rollback, installed version state and conformance fixtures. Baselines per [inventory](../inventory.md): `vehicoule` fdbb0820, `vehicoule-plugins` 5e7bdd4, `vehicoule-blood` aa716b5. Method: source and test inspection only; nothing was executed. Paths are prefixed by checkout. The Wasm guest format and pinned contract are retained per [D28](../DECISIONS.md); no correction below replaces them.
+Scope: plugin distribution, signed-catalog update/rollback, installed version state and conformance fixtures. Baselines per [inventory](../inventory.md): `vehicoule` fdbb0820, `vehicoule-plugins` 5e7bdd4, `vehicoule-blood` 7f1ceca. Method: source and test inspection only; nothing was executed. Paths are prefixed by checkout. The Wasm guest format and pinned contract are retained per [D28](../DECISIONS.md); no correction below replaces them.
 
 ## Observed behavior
 

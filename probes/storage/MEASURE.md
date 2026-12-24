@@ -22,7 +22,7 @@ The script can also be invoked by absolute path from another directory. It requi
 
 ## Observations
 
-Five release runs per schema on an Apple M5, macOS 27.3 arm64, 16 GiB RAM, Blood 0.0.19, Node 24.22.3. The v3 measurement used the storage code at 046ba58. The v4 run added the mutation case. Wall time includes process startup and the timing wrapper. The coarse system timer sometimes returned zero for a full reopen. Use the high-resolution wall measurements below.
+Five release runs per schema on an Apple M5, macOS 27.3 arm64, 16 GiB RAM, Blood 0.0.19, Node 24.22.3. The v3 measurement used the storage code at f0789cf. The v4 run added the mutation case. Wall time includes process startup and the timing wrapper. The coarse system timer sometimes returned zero for a full reopen. Use the high-resolution wall measurements below.
 
 | Schema | Operation | Median wall ms | Wall range ms | Maximum RSS bytes | File bytes |
 | --- | --- | ---: | ---: | ---: | ---: |

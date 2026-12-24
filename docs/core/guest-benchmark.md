@@ -10,7 +10,7 @@ record guest size separately"). Tooling lives in
 `sh tools/bench/guests/run.sh`.
 
 Measured 2026-12-24 on Apple M5, macOS 27.3, 16 GiB, 10 CPUs;
-`vehicoule-blood` @ `6ff34bd`, `vehicoule-plugins` @ pinned `5e7bdd4`,
+`vehicoule-blood` @ `9c253c8`, `vehicoule-plugins` @ pinned `5e7bdd4`,
 `vehicoule-plugins-blood` @ `88b8dc5`. Observations from one host, not
 production targets.
 

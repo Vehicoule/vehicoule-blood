@@ -1,6 +1,6 @@
 # Audit: Wasm plugin contract 1.0/1.1 wire negotiation and capability gaps
 
-Scope: wire negotiation, capability coverage for video/books, and compatible changes for the Blood client. Evidence from `vehicoule-plugins@5e7bdd4`, `vehicoule@fdbb082`, `vehicoule-blood@aa716b5`. Paths are repo-relative; `VP` = `../vehicoule-plugins`, `V` = `../vehicoule`, `VB` = `../vehicoule-blood`.
+Scope: wire negotiation, capability coverage for video/books, and compatible changes for the Blood client. Evidence from `vehicoule-plugins@5e7bdd4`, `vehicoule@fdbb082`, `vehicoule-blood@7f1ceca`. Paths are repo-relative; `VP` = `../vehicoule-plugins`, `V` = `../vehicoule`, `VB` = `../vehicoule-blood`.
 
 ## Observed behavior matrix
 

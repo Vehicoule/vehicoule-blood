@@ -1,6 +1,6 @@
 # Lyrics audit — matching, timed lines, provider fallback, language, offsets
 
-Scope: M1 trace of the lyrics journey (ROADMAP.md M2 "source fallback", M5 "signed Wasm guests"). Checkouts per migration/inventory.md: `V` = vehicoule @ fdbb082 (Rust/Dart reference), `VP` = vehicoule-plugins @ 5e7bdd4 (contract, guests), `VB` = vehicoule-blood @ aa716b5 (target). Paths are repo-relative with these prefixes. Wasm guest format is retained (VB/docs/DECISIONS.md D28); corrections stay additive within contract major 1 (VP/contract/CONTRACT.md §1).
+Scope: M1 trace of the lyrics journey (ROADMAP.md M2 "source fallback", M5 "signed Wasm guests"). Checkouts per migration/inventory.md: `V` = vehicoule @ fdbb082 (Rust/Dart reference), `VP` = vehicoule-plugins @ 5e7bdd4 (contract, guests), `VB` = vehicoule-blood @ 7f1ceca (target). Paths are repo-relative with these prefixes. Wasm guest format is retained (VB/docs/DECISIONS.md D28); corrections stay additive within contract major 1 (VP/contract/CONTRACT.md §1).
 
 ## Observed behavior matrix
 

@@ -4,7 +4,7 @@ Run `sh probes/providers/measure.sh` from the repository root on macOS. The scri
 
 ## Release observations
 
-Apple M5, macOS 27.3, 16 GiB, adapter at 22e7850. The release dylib was 8,064,528 bytes including public trust materials, two signed guests and recorded responses. An initial ABI self-test checked invalid arguments, short buffers and unrecorded commands. Its first dlopen took 217.221 ms. The next 24 processes used the warmed file cache.
+Apple M5, macOS 27.3, 16 GiB, adapter at 09ae810. The release dylib was 8,064,528 bytes including public trust materials, two signed guests and recorded responses. An initial ABI self-test checked invalid arguments, short buffers and unrecorded commands. Its first dlopen took 217.221 ms. The next 24 processes used the warmed file cache.
 
 | Operation | Single call in a fresh process (ms) | First of five (ms) | Subsequent calls (ms) | Peak RSS across five-call runs (bytes) |
 | --- | ---: | ---: | ---: | ---: |

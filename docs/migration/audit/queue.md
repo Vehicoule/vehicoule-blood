@@ -1,6 +1,6 @@
 # Queue, shuffle, repeat and session identity audit
 
-Baselines: `vehicoule/` @ fdbb082 (Rust + Dart reference), `vehicoule-blood/` @ 6490219 (target), `vehicoule-plugins/` @ 5e7bdd4 (contract). Paths are repo-relative, prefixed by checkout. Evidence is source and test inspection only; nothing was executed. The Dart client is a thin Pigeon bridge (`vehicoule/apps/flutter/pigeons/playback.dart`: `QueueEntry.entryId`, `Player.loadId`, `QueueCommand`) over the Rust core, so queue semantics are audited in Rust and Blood.
+Baselines: `vehicoule/` @ fdbb082 (Rust + Dart reference), `vehicoule-blood/` @ a56abb7 (target), `vehicoule-plugins/` @ 5e7bdd4 (contract). Paths are repo-relative, prefixed by checkout. Evidence is source and test inspection only; nothing was executed. The Dart client is a thin Pigeon bridge (`vehicoule/apps/flutter/pigeons/playback.dart`: `QueueEntry.entryId`, `Player.loadId`, `QueueCommand`) over the Rust core, so queue semantics are audited in Rust and Blood.
 
 ## Observed behavior
 

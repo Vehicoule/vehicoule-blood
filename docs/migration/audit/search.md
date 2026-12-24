@@ -1,6 +1,6 @@
 # Search audit — federation, paging, dedup, stale results, partial failures
 
-Scope: M1 trace of the search journey (ROADMAP.md M2 exit: "search … with deterministic adapters"). Checkouts per migration/inventory.md: `vehicoule` @ fdbb082 (Rust/Dart reference), `vehicoule-plugins` @ 5e7bdd4 (contract, guests), `vehicoule-blood` @ aa716b5 (target). Paths are prefixed by checkout. Wasm guest format is retained (vehicoule-blood/docs/DECISIONS.md D28); corrections must stay additive within contract major 1.
+Scope: M1 trace of the search journey (ROADMAP.md M2 exit: "search … with deterministic adapters"). Checkouts per migration/inventory.md: `vehicoule` @ fdbb082 (Rust/Dart reference), `vehicoule-plugins` @ 5e7bdd4 (contract, guests), `vehicoule-blood` @ 7f1ceca (target). Paths are prefixed by checkout. Wasm guest format is retained (vehicoule-blood/docs/DECISIONS.md D28); corrections must stay additive within contract major 1.
 
 ## Observed behavior matrix
 

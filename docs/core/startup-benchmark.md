@@ -71,7 +71,7 @@ The orchestrator (`tools/bench/startup/run.sh`):
 ## Results
 
 Measured on 2026-12-24 on an Apple M5, macOS 27.3 (26C62) arm64, 16 GiB RAM,
-10 logical CPUs, Dart 3.14.2, Blood 0.0.22 (#609f4152), commit `c83656e`.
+10 logical CPUs, Dart 3.14.2, Blood 0.0.22 (#609f4152), commit `04cfbe3`.
 Ten iterations per scenario, `--queue-size 50` (53 restored queue entries).
 The machine was shared with other concurrent tasks; wall-time variance reflects
 that load.

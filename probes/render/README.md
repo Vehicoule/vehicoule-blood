@@ -43,7 +43,7 @@ On Android 14, inspect the three buttons, title, chapter and subtitle in the acc
 
 ## Upstream trial
 
-Tested Vehicoule `8313f64` against [Blood f3deca8c](https://github.com/anomalyco/blood/tree/f3deca8c604d8f4a3f60a7b20d682126fbcb5818) on Apple Silicon. Keep the 0.0.19 release pin. The candidate improves wrapping but still needs both Android bridges.
+Tested Vehicoule `0129a61` against [Blood f3deca8c](https://github.com/anomalyco/blood/tree/f3deca8c604d8f4a3f60a7b20d682126fbcb5818) on Apple Silicon. Keep the 0.0.19 release pin. The candidate improves wrapping but still needs both Android bridges.
 
 - **Text.** In the candidate only, removing `wrap_chapter` and its call let the existing `text_box` draw the entire passage. The Android 14 emulator showed three lines in French at normal size and four at the larger setting. The accessibility tree exposed one paragraph. Enlarged English text also fit. Retest system font scaling on hardware.
 - **Rendering.** The stock [Vulkan host](https://github.com/anomalyco/blood/blob/f3deca8c604d8f4a3f60a7b20d682126fbcb5818/pkg/ui/android/host/vulkan_android.c#L1253) still skips images and icons. Both media areas were empty. With the optional pass, MediaCodec verified all nine frames and the subtitle changed. The [accessibility callback](https://github.com/anomalyco/blood/blob/f3deca8c604d8f4a3f60a7b20d682126fbcb5818/pkg/ui/android/host/native_activity.c#L1344) still discards updates. The optional bridge exposed all three controls.

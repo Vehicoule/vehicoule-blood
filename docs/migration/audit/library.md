@@ -1,6 +1,6 @@
 # Audit: saved library, favorites, playlist edit semantics
 
-> Baseline aa716b5. D30 now defines unsave and the application implements it.
+> Baseline 7f1ceca. D30 now defines unsave and the application implements it.
 
 Scope: saved items, favorites, playlist create/rename/append/move/remove/delete, duplicates, batch atomicity, deletion. Sources read (not executed): this checkout (`core/library.blood`, `core/library_snapshot.blood`, `core/library_tests.blood`, `core/playlist_tests.blood`, `core/playlist_order_tests.blood`, `core/library_snapshot_tests.blood`, `app/application.blood`, `app/playlists.blood`, `app/save_tests.blood`, `app/playlists_tests.blood`, `storage/checkpoint.blood`); reference `../vehicoule` at `fdbb0820` (`crates/vehicoule-core/src/db.rs`, `apps/flutter/lib/music/playlist_editor.dart`, `playlist_flow.dart`, `music_library.dart`); `../vehicoule-plugins` at `5e7bdd4` (`contract/schemas/catalog.schema.json`). Paths below are relative to each checkout root; `db.rs` means `../vehicoule/crates/vehicoule-core/src/db.rs`.
 
