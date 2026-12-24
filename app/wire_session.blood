@@ -7,10 +7,15 @@ pub struct WireSession {
     priv last: Option<u64>
     priv seq: u64
     priv next_playlist_id: u64
+    // Session-local MRU search history (Wave-4). Deliberately not snapshotted:
+    // WireSession has no encode/decode format today and the bridge checkpoint
+    // persists only the Application model, so no existing snapshot bytes change.
+    // Hosts that want it durable persist the search_history_list reply.
+    priv search_history: vehicoule.SearchHistory
 }
 
 pub fn WireSession.new(move model: Application) -> WireSession {
-    WireSession { model: move model, ready: false, last: .None, seq: 0, next_playlist_id: 1 }
+    WireSession { model: move model, ready: false, last: .None, seq: 0, next_playlist_id: 1, search_history: vehicoule.SearchHistory.new() }
 }
 
 priv fn command_id(data: str) -> u64 fails { std.json.Bad, WireDecodeError } {
@@ -48,6 +53,12 @@ priv fn wire_page_refusal(refusal: PageRefusal) -> ReplyRefusal {
 /// Return the reply first, followed by any immediate change notification.
 pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
     let s = w.model.sessions.session_id()
+    // Wave-4 extension ops (app/wire_extensions.blood) route through their own
+    // strict decoder; every other command keeps the core decode path unchanged.
+    let ext_op = wire_ext_op_name(data)
+    if ext_op is .Some(_) {
+        return w.dispatch_extension(data, s)
+    }
     let cmd = WireCommand.decode(data) catch { e => {
         let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
             let parsed: Option<u64> = try command_id(data)
@@ -620,6 +631,113 @@ priv fn WireSession.dispatch_settings_set(mut w: WireSession, id: u64, s: u64, a
         wire_settings_changed(id, s, w.model.settings_view()),
         wire_settings_event(s, w.seq, w.model.settings_view())
     ]
+}
+
+/// Route one Wave-4 extension command (search history, Explore classification,
+/// local search) through the same envelope checks as core ops: strict decode,
+/// session match, request-id dedupe, ready gate, and attached client. Extension
+/// ops are decoded by app/wire_extensions.blood so the core WireCommand decoder
+/// and all existing commands keep their exact byte-level behavior.
+priv fn WireSession.dispatch_extension(mut w: WireSession, data: str, s: u64) -> Vec<str> {
+    let cmd = wire_ext_decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    if cmd.op is .SearchHistoryRecord(args) { return w.dispatch_search_history_record(id, s, args) }
+    if cmd.op is .SearchHistoryRemove(args) { return w.dispatch_search_history_remove(id, s, args) }
+    if cmd.op is .SearchHistoryClear { return w.dispatch_search_history_clear(id, s) }
+    if cmd.op is .SearchHistoryList { return w.dispatch_search_history_list(id, s) }
+    if cmd.op is .ClassifyExploreShelf(args) { return w.dispatch_classify_explore_shelf(id, s, args) }
+    if cmd.op is .ClassifyExploreButton(args) { return w.dispatch_classify_explore_button(id, s, args) }
+    if cmd.op is .SearchLocal(args) { return w.dispatch_search_local(id, s, args) }
+    [wire_protocol_error(.Some(id), s, .UnknownOp, .None)]
+}
+
+/// Record one query in the session-local search history. Blank or overlong
+/// queries are refused as invalid_name; an ignored record is a no-op.
+priv fn WireSession.dispatch_search_history_record(mut w: WireSession, id: u64, s: u64, args: WireExtQuery) -> Vec<str> {
+    let trimmed = args.query.trim()
+    if trimmed.is_empty() || trimmed.len() > vehicoule.MAX_SEARCH_QUERY_BYTES {
+        return [wire_refused(id, s, .InvalidName)]
+    }
+    if !w.search_history.record(trimmed) { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_recorded", .Some(trimmed.clone())),
+        wire_ext_history_event(s, w.seq, "search_history_recorded", .Some(trimmed))
+    ]
+}
+
+/// Remove every entry matching the query case-insensitively. A blank query is
+/// refused as invalid_name; a query with no match is a no-op.
+priv fn WireSession.dispatch_search_history_remove(mut w: WireSession, id: u64, s: u64, args: WireExtQuery) -> Vec<str> {
+    let trimmed = args.query.trim()
+    if trimmed.is_empty() { return [wire_refused(id, s, .InvalidName)] }
+    if !w.search_history.remove(trimmed) { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_removed", .Some(trimmed.clone())),
+        wire_ext_history_event(s, w.seq, "search_history_removed", .Some(trimmed))
+    ]
+}
+
+/// Drop every retained query. Clearing an already-empty history is a no-op.
+priv fn WireSession.dispatch_search_history_clear(mut w: WireSession, id: u64, s: u64) -> Vec<str> {
+    if !w.search_history.clear() { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_cleared", .None),
+        wire_ext_history_event(s, w.seq, "search_history_cleared", .None)
+    ]
+}
+
+/// List the session-local search history, most recent first. Read-only: no
+/// event and no seq consumed.
+priv fn WireSession.dispatch_search_history_list(w: WireSession, id: u64, s: u64) -> Vec<str> {
+    let queries: Vec<str> = Vec.new()
+    let entries = w.search_history.entries()
+    for entry in entries.view_of() {
+        queries.push(entry.query.clone())
+    }
+    [wire_ext_history_list(id, s, queries.view_of())]
+}
+
+/// Classify one Explore shelf title into mood, genre, or other. Pure read.
+priv fn WireSession.dispatch_classify_explore_shelf(w: WireSession, id: u64, s: u64, args: WireExtShelfTitle) -> Vec<str> {
+    let _ = w
+    [wire_ext_classified(id, s, classify_shelf_title(args.title))]
+}
+
+/// Classify one Explore navigation button from its label and browse_id. Pure read.
+priv fn WireSession.dispatch_classify_explore_button(w: WireSession, id: u64, s: u64, args: WireExtNavButton) -> Vec<str> {
+    let _ = w
+    [wire_ext_classified(id, s, classify_nav_button(args.label, args.color, args.browse_id, args.params))]
+}
+
+/// Run the scored typo-tolerant local search over host-supplied items. Pure read.
+priv fn WireSession.dispatch_search_local(w: WireSession, id: u64, s: u64, args: WireExtLocalSearch) -> Vec<str> {
+    let _ = w
+    let hits = search_local(args.query, args.kind, args.items.view_of())
+    [wire_ext_search_hits(id, s, hits.view_of())]
 }
 
 pub fn WireSession.confirm(mut w: WireSession, token: Seek, actual_ms: u64) -> Option<str> {

@@ -1,0 +1,442 @@
+namespace app
+
+// Wave-4 wire extensions: session search history, Explore categorization, and
+// local fuzzy search. These ops live in their own decode/encode path so the
+// core protocol files (app/wire_command.blood, app/wire_reply.blood) stay
+// byte-for-byte untouched: the session hook in app/wire_session.blood routes
+// extension ops here and lets every existing command keep its exact behavior.
+//
+// Envelope (identical to core API v1 commands; all u64s are canonical decimal
+// strings, optional fields may be omitted or explicit null):
+//   {"v":1,"kind":"command","id":"<u64>","session":"<u64>",
+//    "client":{"session":"<u64>","generation":"<u64>"},"op":"<op>","args":{...}}
+//
+// Ops: search_history_record, search_history_remove, search_history_clear,
+// search_history_list, classify_explore_shelf, classify_explore_button,
+// search_local.
+
+/// Maximum hits returned by one search_local reply, mirroring MAX_BROWSE_PAGE
+/// so a broad query over a large host-supplied item list stays bounded.
+pub const MAX_WIRE_SEARCH_HITS: u64 = 128
+
+// --- Command arguments ---
+
+/// The query carried by search_history_record and search_history_remove.
+@derive(Eq)
+pub struct WireExtQuery {
+    pub query: str
+}
+
+/// The shelf title carried by classify_explore_shelf.
+@derive(Eq)
+pub struct WireExtShelfTitle {
+    pub title: str
+}
+
+/// The navigation button carried by classify_explore_button. color and params
+/// are renderer metadata: accepted and validated, then passed through to the
+/// classifier, which ignores them for classification.
+@derive(Eq)
+pub struct WireExtNavButton {
+    pub label: str
+    pub color: Option<u64>
+    pub browse_id: str
+    pub params: Option<str>
+}
+
+/// The local fuzzy search carried by search_local. Items decode straight into
+/// domain LocalSearchItem values and the kind filter into LocalSearchKind.
+@derive(Eq)
+pub struct WireExtLocalSearch {
+    pub query: str
+    pub kind: LocalSearchKind
+    pub items: Vec<LocalSearchItem>
+}
+
+/// A decoded Wave-4 extension operation and its typed arguments.
+@derive(Eq)
+pub enum WireExtOp {
+    SearchHistoryRecord { args: WireExtQuery }
+    SearchHistoryRemove { args: WireExtQuery }
+    SearchHistoryClear
+    SearchHistoryList
+    ClassifyExploreShelf { args: WireExtShelfTitle }
+    ClassifyExploreButton { args: WireExtNavButton }
+    SearchLocal { args: WireExtLocalSearch }
+}
+
+/// A strictly decoded Wave-4 extension command. The version is always 1.
+@derive(Eq)
+pub struct WireExtCommand {
+    pub v: u64
+    pub id: u64
+    pub session: u64
+    pub client: Option<WireClient>
+    pub op: WireExtOp
+}
+
+// --- Op detection (lenient) ---
+
+priv fn wire_ext_known_op(op: str) -> bool {
+    match op {
+        "search_history_record" => true
+        "search_history_remove" => true
+        "search_history_clear" => true
+        "search_history_list" => true
+        "classify_explore_shelf" => true
+        "classify_explore_button" => true
+        "search_local" => true
+        _ => false
+    }
+}
+
+priv fn wire_ext_op_name_or_fail(data: str) -> Option<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(data))
+    let next = cursor.next_doc()?
+    let .Some(root) = next else { return .None }
+    let field = root.get_field("op")?
+    let .Some(op_cursor) = field else { return .None }
+    let name = op_cursor.as_str()?
+    if wire_ext_known_op(name) { .Some(name) } else { .None }
+}
+
+/// Leniently return the extension op name when `data` carries one, so the
+/// session can route it here. Anything unparseable, oversized, or
+/// non-extension returns None and falls through to the core decoder untouched.
+pub fn wire_ext_op_name(data: str) -> Option<str> {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { return .None }
+    wire_ext_op_name_or_fail(data) ?? .None
+}
+
+// --- Strict decoding (mirrors app/wire_command.blood) ---
+
+priv fn wire_ext_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad, WireDecodeError } {
+    let value = c.get_field(key)?
+    let .Some(v) = value else { return .None }
+    if v.kind()? == .Null { return .None }
+    .Some(wire_u64(v)?)
+}
+
+priv fn wire_ext_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let value = c.get_field(key)?
+    let .Some(v) = value else { return .None }
+    if v.kind()? == .Null { return .None }
+    .Some(wire_string(v)?)
+}
+
+priv fn wire_ext_str_or_empty(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let value = c.get_field(key)?
+    let .Some(v) = value else { return "" }
+    if v.kind()? == .Null { return "" }
+    wire_string(v)?
+}
+
+priv fn wire_ext_decode_query(c: std.json.Cursor) -> WireExtQuery fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["query"])?
+    WireExtQuery { query: wire_string(wire_required(c, "query")?)? }
+}
+
+priv fn wire_ext_decode_shelf_title(c: std.json.Cursor) -> WireExtShelfTitle fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["title"])?
+    WireExtShelfTitle { title: wire_string(wire_required(c, "title")?)? }
+}
+
+priv fn wire_ext_decode_nav_button(c: std.json.Cursor) -> WireExtNavButton fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["label", "color", "browse_id", "params"])?
+    WireExtNavButton {
+        label: wire_string(wire_required(c, "label")?)?,
+        color: wire_ext_opt_u64(c, "color")?,
+        browse_id: wire_string(wire_required(c, "browse_id")?)?,
+        params: wire_ext_opt_str(c, "params")?
+    }
+}
+
+priv fn wire_ext_decode_item_kind(c: std.json.Cursor) -> LocalItemKind fails { std.json.Bad, WireDecodeError } {
+    let kind = wire_string(c)?
+    match kind {
+        "track" => .Track
+        "album" => .Album
+        "artist" => .Artist
+        "playlist" => .Playlist
+        _ => fail WireDecodeError.Malformed
+    }
+}
+
+priv fn wire_ext_decode_search_kind(c: std.json.Cursor) -> LocalSearchKind fails { std.json.Bad, WireDecodeError } {
+    let kind = wire_string(c)?
+    match kind {
+        "all" => .All
+        "tracks" => .Tracks
+        "albums" => .Albums
+        "artists" => .Artists
+        "playlists" => .Playlists
+        _ => fail WireDecodeError.Malformed
+    }
+}
+
+priv fn wire_ext_decode_local_item(c: std.json.Cursor) -> LocalSearchItem fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["kind", "id", "title", "subtitle", "album"])?
+    LocalSearchItem {
+        kind: wire_ext_decode_item_kind(wire_required(c, "kind")?)?,
+        id: wire_u64(wire_required(c, "id")?)?,
+        title: wire_string(wire_required(c, "title")?)?,
+        subtitle: wire_ext_str_or_empty(c, "subtitle")?,
+        album: wire_ext_str_or_empty(c, "album")?
+    }
+}
+
+priv fn wire_ext_decode_local_items(c: std.json.Cursor) -> Vec<LocalSearchItem> fails { std.json.Bad, WireDecodeError } {
+    if c.kind()? != .Array { fail WireDecodeError.Malformed }
+    let items: Vec<LocalSearchItem> = Vec.new()
+    let work = c
+    loop {
+        let next = work.next_elem()?
+        let .Some(elem) = next else { break }
+        items.push(wire_ext_decode_local_item(elem)?)
+    }
+    items
+}
+
+priv fn wire_ext_decode_local_search(c: std.json.Cursor) -> WireExtLocalSearch fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["query", "kind", "items"])?
+    WireExtLocalSearch {
+        query: wire_string(wire_required(c, "query")?)?,
+        kind: wire_ext_decode_search_kind(wire_required(c, "kind")?)?,
+        items: wire_ext_decode_local_items(wire_required(c, "items")?)?
+    }
+}
+
+priv fn wire_ext_decode_cursor(c: std.json.Cursor) -> WireExtCommand fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["v", "kind", "id", "session", "client", "op", "args"])?
+    let version = wire_version(wire_required(c, "v")?)?
+    let kind = wire_string(wire_required(c, "kind")?)?
+    if kind != "command" { fail WireDecodeError.Malformed }
+    let id = wire_u64(wire_required(c, "id")?)?
+    let session = wire_u64(wire_required(c, "session")?)?
+    let op = wire_string(wire_required(c, "op")?)?
+    let args = wire_required(c, "args")?
+    if !wire_ext_known_op(op) { fail WireDecodeError.UnknownOp }
+    let client_cursor = c.get_field("client")?
+    let .Some(client_value) = client_cursor else { fail WireDecodeError.Malformed }
+    let client = wire_client(client_value)?
+
+    let operation: WireExtOp = match op {
+        "search_history_record" => .SearchHistoryRecord { args: wire_ext_decode_query(args)? },
+        "search_history_remove" => .SearchHistoryRemove { args: wire_ext_decode_query(args)? },
+        "search_history_clear" => {
+            wire_empty_object(args)?
+            .SearchHistoryClear
+        }
+        "search_history_list" => {
+            wire_empty_object(args)?
+            .SearchHistoryList
+        }
+        "classify_explore_shelf" => .ClassifyExploreShelf { args: wire_ext_decode_shelf_title(args)? },
+        "classify_explore_button" => .ClassifyExploreButton { args: wire_ext_decode_nav_button(args)? },
+        "search_local" => .SearchLocal { args: wire_ext_decode_local_search(args)? },
+        _ => fail WireDecodeError.UnknownOp
+    }
+    WireExtCommand { v: version, id, session, client: .Some(client), op: move operation }
+}
+
+/// Decode one complete strict Wave-4 extension command without I/O or mutation.
+pub fn wire_ext_decode(data: str) -> WireExtCommand fails { WireDecodeError } {
+    if data.len() > MAX_WIRE_COMMAND_BYTES { fail WireDecodeError.TooLarge }
+    let bytes = std.bytes.of_str(data)
+    let cursor = std.json.Cursor.new(bytes)
+    try {
+        let next = cursor.next_doc()?
+        let .Some(root) = next else { fail WireDecodeError.Malformed }
+        let command = wire_ext_decode_cursor(root)?
+        if !cursor.at_end() { fail WireDecodeError.Malformed }
+        command
+    } catch {
+        std.json.Bad { .. } => fail WireDecodeError.Malformed
+        _ => ?
+    }
+}
+
+// --- Reply encoding (mirrors app/wire_reply.blood) ---
+
+@derive(std.Json)
+priv struct WireExtHistoryChange {
+    kind: str
+    @std.Json(omit_empty)
+    query: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireExtHistoryResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: WireExtHistoryChange
+}
+
+@derive(std.Json)
+priv struct WireExtHistoryEvent {
+    v: u64
+    kind: str
+    session: str
+    seq: str
+    change: WireExtHistoryChange
+}
+
+/// Encode a search history mutation result (record/remove/clear). Mutations of
+/// the session-local history emit a result plus an event, like core mutations.
+pub fn wire_ext_history_changed(id: u64, session: u64, kind: str, query: Option<str>) -> str {
+    std.json.encode(WireExtHistoryResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: WireExtHistoryChange { kind: kind.clone(), query: query.clone() }
+    })
+}
+
+/// Encode the search history mutation event carrying the monotonic seq.
+pub fn wire_ext_history_event(session: u64, seq: u64, kind: str, query: Option<str>) -> str {
+    std.json.encode(WireExtHistoryEvent {
+        v: 1,
+        kind: "event",
+        session: reply_u64(session),
+        seq: reply_u64(seq),
+        change: WireExtHistoryChange { kind: kind.clone(), query: query.clone() }
+    })
+}
+
+@derive(std.Json)
+priv struct WireExtHistoryValue {
+    queries: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WireExtHistoryListResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: WireExtHistoryValue
+}
+
+/// Encode a search_history_list reply: the MRU-first query list. Read-only:
+/// null change, no event, no seq consumed.
+pub fn wire_ext_history_list(id: u64, session: u64, queries: [str]) -> str {
+    let items: Vec<str> = Vec.new()
+    for q in queries {
+        items.push(q.clone())
+    }
+    std.json.encode(WireExtHistoryListResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: .None,
+        value: WireExtHistoryValue { queries: move items }
+    })
+}
+
+@derive(std.Json)
+priv struct WireExtClassifyResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ShelfClassificationWire
+}
+
+/// Encode a classify_explore_shelf / classify_explore_button reply carrying the
+/// ShelfClassificationWire projection. Read-only: null change, no event.
+pub fn wire_ext_classified(id: u64, session: u64, classification: ShelfClassification) -> str {
+    std.json.encode(WireExtClassifyResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: .None,
+        value: classification.to_wire()
+    })
+}
+
+@derive(std.Json)
+priv struct WireExtHitRow {
+    kind: str
+    id: str
+    title: str
+    subtitle: str
+    album: str
+    score: str
+    match_kind: str
+}
+
+@derive(std.Json)
+priv struct WireExtHitsValue {
+    hits: Vec<WireExtHitRow>
+}
+
+@derive(std.Json)
+priv struct WireExtSearchResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: WireExtHitsValue
+}
+
+priv fn wire_ext_item_kind_str(kind: LocalItemKind) -> str {
+    match kind {
+        .Track => "track"
+        .Album => "album"
+        .Artist => "artist"
+        .Playlist => "playlist"
+    }
+}
+
+priv fn wire_ext_match_kind_str(kind: LocalMatchKind) -> str {
+    match kind {
+        .Exact => "exact"
+        .Prefix => "prefix"
+        .WordBoundary => "word_boundary"
+        .Substring => "substring"
+        .Subsequence => "subsequence"
+        .Typo => "typo"
+    }
+}
+
+/// Encode a search_local reply: scored ranked hits, best first, capped at
+/// MAX_WIRE_SEARCH_HITS. Read-only: null change, no event, no seq consumed.
+pub fn wire_ext_search_hits(id: u64, session: u64, hits: [LocalSearchHit]) -> str {
+    let rows: Vec<WireExtHitRow> = Vec.new()
+    for hit in hits {
+        if rows.len() >= MAX_WIRE_SEARCH_HITS { break }
+        rows.push(WireExtHitRow {
+            kind: wire_ext_item_kind_str(hit.item.kind),
+            id: reply_u64(hit.item.id),
+            title: hit.item.title.clone(),
+            subtitle: hit.item.subtitle.clone(),
+            album: hit.item.album.clone(),
+            score: reply_u64(hit.score),
+            match_kind: wire_ext_match_kind_str(hit.match_kind)
+        })
+    }
+    std.json.encode(WireExtSearchResult {
+        v: 1,
+        kind: "result",
+        id: reply_u64(id),
+        session: reply_u64(session),
+        status: "applied",
+        change: .None,
+        value: WireExtHitsValue { hits: move rows }
+    })
+}

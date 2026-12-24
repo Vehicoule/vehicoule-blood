@@ -1,0 +1,433 @@
+namespace app
+
+// Tests for the Wave-4 wire extensions in wire_extensions.blood, wired through
+// WireSession.dispatch in wire_session.blood: search history round-trips,
+// Explore shelf/button classification (EN + FR), and scored typo-tolerant local
+// search, plus envelope checks proving core ops keep their exact behavior.
+
+// --- Test helpers (session id 6, client generation 1, like wire_session_tests) ---
+
+priv fn ext_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn ext_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn ext_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn ext_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(ext_hello(1))
+    let _ = w.dispatch(ext_attach(2))
+    w
+}
+
+/// Host-supplied local items; several omit optional subtitle/album fields.
+priv fn ext_items() -> str {
+    "[{\"kind\":\"track\",\"id\":\"1\",\"title\":\"Hey Jude\",\"subtitle\":\"The Beatles\",\"album\":\"Past Masters\"},{\"kind\":\"track\",\"id\":\"2\",\"title\":\"Jazz Train\",\"subtitle\":\"Duke Ellington\"},{\"kind\":\"album\",\"id\":\"3\",\"title\":\"Kind of Blue\",\"subtitle\":\"Miles Davis\"},{\"kind\":\"artist\",\"id\":\"4\",\"title\":\"The Beatles\"},{\"kind\":\"playlist\",\"id\":\"5\",\"title\":\"Road Trip\"}]"
+}
+
+priv fn ext_search_args(query: str, kind: str, items: str) -> str {
+    "{\"query\":\"${query}\",\"kind\":\"${kind}\",\"items\":${items}}"
+}
+
+priv fn ext_repeat_char(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push("a")
+        i += 1
+    }
+    out
+}
+
+// --- Search history: record -> list -> remove -> clear round-trip ---
+
+test "search history round-trips record list remove clear with MRU dedupe" {
+    let w = ext_session()
+
+    // Fresh session starts empty; list is read-only (null change, one reply).
+    let empty = w.dispatch(ext_cmd(3, "search_history_list", "{}"))
+    assert empty.len() == 1
+    assert empty[0].contains("\"change\":null")
+    assert empty[0].contains("\"queries\":[]")
+
+    // record emits a result plus an event carrying the monotonic seq.
+    let rec1 = w.dispatch(ext_cmd(4, "search_history_record", "{\"query\":\"Beatles\"}"))
+    assert rec1.len() == 2
+    assert rec1[0].contains("\"status\":\"applied\"")
+    assert rec1[0].contains("\"change\":{\"kind\":\"search_history_recorded\",\"query\":\"Beatles\"}")
+    assert rec1[1].contains("\"kind\":\"event\"")
+    assert rec1[1].contains("\"seq\":\"1\"")
+    assert rec1[1].contains("\"change\":{\"kind\":\"search_history_recorded\",\"query\":\"Beatles\"}")
+
+    let rec2 = w.dispatch(ext_cmd(5, "search_history_record", "{\"query\":\"jazz\"}"))
+    assert rec2.len() == 2
+    assert rec2[1].contains("\"seq\":\"2\"")
+
+    // MRU first; the read-only list consumed no seq.
+    let list1 = w.dispatch(ext_cmd(6, "search_history_list", "{}"))
+    assert list1.len() == 1
+    assert list1[0].contains("\"queries\":[\"jazz\",\"Beatles\"]")
+
+    // Case-insensitive dedupe: re-searching moves to front with newest casing.
+    let rec3 = w.dispatch(ext_cmd(7, "search_history_record", "{\"query\":\"BEATLES\"}"))
+    assert rec3.len() == 2
+    assert rec3[1].contains("\"seq\":\"3\"")
+    let list2 = w.dispatch(ext_cmd(8, "search_history_list", "{}"))
+    assert list2[0].contains("\"queries\":[\"BEATLES\",\"jazz\"]")
+
+    // remove emits result + event; list confirms.
+    let rem = w.dispatch(ext_cmd(9, "search_history_remove", "{\"query\":\"jazz\"}"))
+    assert rem.len() == 2
+    assert rem[0].contains("\"change\":{\"kind\":\"search_history_removed\",\"query\":\"jazz\"}")
+    assert rem[1].contains("\"seq\":\"4\"")
+    let list3 = w.dispatch(ext_cmd(10, "search_history_list", "{}"))
+    assert list3[0].contains("\"queries\":[\"BEATLES\"]")
+
+    // Removing an absent query is a no-op: one reply, null change, no event.
+    let absent = w.dispatch(ext_cmd(11, "search_history_remove", "{\"query\":\"missing\"}"))
+    assert absent.len() == 1
+    assert absent[0].contains("\"change\":null")
+
+    // clear emits result + event; the query field is omitted for clear.
+    let clr = w.dispatch(ext_cmd(12, "search_history_clear", "{}"))
+    assert clr.len() == 2
+    assert clr[0].contains("\"change\":{\"kind\":\"search_history_cleared\"}")
+    assert clr[1].contains("\"seq\":\"5\"")
+    let list4 = w.dispatch(ext_cmd(13, "search_history_list", "{}"))
+    assert list4[0].contains("\"queries\":[]")
+
+    // Clearing an already-empty history is a no-op.
+    let clr2 = w.dispatch(ext_cmd(14, "search_history_clear", "{}"))
+    assert clr2.len() == 1
+    assert clr2[0].contains("\"change\":null")
+}
+
+test "search history is bounded at 20 entries and isolated per session" {
+    let w = ext_session()
+    let i: u64 = 0
+    while i < 21 {
+        let q = "q${i}"
+        let rec = w.dispatch(ext_cmd(3 + i, "search_history_record", "{\"query\":\"${q}\"}"))
+        assert rec.len() == 2
+        i += 1
+    }
+    // The 21st record evicts the oldest: q20..q1 remain, q0 is gone.
+    let list = w.dispatch(ext_cmd(24, "search_history_list", "{}"))
+    assert list.len() == 1
+    assert list[0].contains("\"queries\":[\"q20\",\"q19\"")
+    assert list[0].contains("\"q2\",\"q1\"]")
+    assert !list[0].contains("\"q0\"")
+
+    // A separate session has its own independent history.
+    let other = ext_session()
+    let fresh = other.dispatch(ext_cmd(3, "search_history_list", "{}"))
+    assert fresh[0].contains("\"queries\":[]")
+}
+
+test "search history refuses blank and overlong queries and malformed args" {
+    let w = ext_session()
+
+    // Blank and whitespace-only queries are refused as invalid_name.
+    let blank = w.dispatch(ext_cmd(3, "search_history_record", "{\"query\":\"\"}"))
+    assert blank.len() == 1
+    assert blank[0].contains("\"status\":\"refused\"")
+    assert blank[0].contains("\"refusal\":\"invalid_name\"")
+    let ws = w.dispatch(ext_cmd(4, "search_history_record", "{\"query\":\"   \"}"))
+    assert ws[0].contains("\"refusal\":\"invalid_name\"")
+    let blank_rem = w.dispatch(ext_cmd(5, "search_history_remove", "{\"query\":\"\"}"))
+    assert blank_rem[0].contains("\"refusal\":\"invalid_name\"")
+
+    // Overlong queries (beyond the 512-byte bound) are refused; 512 is accepted.
+    let overlong = ext_repeat_char(513)
+    let too_long = w.dispatch(ext_cmd(6, "search_history_record", "{\"query\":\"${overlong}\"}"))
+    assert too_long.len() == 1
+    assert too_long[0].contains("\"refusal\":\"invalid_name\"")
+
+    // Malformed args produce protocol errors without mutating state.
+    let missing = w.dispatch(ext_cmd(7, "search_history_record", "{}"))
+    assert missing.len() == 1
+    assert missing[0].contains("\"error\":\"malformed\"")
+    let unknown = w.dispatch(ext_cmd(8, "search_history_record", "{\"query\":\"x\",\"extra\":1}"))
+    assert unknown[0].contains("\"error\":\"unknown_field\"")
+    let numbered = w.dispatch(ext_cmd(9, "search_history_record", "{\"query\":42}"))
+    assert numbered[0].contains("\"error\":\"malformed\"")
+    let bad_clear = w.dispatch(ext_cmd(10, "search_history_clear", "{\"x\":1}"))
+    assert bad_clear[0].contains("\"error\":\"unknown_field\"")
+
+    // Nothing was recorded by any refused or malformed command.
+    let list = w.dispatch(ext_cmd(11, "search_history_list", "{}"))
+    assert list[0].contains("\"queries\":[]")
+
+    // The 512-byte boundary itself is accepted.
+    let exact = ext_repeat_char(512)
+    let ok = w.dispatch(ext_cmd(12, "search_history_record", "{\"query\":\"${exact}\"}"))
+    assert ok.len() == 2
+    let list2 = w.dispatch(ext_cmd(13, "search_history_list", "{}"))
+    assert list2[0].contains(exact)
+    let clr = w.dispatch(ext_cmd(14, "search_history_clear", "{}"))
+    assert clr.len() == 2
+}
+
+// --- Envelope checks: extension ops behave like core ops ---
+
+test "extension ops enforce ready session dedupe client and core fallback" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+
+    // Before hello: not_ready, same as core ops.
+    let early = w.dispatch(ext_cmd(1, "search_history_list", "{}"))
+    assert early.len() == 1
+    assert early[0].contains("\"error\":\"not_ready\"")
+
+    let _ = w.dispatch(ext_hello(2))
+    let _ = w.dispatch(ext_attach(3))
+
+    // Foreign session is refused as stale_client.
+    let foreign = ext_cmd(4, "search_history_list", "{}").replace("\"session\":\"6\"", "\"session\":\"7\"")
+    assert w.dispatch(foreign)[0].contains("stale_client")
+
+    // Request ids are deduped across extension and core ops alike.
+    let first = w.dispatch(ext_cmd(5, "search_history_list", "{}"))
+    assert first.len() == 1
+    let dup = w.dispatch(ext_cmd(5, "search_history_list", "{}"))
+    assert dup.len() == 1
+    assert dup[0].contains("\"error\":\"duplicate_request\"")
+
+    // A stale client generation is refused.
+    let stale = ext_cmd(6, "search_history_list", "{}").replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    assert w.dispatch(stale)[0].contains("stale_client")
+
+    // Unknown ops still fall through to the core decoder: unknown_op.
+    let unknown_op = w.dispatch(ext_cmd(7, "nonexistent_op", "{}"))
+    assert unknown_op.len() == 1
+    assert unknown_op[0].contains("\"error\":\"unknown_op\"")
+
+    // A known extension op with malformed args reports malformed, not unknown_op.
+    let bad_args = w.dispatch(ext_cmd(8, "search_history_list", "42"))
+    assert bad_args.len() == 1
+    assert bad_args[0].contains("\"error\":\"malformed\"")
+}
+
+test "extension and core ops share one monotonic seq" {
+    let w = ext_session()
+
+    // Extension mutation takes seq 1.
+    let rec = w.dispatch(ext_cmd(3, "search_history_record", "{\"query\":\"a\"}"))
+    assert rec.len() == 2
+    assert rec[1].contains("\"seq\":\"1\"")
+
+    // A core mutation continues at seq 2, unaffected by the extension path.
+    let fav = w.dispatch(ext_cmd(4, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert fav.len() == 2
+    assert fav[1].contains("\"kind\":\"event\"")
+    assert fav[1].contains("\"seq\":\"2\"")
+
+    // The next extension mutation continues at seq 3.
+    let rec2 = w.dispatch(ext_cmd(5, "search_history_record", "{\"query\":\"b\"}"))
+    assert rec2.len() == 2
+    assert rec2[1].contains("\"seq\":\"3\"")
+}
+
+// --- Explore shelf classification (EN + FR) ---
+
+test "classify_explore_shelf classifies mood genre other and empty titles" {
+    let w = ext_session()
+
+    // Mood shelf: exact reply shape with the camelCase canonicalKey.
+    let mood = w.dispatch(ext_cmd(3, "classify_explore_shelf", "{\"title\":\"Deep Focus\"}"))
+    assert mood.len() == 1
+    assert mood[0] == "{\"v\":1,\"kind\":\"result\",\"id\":\"3\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"kind\":\"mood\",\"icon\":\"focus\",\"badge\":\"curated\",\"canonicalKey\":\"deep focus\"}}"
+
+    // Genuine genre shelf with an essential badge from the plural "classics".
+    let genre = w.dispatch(ext_cmd(4, "classify_explore_shelf", "{\"title\":\"Jazz Classics\"}"))
+    assert genre[0].contains("\"kind\":\"genre\"")
+    assert genre[0].contains("\"icon\":null")
+    assert genre[0].contains("\"badge\":\"essential\"")
+    assert genre[0].contains("\"canonicalKey\":\"jazz classics\"")
+
+    // Non-genre shelves are never disguised as genres.
+    let other = w.dispatch(ext_cmd(5, "classify_explore_shelf", "{\"title\":\"Featured Picks\"}"))
+    assert other[0].contains("\"kind\":\"other\"")
+    assert other[0].contains("\"badge\":\"curated\"")
+    assert other[0].contains("\"canonicalKey\":null")
+
+    // Mood matching wins over genre keywords.
+    let priority = w.dispatch(ext_cmd(6, "classify_explore_shelf", "{\"title\":\"Sleep Jazz\"}"))
+    assert priority[0].contains("\"kind\":\"mood\"")
+    assert priority[0].contains("\"icon\":\"sleep\"")
+
+    // Empty titles classify as other with a curated badge.
+    let empty = w.dispatch(ext_cmd(7, "classify_explore_shelf", "{\"title\":\"\"}"))
+    assert empty[0].contains("\"kind\":\"other\"")
+    assert empty[0].contains("\"badge\":\"curated\"")
+
+    // Malformed args are protocol errors.
+    let missing = w.dispatch(ext_cmd(8, "classify_explore_shelf", "{}"))
+    assert missing[0].contains("\"error\":\"malformed\"")
+    let unknown = w.dispatch(ext_cmd(9, "classify_explore_shelf", "{\"title\":\"x\",\"extra\":1}"))
+    assert unknown[0].contains("\"error\":\"unknown_field\"")
+}
+
+test "classify_explore_shelf handles French mood and genre keywords" {
+    let w = ext_session()
+
+    // Accented FR mood keyword stays intact through tokenization.
+    let chill = w.dispatch(ext_cmd(3, "classify_explore_shelf", "{\"title\":\"Musique de détente\"}"))
+    assert chill.len() == 1
+    assert chill[0].contains("\"kind\":\"mood\"")
+    assert chill[0].contains("\"icon\":\"chill\"")
+    assert chill[0].contains("détente")
+
+    // Accented FR genre keyword.
+    let variety = w.dispatch(ext_cmd(4, "classify_explore_shelf", "{\"title\":\"Variété française\"}"))
+    assert variety[0].contains("\"kind\":\"genre\"")
+    assert variety[0].contains("\"canonicalKey\":\"variété française\"")
+}
+
+// --- Explore navigation button classification ---
+
+test "classify_explore_button uses label then browse_id fallback" {
+    let w = ext_session()
+
+    // Label classifies; the canonical key comes from the browse_id.
+    let labelled = w.dispatch(ext_cmd(3, "classify_explore_button", "{\"label\":\"Chill Hits\",\"browse_id\":\"FEmusic_moods\"}"))
+    assert labelled.len() == 1
+    assert labelled[0].contains("\"kind\":\"mood\"")
+    assert labelled[0].contains("\"icon\":\"chill\"")
+    assert labelled[0].contains("\"badge\":\"trending\"")
+    assert labelled[0].contains("\"canonicalKey\":\"FEmusic_moods\"")
+
+    // color and params are accepted as renderer metadata and ignored.
+    let meta = w.dispatch(ext_cmd(4, "classify_explore_button", "{\"label\":\"Chill Hits\",\"color\":\"4278190080\",\"browse_id\":\"FEmusic_moods\",\"params\":\"wAEB\"}"))
+    assert meta[0].contains("\"kind\":\"mood\"")
+    assert meta[0].contains("\"canonicalKey\":\"FEmusic_moods\"")
+
+    // Explicit null metadata is accepted like an omitted field.
+    let nulled = w.dispatch(ext_cmd(5, "classify_explore_button", "{\"label\":\"Chill Hits\",\"color\":null,\"browse_id\":\"FEmusic_moods\",\"params\":null}"))
+    assert nulled[0].contains("\"status\":\"applied\"")
+    assert nulled[0].contains("\"canonicalKey\":\"FEmusic_moods\"")
+
+    // Empty label falls back to the browse_id for genre hints.
+    let fallback = w.dispatch(ext_cmd(6, "classify_explore_button", "{\"label\":\"\",\"browse_id\":\"FEmusic_jazz\"}"))
+    assert fallback[0].contains("\"kind\":\"genre\"")
+    assert fallback[0].contains("\"canonicalKey\":\"FEmusic_jazz\"")
+
+    // Unclassifiable label and empty browse_id stay other.
+    let plain = w.dispatch(ext_cmd(7, "classify_explore_button", "{\"label\":\"My Mix\",\"browse_id\":\"\"}"))
+    assert plain[0].contains("\"kind\":\"other\"")
+    assert plain[0].contains("\"badge\":\"curated\"")
+    assert plain[0].contains("\"canonicalKey\":null")
+
+    // French label classifies through the same keyword groups.
+    let fr = w.dispatch(ext_cmd(8, "classify_explore_button", "{\"label\":\"Soirée dansante\",\"browse_id\":\"\"}"))
+    assert fr[0].contains("\"kind\":\"mood\"")
+    assert fr[0].contains("\"icon\":\"party\"")
+
+    // A JSON number color violates the decimal-string convention: malformed.
+    let bad_color = w.dispatch(ext_cmd(9, "classify_explore_button", "{\"label\":\"X\",\"color\":4278190080,\"browse_id\":\"\"}"))
+    assert bad_color[0].contains("\"error\":\"malformed\"")
+
+    // Missing browse_id and unknown fields are protocol errors.
+    let missing = w.dispatch(ext_cmd(10, "classify_explore_button", "{\"label\":\"X\"}"))
+    assert missing[0].contains("\"error\":\"malformed\"")
+    let unknown = w.dispatch(ext_cmd(11, "classify_explore_button", "{\"label\":\"X\",\"browse_id\":\"\",\"extra\":1}"))
+    assert unknown[0].contains("\"error\":\"unknown_field\"")
+}
+
+// --- Local fuzzy search ---
+
+test "search_local ranks scored hits and tolerates typos" {
+    let w = ext_session()
+    let items = ext_items()
+
+    // Multi-token query: every token must match; weakest token sets match_kind.
+    let hits = w.dispatch(ext_cmd(3, "search_local", ext_search_args("hey jude", "all", items)))
+    assert hits.len() == 1
+    assert hits[0].contains("\"status\":\"applied\"")
+    assert hits[0].contains("\"change\":null")
+    assert hits[0].contains("\"title\":\"Hey Jude\"")
+    assert hits[0].contains("\"kind\":\"track\"")
+    assert hits[0].contains("\"id\":\"1\"")
+    assert hits[0].contains("\"match_kind\":\"word_boundary\"")
+    assert hits[0].contains("\"score\":\"1399991\"")
+    assert !hits[0].contains("Jazz Train")
+
+    // Typo tolerance: "beatels" is one transposition from "beatles".
+    let typo = w.dispatch(ext_cmd(4, "search_local", ext_search_args("beatels", "artists", items)))
+    assert typo.len() == 1
+    assert typo[0].contains("\"match_kind\":\"typo\"")
+    assert typo[0].contains("\"title\":\"The Beatles\"")
+    assert typo[0].contains("\"kind\":\"artist\"")
+    assert !typo[0].contains("Hey Jude")
+
+    // Equal typo scores tie-break by item kind: tracks before artists.
+    let both = w.dispatch(ext_cmd(5, "search_local", ext_search_args("beatels", "all", items)))
+    assert both[0].contains("Hey Jude")
+    assert both[0].contains("\"title\":\"The Beatles\"")
+    let track_at = both[0].find("\"kind\":\"track\"") ?? 0
+    let artist_at = both[0].find("\"kind\":\"artist\"") ?? 0
+    assert track_at > 0 && artist_at > 0 && track_at < artist_at
+}
+
+test "search_local filters by kind and handles empty and unmatched queries" {
+    let w = ext_session()
+    let items = ext_items()
+
+    // Kind filter keeps only tracks; the subtitle field still matches.
+    let tracks = w.dispatch(ext_cmd(3, "search_local", ext_search_args("beatles", "tracks", items)))
+    assert tracks.len() == 1
+    assert tracks[0].contains("\"title\":\"Hey Jude\"")
+    assert tracks[0].contains("\"match_kind\":\"word_boundary\"")
+    assert !tracks[0].contains("\"kind\":\"artist\"")
+    assert !tracks[0].contains("Kind of Blue")
+
+    // No album matches "beatles": an empty hit list is a valid applied reply.
+    let albums = w.dispatch(ext_cmd(4, "search_local", ext_search_args("beatles", "albums", items)))
+    assert albums.len() == 1
+    assert albums[0].contains("\"status\":\"applied\"")
+    assert albums[0].contains("\"hits\":[]")
+
+    // Empty and unmatched queries return no hits without erroring.
+    let empty = w.dispatch(ext_cmd(5, "search_local", ext_search_args("", "all", items)))
+    assert empty[0].contains("\"hits\":[]")
+    let unmatched = w.dispatch(ext_cmd(6, "search_local", ext_search_args("zzzzzz", "all", items)))
+    assert unmatched[0].contains("\"hits\":[]")
+
+    // Optional item fields may be omitted or explicit null.
+    let nullable = "[{\"kind\":\"track\",\"id\":\"9\",\"title\":\"Solo\",\"subtitle\":null}]"
+    let solo = w.dispatch(ext_cmd(7, "search_local", ext_search_args("solo", "all", nullable)))
+    assert solo[0].contains("\"title\":\"Solo\"")
+    assert solo[0].contains("\"subtitle\":\"\"")
+    assert solo[0].contains("\"match_kind\":\"exact\"")
+}
+
+test "search_local rejects invalid kinds items and arg shapes" {
+    let w = ext_session()
+    let items = ext_items()
+
+    // Unknown kind filter.
+    let bad_kind = w.dispatch(ext_cmd(3, "search_local", ext_search_args("x", "videos", items)))
+    assert bad_kind.len() == 1
+    assert bad_kind[0].contains("\"error\":\"malformed\"")
+
+    // Unknown item kind.
+    let bad_item = "[{\"kind\":\"video\",\"id\":\"1\",\"title\":\"X\"}]"
+    let bad_item_kind = w.dispatch(ext_cmd(4, "search_local", ext_search_args("x", "all", bad_item)))
+    assert bad_item_kind[0].contains("\"error\":\"malformed\"")
+
+    // Missing items, non-array items, unknown arg field, item missing title.
+    let no_items = w.dispatch(ext_cmd(5, "search_local", "{\"query\":\"x\",\"kind\":\"all\"}"))
+    assert no_items[0].contains("\"error\":\"malformed\"")
+    let obj_items = w.dispatch(ext_cmd(6, "search_local", "{\"query\":\"x\",\"kind\":\"all\",\"items\":{}}"))
+    assert obj_items[0].contains("\"error\":\"malformed\"")
+    let extra = w.dispatch(ext_cmd(7, "search_local", "{\"query\":\"x\",\"kind\":\"all\",\"items\":[],\"extra\":1}"))
+    assert extra[0].contains("\"error\":\"unknown_field\"")
+    let no_title = "[{\"kind\":\"track\",\"id\":\"1\"}]"
+    let missing_title = w.dispatch(ext_cmd(8, "search_local", ext_search_args("x", "all", no_title)))
+    assert missing_title[0].contains("\"error\":\"malformed\"")
+}
