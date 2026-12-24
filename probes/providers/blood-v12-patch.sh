@@ -34,12 +34,14 @@ command -v node >/dev/null 2>&1 || fail "node not found on PATH"
 
 catalog_dir="$root/vehicoule-plugins/catalog"
 contract_lib="$root/vehicoule-plugins/crates/vehicoule-contract/src/lib.rs"
+trust_lib="$root/vehicoule-plugins/crates/vehicoule-trust/src/lib.rs"
 preflight_rs="$root/vehicoule/crates/vehicoule-plugins-host/src/preflight.rs"
 host_lib="$root/blood/probes/providers/host/src/lib.rs"
 host_sdk_ffi="$root/blood/probes/providers/host/src/sdk_ffi.rs"
 
 [ -d "$catalog_dir" ] || fail "scratch catalog dir missing: $catalog_dir"
 [ -f "$contract_lib" ] || fail "scratch contract lib.rs missing: $contract_lib"
+[ -f "$trust_lib" ] || fail "scratch trust lib.rs missing: $trust_lib"
 [ -f "$preflight_rs" ] || fail "scratch preflight.rs missing: $preflight_rs"
 [ -f "$host_lib" ] || fail "scratch host lib.rs missing: $host_lib"
 [ -f "$host_sdk_ffi" ] || fail "scratch host sdk_ffi.rs missing: $host_sdk_ffi"
@@ -138,6 +140,19 @@ patch_str "$contract_lib" \
     "pub const CONTRACT_MINOR: u32 = 1;" \
     "pub const CONTRACT_MINOR: u32 = 2;" \
     "CONTRACT_MINOR 1->2"
+
+# 3a.1. Add catalog-explore to CAPABILITIES (vehicoule-trust)
+# The pinned crate's CAPABILITIES list predates wire 1.2; without this patch
+# verify_catalog rejects any index entry carrying catalog-explore.
+patch_str "$trust_lib" \
+    '"lyrics-search",
+    "catalog",
+];' \
+    '"lyrics-search",
+    "catalog",
+    "catalog-explore",
+];' \
+    "CAPABILITIES += catalog-explore"
 
 # 3b. preflight.rs: max_http_response_bytes 2 MiB -> 4 MiB
 patch_str "$preflight_rs" \
