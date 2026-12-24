@@ -666,6 +666,8 @@ impl HttpTransport for FixtureTransport {
 #[cfg(test)]
 mod cancellation;
 #[cfg(test)]
+mod deadlines;
+#[cfg(test)]
 mod lifecycle;
 #[cfg(test)]
 mod limits;
@@ -677,6 +679,8 @@ mod overlap;
 mod reuse;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod update_recovery;
 
 #[cfg(feature = "live")]
 mod live;

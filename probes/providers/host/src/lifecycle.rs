@@ -224,17 +224,19 @@ fn reactivate_persisted_refuses_corrupt_trust_state() {
 #[test]
 fn session_abi_persists_trust_reactivates_offline_and_refuses_tamper() {
     let trust_dir = TempTrustDir::new("session-abi");
-    let dir_bytes = trust_dir.path().to_string_lossy().into_owned();
     #[cfg(feature = "live")]
-    unsafe {
-        assert_eq!(
-            fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 0),
-            0
-        );
-        assert_eq!(
-            fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 1),
-            0
-        );
+    {
+        let dir_bytes = trust_dir.path().to_string_lossy().into_owned();
+        unsafe {
+            assert_eq!(
+                fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 0),
+                0
+            );
+            assert_eq!(
+                fixture_session_open_trust(dir_bytes.as_ptr(), dir_bytes.len() as u64, 1),
+                0
+            );
+        }
     }
 
     let lrclib = b"org.vehicoule.lrclib";
