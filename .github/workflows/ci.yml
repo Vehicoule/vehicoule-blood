@@ -279,9 +279,11 @@ jobs:
             exit 1
           fi
           # Native probes keep Xcode's clang; Wasm probes use Homebrew LLVM.
-          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
-          echo "WASM_CC=$clang_bin" >> "$GITHUB_ENV"
-          echo "WASM_LD=$wasm_ld" >> "$GITHUB_ENV"
+          {
+            echo "BLOOD_CC=/usr/bin/clang"
+            echo "WASM_CC=$clang_bin"
+            echo "WASM_LD=$wasm_ld"
+          } >> "$GITHUB_ENV"
           /usr/bin/clang --version
           "$clang_bin" --version
           "$wasm_ld" --version
@@ -301,12 +303,16 @@ jobs:
       - name: Check all targets (./dev check)
         run: ./dev check
 
-      # Full suite, including the render (Metal) and providers steps. Their
-      # behavior on a hosted runner is unverified: if the first run fails
-      # there, scope this to per-target ./dev test invocations like the Linux
-      # job and re-enable targets one by one.
-      - name: Run full test suite (./dev test)
-        run: ./dev test
+      # The hosted macOS runner has no usable Metal device: render.native hangs
+      # until the Blood timeout. Test every other target; render check/lint
+      # still run above and render.metal stays covered on real hardware.
+      - name: Test targets (excluding render)
+        run: |
+          set -eu
+          for target in dev core app web wasm storage bridge compat media providers; do
+            echo "=== ./dev test $target ==="
+            ./dev test "$target"
+          done
 
   ci:
     name: CI
