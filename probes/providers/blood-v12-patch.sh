@@ -169,6 +169,13 @@ patch_str "$preflight_rs" \
     "max_http_calls: 24," \
     "max_http_calls 12->24"
 
+# The dev Blood JSON cursor revisits nested shelves. Keep a finite budget
+# for large collection pages and leave the published runtime unchanged.
+patch_str "$preflight_rs" \
+    "default_fuel: 250_000_000," \
+    "default_fuel: 1_000_000_000," \
+    "dev Wasm fuel 250M->1B"
+
 # 3d. host lib.rs: MAX_OUTPUT_BYTES 1 MiB -> 4 MiB
 patch_str "$host_lib" \
     "const MAX_OUTPUT_BYTES: u64 = 1_048_576;" \
