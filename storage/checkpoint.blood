@@ -113,6 +113,32 @@ pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bs
     decode(rows, session)?
 }
 
+/// Persist only the sessions column on an existing v5 checkpoint, leaving
+/// every other domain byte-identical. Used for position-only saves where the
+/// library, metadata, history and resources are known unchanged. The existing
+/// row must already decode at the full v5 width; older schemas are refused
+/// with `Unsupported` so the caller can fall back to a full `save` that
+/// migrates and populates every column. Any failure inside the transaction
+/// rolls back cleanly.
+pub fn save_sessions_only(path: str, sessions: vehicoule.Sessions) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = sessions.encode()
+    let _ = vehicoule.Sessions.decode(payload, 0) catch { _ => fail bsqlite.Error.Corrupt }
+    let exists = std.sys.Fs.exists(path) catch { _ => fail bsqlite.Error.Io }
+    if !exists { fail bsqlite.Error.NotFound }
+    let db = bsqlite.Database.open_rw(path) catch { e => fail file_error(e) }
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        require_checkpoint(mut tx)?
+        let rows = tx.query(READ)?
+        // Failure safeguard: the existing row must decode at full v5 width.
+        // Older schemas lack columns a sessions-only UPDATE would leave NULL.
+        let _ = decode(rows, 0)?
+        if rows.columns.len() != 12 { fail bsqlite.Error.Unsupported }
+        let changed = tx.exec_params("UPDATE vehicoule_state SET sessions = ? WHERE id = 1", [bsqlite.OwnedVal.text(payload)])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+    }) catch { e => fail file_error(e) }
+}
+
 /// Validate both versions before replacing a checkpoint in one transaction.
 pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions, metadata: vehicoule.Metadata, history: vehicoule.History, resources: Resources) needs { std.sys.Fs } fails { bsqlite.Error } {
     let provider_refs = resources.provider_refs.encode() catch { _ => fail bsqlite.Error.Corrupt }

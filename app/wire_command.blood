@@ -101,6 +101,37 @@ pub struct WireSavedPage {
     pub revision: Option<u64>
 }
 
+/// The bounded page window carried by queue.page.
+@derive(Copy, Eq)
+pub struct WireQueuePage {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the queue revision matches.
+    pub revision: Option<u64>
+    /// When true, the reply also carries the effective shuffle and repeat modes.
+    pub include_mode: bool
+}
+
+/// The bounded page window carried by playlist.directory_page.
+@derive(Copy, Eq)
+pub struct WirePlaylistDirectoryPage {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the playlist directory revision matches.
+    pub revision: Option<u64>
+}
+
+/// The bounded page window carried by bookmark.page.
+@derive(Copy, Eq)
+pub struct WireBookmarkPage {
+    pub start: u64
+    pub limit: u64
+    /// When present, the read continues only while the bookmark revision matches.
+    pub revision: Option<u64>
+    /// Optional edition filter, mirroring bookmark.list.
+    pub edition: Option<u64>
+}
+
 /// The playlist page window carried by playlist.page.
 @derive(Copy, Eq)
 pub struct WirePlaylistPage {
@@ -240,6 +271,7 @@ pub enum WireOp {
     Position { args: WirePosition }
     QueueList
     QueueListMode
+    QueuePage { args: WireQueuePage }
     QueueEnqueue { args: WireQueueEnqueue }
     QueueEnqueueMany { args: WireQueueEnqueueMany }
     QueueRemove { args: WireQueueRemove }
@@ -248,12 +280,14 @@ pub enum WireOp {
     LibrarySavedPage { args: WireSavedPage }
     PlaylistList
     PlaylistPage { args: WirePlaylistPage }
+    PlaylistDirectoryPage { args: WirePlaylistDirectoryPage }
     PlaylistCreate { args: WirePlaylistCreate }
     PlaylistRename { args: WirePlaylistRename }
     PlaylistAdd { args: WirePlaylistAdd }
     PlaylistRemove { args: WirePlaylistRemove }
     PlaylistMove { args: WirePlaylistMove }
     BookmarkList { args: WireBookmarkList }
+    BookmarkPage { args: WireBookmarkPage }
     BookmarkAdd { args: WireBookmarkAdd }
     BookmarkRemove { args: WireBookmarkRemove }
     SettingsGet
@@ -521,6 +555,55 @@ priv fn wire_library_saved_page(c: std.json.Cursor) -> WireSavedPage fails { std
     }
 }
 
+priv fn wire_decode_queue_page(c: std.json.Cursor) -> WireQueuePage fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision", "includeMode"])?
+    let revision: Option<u64> = match c.get_field("revision")? {
+        .Some(value) => .Some(wire_u64(value)?)
+        .None => .None
+    }
+    let include_mode: bool = match c.get_field("includeMode")? {
+        .Some(value) => wire_bool(value)?
+        .None => false
+    }
+    WireQueuePage {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision,
+        include_mode
+    }
+}
+
+priv fn wire_decode_playlist_directory_page(c: std.json.Cursor) -> WirePlaylistDirectoryPage fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision"])?
+    let revision: Option<u64> = match c.get_field("revision")? {
+        .Some(value) => .Some(wire_u64(value)?)
+        .None => .None
+    }
+    WirePlaylistDirectoryPage {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision
+    }
+}
+
+priv fn wire_decode_bookmark_page(c: std.json.Cursor) -> WireBookmarkPage fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["start", "limit", "revision", "edition"])?
+    let revision: Option<u64> = match c.get_field("revision")? {
+        .Some(value) => .Some(wire_u64(value)?)
+        .None => .None
+    }
+    let edition: Option<u64> = match c.get_field("edition")? {
+        .Some(value) => .Some(wire_u64(value)?)
+        .None => .None
+    }
+    WireBookmarkPage {
+        start: wire_u64(wire_required(c, "start")?)?,
+        limit: wire_u64(wire_required(c, "limit")?)?,
+        revision,
+        edition
+    }
+}
+
 priv fn wire_decode_playlist_page(c: std.json.Cursor) -> WirePlaylistPage fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["playlist", "revision", "start", "limit"])?
     WirePlaylistPage {
@@ -666,6 +749,7 @@ priv fn wire_known_op(op: str) -> bool {
         "seek" => true
         "position" => true
         "queue.list" => true
+        "queue.page" => true
         "queue.enqueue" => true
         "queue.enqueue_many" => true
         "queue.remove" => true
@@ -674,12 +758,14 @@ priv fn wire_known_op(op: str) -> bool {
         "library.saved_page" => true
         "playlist.list" => true
         "playlist.page" => true
+        "playlist.directory_page" => true
         "playlist.create" => true
         "playlist.rename" => true
         "playlist.add" => true
         "playlist.remove" => true
         "playlist.move" => true
         "bookmark.list" => true
+        "bookmark.page" => true
         "bookmark.add" => true
         "bookmark.remove" => true
         "settings.get" => true
@@ -731,6 +817,7 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
         "queue.list" => {
             if wire_decode_queue_list(args)? { .QueueListMode } else { .QueueList }
         }
+        "queue.page" => .QueuePage { args: wire_decode_queue_page(args)? },
         "queue.enqueue" => .QueueEnqueue { args: wire_queue_enqueue(args)? },
         "queue.enqueue_many" => .QueueEnqueueMany { args: wire_queue_enqueue_many(args)? },
         "queue.remove" => .QueueRemove { args: wire_queue_remove(args)? },
@@ -742,12 +829,14 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
             .PlaylistList
         }
         "playlist.page" => .PlaylistPage { args: wire_decode_playlist_page(args)? },
+        "playlist.directory_page" => .PlaylistDirectoryPage { args: wire_decode_playlist_directory_page(args)? },
         "playlist.create" => .PlaylistCreate { args: wire_decode_playlist_create(args)? },
         "playlist.rename" => .PlaylistRename { args: wire_decode_playlist_rename(args)? },
         "playlist.add" => .PlaylistAdd { args: wire_decode_playlist_add(args)? },
         "playlist.remove" => .PlaylistRemove { args: wire_decode_playlist_remove(args)? },
         "playlist.move" => .PlaylistMove { args: wire_decode_playlist_move(args)? },
         "bookmark.list" => .BookmarkList { args: wire_decode_bookmark_list(args)? },
+        "bookmark.page" => .BookmarkPage { args: wire_decode_bookmark_page(args)? },
         "bookmark.add" => .BookmarkAdd { args: wire_decode_bookmark_add(args)? },
         "bookmark.remove" => .BookmarkRemove { args: wire_decode_bookmark_remove(args)? },
         "settings.get" => {

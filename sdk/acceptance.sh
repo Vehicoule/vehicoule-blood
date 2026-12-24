@@ -68,6 +68,8 @@ done
 "$timer" -k 5 "$timeout_seconds" dart "$sdk_dir/vehicoule_blood_sdk_validation_test.dart" \
     "$dist_macos/libvehicoule_owner.dylib"
 
+"$timer" -k 5 "$timeout_seconds" dart "$sdk_dir/paging_native_test.dart" "$dist_macos/libvehicoule_owner.dylib"
+
 # --- Step 3: Verify Flutter app -----------------------------------------------
 [ -d "$flutter_dir" ] || fail "Flutter app not found at $flutter_dir (set VEHICOULE_FLUTTER)"
 [ -f "$flutter_dir/pubspec.yaml" ] || fail "not a Flutter package: $flutter_dir"

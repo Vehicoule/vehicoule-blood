@@ -62,7 +62,8 @@ priv fn open_app_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs }
                 library: vehicoule.Library.new(),
                 sessions: vehicoule.Sessions.new(session),
                 metadata: vehicoule.Metadata.new(),
-                history: vehicoule.History.new(0),
+                // Match the Flutter recent-play limit on new app checkpoints.
+                history: vehicoule.History.new(200),
                 resources: storage.Resources.new()
             }
         }
@@ -108,10 +109,13 @@ priv fn is_mutating_command(text: str) -> bool {
         .Attach => false
         .QueueList => false
         .QueueListMode => false
+        .QueuePage(_) => false
         .LibrarySavedPage(_) => false
         .PlaylistList => false
         .PlaylistPage(_) => false
+        .PlaylistDirectoryPage(_) => false
         .BookmarkList(_) => false
+        .BookmarkPage(_) => false
         .SettingsGet => false
         .PlaybackEnded(_) => true
         _ => true

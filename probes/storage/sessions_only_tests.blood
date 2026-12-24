@@ -1,0 +1,317 @@
+namespace storageprobe
+
+// Tests for storage.save_sessions_only: a session-only SQLite UPDATE that
+// leaves every other domain byte-identical. Covers the happy path on a v5
+// checkpoint, refusal on older schemas, refusal on corrupt or missing files,
+// and rollback safety when the UPDATE fails inside the transaction.
+
+/// Build a v5 checkpoint, then rewrite only the sessions column with a
+/// changed position. Every other domain must survive byte-identically.
+test "save_sessions_only updates only the sessions column on a v5 checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-only-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        // Missing file is refused with NotFound.
+        let fresh_sessions = vehicoule.Sessions.new(1)
+        let .Err(missing) = try storage.save_sessions_only(db, fresh_sessions) else { fail bsqlite.Error.Corrupt }
+        assert missing == bsqlite.Error.NotFound
+
+        // Save a full v5 checkpoint with rich state in every domain.
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+
+        // Capture the pre-update bytes of every non-sessions domain.
+        let before = storage.load(db, 2)?
+        let lib_before = before.library.encode()
+        let meta_before = before.metadata.encode()
+        let hist_before = before.history.encode()
+        let music_before = before.resources.music.encode()
+        let books_before = before.resources.books.encode()
+        let video_before = before.resources.video.encode()
+        let streams_before = before.resources.streams.encode_streams()
+        let settings_before = before.resources.settings.encode()
+        let refs_before = refs_encode(before.resources.provider_refs)?
+
+        // Build a new sessions value with a different position and shuffle.
+        let changed = vehicoule.Sessions.new(1)
+        let song = vehicoule.Recording { id: 8 }
+        let _ = changed.enqueue(song) catch { vehicoule.QueueExhausted { .. } => fail bsqlite.Error.Corrupt }
+        let second = changed.enqueue(song) catch { vehicoule.QueueExhausted { .. } => fail bsqlite.Error.Corrupt }
+        let .Some(music) = changed.play_music(second) else { fail bsqlite.Error.Corrupt }
+        let _ = changed.position(music.load, 9999)
+        let _ = changed.set_shuffle(true, 42)
+        let _ = changed.set_repeat(.One)
+
+        storage.save_sessions_only(db, changed)?
+
+        // Reload: sessions reflect the update, every other domain is untouched.
+        let after = storage.load(db, 3)?
+        assert after.sessions.encode() != before.sessions.encode()
+        assert after.sessions.music_ms() == 9999
+        assert after.sessions.shuffled()
+        assert after.sessions.repeat() == .One
+        assert after.library.encode() == lib_before
+        assert after.metadata.encode() == meta_before
+        assert after.history.encode() == hist_before
+        assert after.resources.music.encode() == music_before
+        assert after.resources.books.encode() == books_before
+        assert after.resources.video.encode() == video_before
+        assert after.resources.streams.encode_streams() == streams_before
+        assert after.resources.settings.encode() == settings_before
+        assert refs_encode(after.resources.provider_refs)? == refs_before
+    }
+}
+
+/// A v4 (eleven-column) checkpoint must be refused with Unsupported so the
+/// caller falls back to a full save that migrates and populates every column.
+test "save_sessions_only refuses a v4 schema with Unsupported" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-v4-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+        install_v4(db)?
+
+        // Confirm the downgrade took: load restores at v4 width.
+        let v4_state = storage.load(db, 2)?
+        require_empty_refs(v4_state.resources.provider_refs)?
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Unsupported
+        // The file must be byte-identical after the refused update.
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+
+        // A full save still migrates v4 to v5 normally.
+        let reloaded = storage.load(db, 2)?
+        storage.save(db, reloaded.library, reloaded.sessions, reloaded.metadata, reloaded.history, reloaded.resources)?
+        let v5_state = storage.load(db, 3)?
+        assert v5_state.sessions.encode() == reloaded.sessions.encode()
+    }
+}
+
+/// A v1 (four-column) checkpoint must also be refused with Unsupported.
+test "save_sessions_only refuses a v1 schema with Unsupported" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-v1-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+
+        // Rebuild as v1: only id, version, library, sessions.
+        {
+            let conn = bsqlite.Database.open_rw(db)?
+            defer bsqlite.Database.close(move conn)
+            let _ = conn.exec("CREATE TABLE legacy (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT)")?
+            let _ = conn.exec("INSERT INTO legacy SELECT id,1,library,sessions FROM vehicoule_state")?
+            let _ = conn.exec("DROP TABLE vehicoule_state")?
+            let _ = conn.exec("ALTER TABLE legacy RENAME TO vehicoule_state")?
+        }
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Unsupported
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+    }
+}
+
+/// A damaged checkpoint file must be refused and left byte-identical.
+test "save_sessions_only refuses a damaged checkpoint without modifying it" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-damaged-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Corrupt
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+    }
+}
+
+/// A checkpoint whose existing row is corrupt (bad payload in a non-sessions
+/// column) must be refused: the decode safeguard catches it before the UPDATE.
+test "save_sessions_only refuses when the existing row fails to decode" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-corrupt-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+
+        // Corrupt the library column while keeping the schema at v5 width.
+        {
+            let conn = bsqlite.Database.open_rw(db)?
+            defer bsqlite.Database.close(move conn)
+            let _ = conn.exec("UPDATE vehicoule_state SET library = 'broken'")?
+        }
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Corrupt
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+    }
+}
+
+/// A checkpoint with zero rows (empty table) must be refused: the decode
+/// safeguard rejects the empty row set before the UPDATE runs.
+test "save_sessions_only refuses an empty checkpoint table" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-empty-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+
+        {
+            let conn = bsqlite.Database.open_rw(db)?
+            defer bsqlite.Database.close(move conn)
+            let _ = conn.exec("DELETE FROM vehicoule_state")?
+        }
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Corrupt
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+    }
+}
+
+/// A foreign schema without the vehicoule_state table must be refused.
+test "save_sessions_only refuses a foreign schema" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-foreign-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+
+        {
+            let conn = bsqlite.Database.open_rw(db)?
+            defer bsqlite.Database.close(move conn)
+            let _ = conn.exec("ALTER TABLE vehicoule_state RENAME TO unrelated")?
+        }
+
+        let before_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        let sessions = vehicoule.Sessions.new(1)
+        let .Err(err) = try storage.save_sessions_only(db, sessions) else { fail bsqlite.Error.Corrupt }
+        assert err == bsqlite.Error.Corrupt
+        let after_bytes = std.sys.Fs.read(db) catch { _ => fail bsqlite.Error.Io }
+        assert before_bytes == after_bytes
+    }
+}
+
+/// Repeated sessions-only updates compose: each one changes only the
+/// sessions column and leaves the rest untouched across many iterations.
+test "save_sessions_only composes across repeated position updates" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-repeat-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "checkpoint.db")
+
+        let state = initial_state()?
+        storage.save(db, state.library, state.sessions, state.metadata, state.history, state.resources)?
+        let before = storage.load(db, 2)?
+        let lib_before = before.library.encode()
+        let settings_before = before.resources.settings.encode()
+
+        // Simulate 50 position updates, each a sessions-only save. Each
+        // iteration loads the current sessions, advances the position, and
+        // writes back through the sessions-only path.
+        for i in 0..50 {
+            let current = storage.load(db, 100 + i)?
+            let next = vehicoule.Sessions.decode(current.sessions.encode(), 1) catch { _ => fail bsqlite.Error.Corrupt }
+            let target_ms: u64 = i * 100
+            if next.active() is .Some(active) {
+                let _ = next.position(active.load, target_ms)
+            } else {
+                let first_entry = next.queue()[0]
+                let .Some(playback) = next.play_music(first_entry) else { fail bsqlite.Error.Corrupt }
+                let _ = next.position(playback.load, target_ms)
+            }
+            storage.save_sessions_only(db, next)?
+        }
+
+        let final = storage.load(db, 200)?
+        assert final.library.encode() == lib_before
+        assert final.resources.settings.encode() == settings_before
+        assert final.sessions.music_ms() == 4900
+    }
+}
+
+/// Benchmark: compare a full `storage.save` (DELETE + INSERT of all 10
+/// domains) against `storage.save_sessions_only` (single-column UPDATE) on a
+/// dense v5 checkpoint with 10,000 mixed items. Prints median wall-clock
+/// nanoseconds per operation for both paths.
+test "benchmark save_sessions_only vs full save on a dense checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("vc-sessions-bench-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "bench.db")
+
+        // Build a dense v5 checkpoint: 10,000 mixed items + dense resources.
+        save_large(db, true)?
+
+        let state = storage.load(db, 2)?
+        let sessions = state.sessions
+        let library = state.library
+        let metadata = state.metadata
+        let history = state.history
+        let resources = state.resources
+
+        let iterations: u64 = 20
+
+        // Measure full save: encode all 10 domains + DELETE + INSERT.
+        let full_samples: Vec<u64> = []
+        for _ in 0..iterations {
+            let start = std.sys.Clock.now()
+            storage.save(db, library, sessions, metadata, history, resources)?
+            let elapsed = std.sys.Clock.now() - start
+            full_samples.push(elapsed)
+        }
+
+        // Measure sessions-only save: encode 1 domain + single-column UPDATE.
+        let solo_samples: Vec<u64> = []
+        for _ in 0..iterations {
+            let start = std.sys.Clock.now()
+            storage.save_sessions_only(db, sessions)?
+            let elapsed = std.sys.Clock.now() - start
+            solo_samples.push(elapsed)
+        }
+
+        full_samples.sort()
+        solo_samples.sort()
+        let full_median = full_samples[iterations / 2]
+        let solo_median = solo_samples[iterations / 2]
+        std.sys.Stdio.eprintln("bench full_save median: ${full_median} ns")
+        std.sys.Stdio.eprintln("bench sessions_only median: ${solo_median} ns")
+        if solo_median > 0 && full_median > 0 {
+            let speedup_x100 = full_median * 100 / solo_median
+            std.sys.Stdio.eprintln("bench speedup: ${speedup_x100 / 100}.${speedup_x100 % 100}x")
+        }
+        // The sessions-only path must not be slower than the full save.
+        assert solo_median <= full_median
+    }
+}

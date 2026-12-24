@@ -19,6 +19,7 @@ priv struct WireBridge {
     priv session: app.WireSession
     priv pending: Option<str>
     priv checkpoint: Option<Checkpoint> = .None
+    priv recorded_load: Option<u64> = .None
     priv last_seek: Option<app.Seek> = .None
 }
 
@@ -58,6 +59,31 @@ pub fn wire_send(handle: u64, input: [u8]) -> i32 {
 }
 
 priv const MAX_WIRE_RESPONSE_BYTES: u64 = 65536
+
+/// True when the command only advances the playback position within the
+/// sessions domain: a `position` sample, or a `seek` whose confirmation
+/// landed in this same dispatch. Every other domain is known unchanged, so
+/// the checkpoint can be updated with a sessions-only SQLite UPDATE instead
+/// of a full delete-and-insert rewrite.
+priv fn is_position_only_command(text: str, confirmed_seek: Option<app.Seek>) -> bool {
+    let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
+    match cmd.op {
+        .Position(_) => true
+        .Seek(_) => confirmed_seek is .Some(_)
+        _ => false
+    }
+}
+
+/// Persist a position-only mutation with a sessions-only SQLite UPDATE.
+/// Falls back to the full `persist` path when the checkpoint is not yet at
+/// v5 width (older schemas need every column populated) or when the
+/// sessions-only update fails for any other reason.
+priv fn persist_position_only(mut checkpoint: Checkpoint, model: app.Application) -> bool needs { std.sys.Fs } {
+    if (try storage.save_sessions_only(checkpoint.path, model.sessions_view())).is_ok() {
+        return true
+    }
+    persist(mut checkpoint, model)
+}
 
 priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
     if input.len() > app.MAX_WIRE_COMMAND_BYTES { return -1 }
@@ -99,7 +125,28 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
             }
             if mutating && reply_count > 1 {
                 let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
-                let saved = persist(mut checkpoint, bridge.session.model)
+                // Stage history only after the response fits. A failed save
+                // leaves both the previous history and load marker intact.
+                let position_only = is_position_only_command(text, confirmed_seek)
+                let prior_history: Option<vehicoule.History> = .None
+                let marker = bridge.recorded_load
+                if position_only && prev_active is .Some(before) {
+                    if marker != .Some(before.load.serial_number()) && is_genuine_position_sample(text) {
+                        prior_history = .Some(checkpoint.history.clone())
+                        let sample = record_sample(bridge.session.model, mut checkpoint.history, before.position_ms, marker, text)
+                        marker = sample.recorded_load
+                    }
+                }
+                let saved = if position_only && marker == bridge.recorded_load {
+                    persist_position_only(mut checkpoint, bridge.session.model)
+                } else {
+                    persist(mut checkpoint, bridge.session.model)
+                }
+                if saved {
+                    bridge.recorded_load = marker
+                } else if prior_history is .Some(old) {
+                    checkpoint.history = move old
+                }
                 bridge.checkpoint = .Some(move checkpoint)
                 if !saved {
                     if rollback_session is .Some(prior) {

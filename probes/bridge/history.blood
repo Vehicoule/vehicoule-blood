@@ -1,0 +1,88 @@
+namespace bridgeprobe
+
+// Durable listening history for the wire bridge.
+//
+// Records one history entry per load when a genuine positive playback sample
+// (an untagged position update that actually moved the playhead) is accepted
+// on a durable handle. Seek commands, seek-tagged position confirmations,
+// play/pause/skip commands and launch-time loads never record. The history
+// recording flag (opt-out) and capacity are respected inside
+// vehicoule.History.record. On persistence failure the caller rolls the
+// history and the recorded-load watermark back together with the session
+// snapshot.
+//
+// Interplay with the session-only SQLite optimization
+// (persist_position_only -> storage.save_sessions_only): when record_sample
+// returns .Record the caller MUST use the full persist path, because the
+// sessions-only UPDATE leaves the history column stale. When it returns
+// .Skip or .AlreadyRecorded the sessions-only fast path remains safe.
+
+/// True when the decoded command is an untagged position sample.
+/// Tagged samples (seek_serial present), seek commands, play commands and
+/// all other ops never qualify as genuine playback samples.
+priv fn is_genuine_position_sample(text: str) -> bool {
+    let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
+    match cmd.op {
+        .Position(args) => args.seek_serial is .None
+        _ => false
+    }
+}
+
+/// Outcome of evaluating one completed dispatch for history recording.
+@derive(Copy, Eq)
+priv enum SampleVerdict {
+    /// Not a genuine positive playback sample; nothing to record.
+    Skip
+    /// This load serial already had its one recording chance.
+    AlreadyRecorded
+    /// One entry was recorded; the caller must persist the updated history.
+    Record
+}
+
+/// Result of attempting to record one playback sample into durable history.
+/// The history itself is modified in place through the `mut` parameter.
+@derive(Copy)
+priv struct SampleRecord {
+    priv verdict: SampleVerdict
+    priv recorded_load: Option<u64>
+}
+
+/// Evaluate a completed dispatch and, when it qualifies, record one history
+/// entry for the active load via Application.record_playback. The history is
+/// modified in place.
+///
+/// At most one recording attempt per load serial: once a load has had its
+/// chance (whether the row was stored or suppressed by opt-out), later
+/// samples on the same load serial are skipped. The history recording flag
+/// (opt-out) and capacity are enforced inside vehicoule.History.record; the
+/// sequence watermark advances even when no row is stored.
+///
+/// `prev_position_ms` is the active position before dispatch; a sample that
+/// did not move the playhead is not positive and is skipped.
+/// `recorded_load` is the last load serial that already had its chance.
+priv fn record_sample(
+    model: app.Application,
+    mut history: vehicoule.History,
+    prev_position_ms: u64,
+    recorded_load: Option<u64>,
+    text: str
+) -> SampleRecord {
+    if !is_genuine_position_sample(text) {
+        return SampleRecord { verdict: .Skip, recorded_load }
+    }
+    let .Some(active) = model.active() else {
+        return SampleRecord { verdict: .Skip, recorded_load }
+    }
+    if active.position_ms <= prev_position_ms {
+        return SampleRecord { verdict: .Skip, recorded_load }
+    }
+    let serial = active.load.serial_number()
+    if recorded_load == .Some(serial) {
+        return SampleRecord { verdict: .AlreadyRecorded, recorded_load }
+    }
+    let .Some(seq) = history.next_sequence() else {
+        return SampleRecord { verdict: .Skip, recorded_load }
+    }
+    let _ = model.record_playback(mut history, active.load, seq)
+    SampleRecord { verdict: .Record, recorded_load: .Some(serial) }
+}

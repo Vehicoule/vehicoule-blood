@@ -554,6 +554,116 @@ pub fn wire_queue_list_with_mode(id: u64, session: u64, rows: [WireQueueRow], se
     })
 }
 
+/// queue.page value without includeMode: bounded rows plus the stable snapshot
+/// revision, total, continuation flag, selection and active playback.
+@derive(std.Json)
+priv struct ReplyQueuePageValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyQueueEntry>
+    selected: Option<ReplyLoad>
+    active: Option<ReplyActive>
+}
+
+@derive(std.Json)
+priv struct ReplyQueuePageResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyQueuePageValue
+}
+
+/// queue.page value with includeMode: the standard page fields plus the
+/// effective shuffle flag and repeat mode. A separate struct keeps the default
+/// queue.page reply byte-for-byte identical when includeMode is absent.
+@derive(std.Json)
+priv struct ReplyQueuePageModeValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyQueueEntry>
+    selected: Option<ReplyLoad>
+    active: Option<ReplyActive>
+    shuffle: bool
+    repeat: str
+}
+
+@derive(std.Json)
+priv struct ReplyQueuePageModeResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyQueuePageModeValue
+}
+
+/// Encode a queue.page reply: one bounded page of queue occurrences with the
+/// stable snapshot revision, total, continuation flag, selection and active
+/// playback. Read-only: null change and no event.
+pub fn wire_queue_page(id: u64, session: u64, revision: u64, total: u64, has_more: bool, rows: [WireQueueRow], selected: Option<WireLoad>, active: Option<vehicoule.Playback>) -> str {
+    let entries: Vec<ReplyQueueEntry> = Vec.new()
+    for row in rows {
+        entries.push(ReplyQueueEntry { entry: reply_load(row.session, row.serial), track_id: reply_u64(row.track_id) })
+    }
+    let wire_selected: Option<ReplyLoad> = match selected {
+        .Some(entry) => .Some(reply_load(entry.session, entry.serial))
+        .None => .None
+    }
+    let wire_active: Option<ReplyActive> = match active {
+        .Some(p) => .Some(ReplyActive { load: reply_load(session, p.load.serial_number()), position_ms: reply_u64(p.position_ms) })
+        .None => .None
+    }
+    std.json.encode(ReplyQueuePageResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyQueuePageValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move entries,
+            selected: move wire_selected,
+            active: move wire_active
+        }
+    })
+}
+
+/// Encode a queue.page reply with includeMode: the standard page fields plus
+/// the effective shuffle flag and repeat mode. Read-only: null change.
+pub fn wire_queue_page_with_mode(id: u64, session: u64, revision: u64, total: u64, has_more: bool, rows: [WireQueueRow], selected: Option<WireLoad>, active: Option<vehicoule.Playback>, shuffle: bool, repeat: vehicoule.Repeat) -> str {
+    let entries: Vec<ReplyQueueEntry> = Vec.new()
+    for row in rows {
+        entries.push(ReplyQueueEntry { entry: reply_load(row.session, row.serial), track_id: reply_u64(row.track_id) })
+    }
+    let wire_selected: Option<ReplyLoad> = match selected {
+        .Some(entry) => .Some(reply_load(entry.session, entry.serial))
+        .None => .None
+    }
+    let wire_active: Option<ReplyActive> = match active {
+        .Some(p) => .Some(ReplyActive { load: reply_load(session, p.load.serial_number()), position_ms: reply_u64(p.position_ms) })
+        .None => .None
+    }
+    std.json.encode(ReplyQueuePageModeResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyQueuePageModeValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move entries,
+            selected: move wire_selected,
+            active: move wire_active,
+            shuffle,
+            repeat: reply_repeat_mode(repeat)
+        }
+    })
+}
+
 @derive(std.Json)
 priv struct ReplyQueueEnqueued {
     kind: str
@@ -763,6 +873,66 @@ pub fn wire_playlist_list(id: u64, session: u64, playlists: [WirePlaylistSummary
         v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
         status: "applied", change: .None,
         value: ReplyPlaylistListValue { playlists: move items }
+    })
+}
+
+/// playlist.directory_page value: one bounded page of playlist summaries with
+/// the stable directory revision, total and continuation flag.
+@derive(std.Json)
+priv struct ReplyPlaylistDirectoryPageValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyPlaylistSummary>
+}
+
+@derive(std.Json)
+priv struct ReplyPlaylistDirectoryPageResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyPlaylistDirectoryPageValue
+}
+
+/// Return the encoded UTF-8 byte length of one playlist directory row,
+/// including the separating comma. Used by the session for page byte
+/// budgeting so a page reply stays within the bridge's 65,536-byte cap even
+/// when playlist names are long or contain JSON-escaped characters.
+pub fn wire_playlist_dir_row_bytes(row: WirePlaylistSummary) -> u64 {
+    let encoded = std.json.encode(ReplyPlaylistSummary {
+        id: reply_u64(row.id),
+        name: row.name.clone(),
+        revision: reply_u64(row.revision),
+        count: reply_u64(row.count)
+    })
+    encoded.len() + 1
+}
+
+/// Encode a playlist.directory_page reply: one bounded page of playlist
+/// summaries (id, name, revision, count) with the stable directory revision.
+/// Read-only: null change and no event.
+pub fn wire_playlist_directory_page(id: u64, session: u64, revision: u64, total: u64, has_more: bool, rows: [WirePlaylistSummary]) -> str {
+    let items: Vec<ReplyPlaylistSummary> = Vec.new()
+    for row in rows {
+        items.push(ReplyPlaylistSummary {
+            id: reply_u64(row.id),
+            name: row.name.clone(),
+            revision: reply_u64(row.revision),
+            count: reply_u64(row.count)
+        })
+    }
+    std.json.encode(ReplyPlaylistDirectoryPageResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyPlaylistDirectoryPageValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move items
+        }
     })
 }
 
@@ -1184,18 +1354,63 @@ priv struct ReplyBookmarkListResult {
 pub fn wire_bookmark_list(id: u64, session: u64, bookmarks: [WireBookmarkRow]) -> str {
     let wire_bookmarks: Vec<ReplyBookmark> = Vec.new()
     for row in bookmarks {
-        let entry: ReplyBookmark = match row.location {
-            .Passage { section, offset } => ReplyBookmark {
-                id: reply_u64(row.id),
-                name: row.name.clone(),
-                edition: reply_u64(row.edition),
-                kind: "passage",
-                section: .Some(reply_u64(section)),
-                offset: .Some(reply_u64(offset)),
-                page: .None,
-                layout: .None
-            }
-            .Page { page } => ReplyBookmark {
+        wire_bookmarks.push(reply_bookmark_row(row))
+    }
+    std.json.encode(ReplyBookmarkListResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyBookmarkListValue { bookmarks: move wire_bookmarks }
+    })
+}
+
+/// bookmark.page value: one bounded page of bookmark rows with the stable
+/// bookmark revision, total and continuation flag.
+@derive(std.Json)
+priv struct ReplyBookmarkPageValue {
+    revision: str
+    total: str
+    has_more: bool
+    rows: Vec<ReplyBookmark>
+}
+
+@derive(std.Json)
+priv struct ReplyBookmarkPageResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyBookmarkPageValue
+}
+
+/// Encode one bookmark row as a ReplyBookmark, shared by bookmark.list and
+/// bookmark.page so both produce identical row shapes.
+priv fn reply_bookmark_row(row: WireBookmarkRow) -> ReplyBookmark {
+    match row.location {
+        .Passage { section, offset } => ReplyBookmark {
+            id: reply_u64(row.id),
+            name: row.name.clone(),
+            edition: reply_u64(row.edition),
+            kind: "passage",
+            section: .Some(reply_u64(section)),
+            offset: .Some(reply_u64(offset)),
+            page: .None,
+            layout: .None
+        }
+        .Page { page } => ReplyBookmark {
+            id: reply_u64(row.id),
+            name: row.name.clone(),
+            edition: reply_u64(row.edition),
+            kind: "page",
+            section: .None,
+            offset: .None,
+            page: .Some(reply_u64(page)),
+            layout: .None
+        }
+        .PageLayout { page, layout } => {
+            let wire_layout: Option<str> = if layout == 0 { .None } else { .Some(reply_u64(layout)) }
+            ReplyBookmark {
                 id: reply_u64(row.id),
                 name: row.name.clone(),
                 edition: reply_u64(row.edition),
@@ -1203,28 +1418,38 @@ pub fn wire_bookmark_list(id: u64, session: u64, bookmarks: [WireBookmarkRow]) -
                 section: .None,
                 offset: .None,
                 page: .Some(reply_u64(page)),
-                layout: .None
-            }
-            .PageLayout { page, layout } => {
-                let wire_layout: Option<str> = if layout == 0 { .None } else { .Some(reply_u64(layout)) }
-                ReplyBookmark {
-                    id: reply_u64(row.id),
-                    name: row.name.clone(),
-                    edition: reply_u64(row.edition),
-                    kind: "page",
-                    section: .None,
-                    offset: .None,
-                    page: .Some(reply_u64(page)),
-                    layout: move wire_layout
-                }
+                layout: move wire_layout
             }
         }
-        wire_bookmarks.push(move entry)
     }
-    std.json.encode(ReplyBookmarkListResult {
+}
+
+/// Return the encoded UTF-8 byte length of one bookmark row, including the
+/// separating comma. Used by the session for page byte budgeting so a page
+/// reply stays within the bridge's 65,536-byte cap even when bookmark names
+/// are long or contain JSON-escaped characters.
+pub fn wire_bookmark_row_bytes(row: WireBookmarkRow) -> u64 {
+    let encoded = std.json.encode(reply_bookmark_row(row))
+    encoded.len() + 1
+}
+
+/// Encode a bookmark.page reply: one bounded page of bookmark rows with the
+/// stable bookmark revision, total and continuation flag. Row shapes are
+/// identical to bookmark.list. Read-only: null change and no event.
+pub fn wire_bookmark_page(id: u64, session: u64, revision: u64, total: u64, has_more: bool, rows: [WireBookmarkRow]) -> str {
+    let wire_rows: Vec<ReplyBookmark> = Vec.new()
+    for row in rows {
+        wire_rows.push(reply_bookmark_row(row))
+    }
+    std.json.encode(ReplyBookmarkPageResult {
         v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
         status: "applied", change: .None,
-        value: ReplyBookmarkListValue { bookmarks: move wire_bookmarks }
+        value: ReplyBookmarkPageValue {
+            revision: reply_u64(revision),
+            total: reply_u64(total),
+            has_more,
+            rows: move wire_rows
+        }
     })
 }
 

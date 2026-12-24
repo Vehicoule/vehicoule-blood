@@ -1,0 +1,628 @@
+namespace app
+
+// Bounded page wire commands: queue.page, playlist.directory_page and
+// bookmark.page. These tests cover strict decode validation, stable snapshot
+// revision fencing, page caps, byte budgeting against the 65,536-byte bridge
+// reply cap, legacy list byte-for-byte preservation, and 2000-row walks.
+
+priv fn paging_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn paging_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn paging_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn paging_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(paging_hello(1))
+    let _ = w.dispatch(paging_attach(2))
+    w
+}
+
+priv fn paging_decode_error(data: str, expected: WireDecodeError) -> bool {
+    let result = try WireCommand.decode(data)
+    match result {
+        .Err(actual) => actual == expected,
+        .Ok(_) => false
+    }
+}
+
+// --- Strict decode validation ---
+
+test "wire queue.page decodes strict bounded window with optional revision and includeMode" {
+    let minimal = WireCommand.decode(paging_cmd(7, "queue.page", "{\"start\":\"0\",\"limit\":\"50\"}"))?
+    let .QueuePage { args: min_args } = minimal.op else { fail NotFound {} }
+    assert min_args.start == 0 && min_args.limit == 50
+    assert min_args.revision.is_none() && !min_args.include_mode
+
+    let full = WireCommand.decode(paging_cmd(8, "queue.page", "{\"start\":\"128\",\"limit\":\"64\",\"revision\":\"3\",\"includeMode\":true}"))?
+    let .QueuePage { args: full_args } = full.op else { fail NotFound {} }
+    assert full_args.start == 128 && full_args.limit == 64
+    assert full_args.revision == .Some(3) && full_args.include_mode
+
+    let max_u64 = WireCommand.decode(paging_cmd(9, "queue.page", "{\"start\":\"18446744073709551615\",\"limit\":\"18446744073709551615\"}"))?
+    let .QueuePage { args: max_args } = max_u64.op else { fail NotFound {} }
+    assert max_args.start == std.u64.MAX && max_args.limit == std.u64.MAX
+
+    for malformed in [
+        "{}",
+        "{\"start\":\"0\"}",
+        "{\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"extra\":true}",
+        "{\"start\":0,\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":50}",
+        "{\"start\":\"01\",\"limit\":\"50\"}",
+        "{\"start\":\"-1\",\"limit\":\"50\"}",
+        "{\"start\":\"\",\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"revision\":\"01\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"revision\":3}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"includeMode\":\"true\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"includeMode\":1}"
+    ] {
+        let expected = if malformed.contains("extra") { WireDecodeError.UnknownField } else { WireDecodeError.Malformed }
+        assert paging_decode_error(paging_cmd(10, "queue.page", malformed), expected)
+    }
+    assert paging_decode_error(
+        paging_cmd(11, "queue.page", "{\"start\":\"0\",\"start\":\"1\",\"limit\":\"50\"}"),
+        WireDecodeError.DuplicateField
+    )
+    assert paging_decode_error(
+        paging_cmd(12, "queue.page", "{\"start\":\"18446744073709551616\",\"limit\":\"50\"}"),
+        WireDecodeError.Overflow
+    )
+}
+
+test "wire playlist.directory_page decodes strict bounded window with optional revision" {
+    let minimal = WireCommand.decode(paging_cmd(7, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"50\"}"))?
+    let .PlaylistDirectoryPage { args: min_args } = minimal.op else { fail NotFound {} }
+    assert min_args.start == 0 && min_args.limit == 50 && min_args.revision.is_none()
+
+    let full = WireCommand.decode(paging_cmd(8, "playlist.directory_page", "{\"start\":\"128\",\"limit\":\"64\",\"revision\":\"5\"}"))?
+    let .PlaylistDirectoryPage { args: full_args } = full.op else { fail NotFound {} }
+    assert full_args.start == 128 && full_args.limit == 64 && full_args.revision == .Some(5)
+
+    for malformed in [
+        "{}",
+        "{\"start\":\"0\"}",
+        "{\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"extra\":true}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"playlist\":\"1\"}",
+        "{\"start\":0,\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"revision\":\"01\"}"
+    ] {
+        let expected = if malformed.contains("extra") || malformed.contains("playlist") { WireDecodeError.UnknownField } else { WireDecodeError.Malformed }
+        assert paging_decode_error(paging_cmd(10, "playlist.directory_page", malformed), expected)
+    }
+    assert paging_decode_error(
+        paging_cmd(11, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"50\",\"limit\":\"60\"}"),
+        WireDecodeError.DuplicateField
+    )
+}
+
+test "wire bookmark.page decodes strict bounded window with optional revision and edition" {
+    let minimal = WireCommand.decode(paging_cmd(7, "bookmark.page", "{\"start\":\"0\",\"limit\":\"50\"}"))?
+    let .BookmarkPage { args: min_args } = minimal.op else { fail NotFound {} }
+    assert min_args.start == 0 && min_args.limit == 50
+    assert min_args.revision.is_none() && min_args.edition.is_none()
+
+    let full = WireCommand.decode(paging_cmd(8, "bookmark.page", "{\"start\":\"128\",\"limit\":\"64\",\"revision\":\"2\",\"edition\":\"7\"}"))?
+    let .BookmarkPage { args: full_args } = full.op else { fail NotFound {} }
+    assert full_args.start == 128 && full_args.limit == 64
+    assert full_args.revision == .Some(2) && full_args.edition == .Some(7)
+
+    for malformed in [
+        "{}",
+        "{\"start\":\"0\"}",
+        "{\"limit\":\"50\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"extra\":true}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"edition\":\"01\"}",
+        "{\"start\":\"0\",\"limit\":\"50\",\"edition\":7}"
+    ] {
+        let expected = if malformed.contains("extra") { WireDecodeError.UnknownField } else { WireDecodeError.Malformed }
+        assert paging_decode_error(paging_cmd(10, "bookmark.page", malformed), expected)
+    }
+    assert paging_decode_error(
+        paging_cmd(11, "bookmark.page", "{\"start\":\"0\",\"limit\":\"50\",\"revision\":\"1\",\"revision\":\"2\"}"),
+        WireDecodeError.DuplicateField
+    )
+}
+
+// --- queue.page dispatch ---
+
+test "wire queue.page pages queue entries with stable revision and includeMode" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(paging_cmd(4, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let _ = w.dispatch(paging_cmd(5, "queue.enqueue", "{\"track_id\":\"42\"}"))
+
+    // First page: two rows, has_more, revision 3 (three enqueues).
+    let first = w.dispatch(paging_cmd(6, "queue.page", "{\"start\":\"0\",\"limit\":\"2\"}"))
+    assert first.len() == 1
+    assert first[0].contains("\"status\":\"applied\"")
+    assert first[0].contains("\"change\":null")
+    assert first[0].contains("\"revision\":\"3\"")
+    assert first[0].contains("\"total\":\"3\"")
+    assert first[0].contains("\"has_more\":true")
+    assert first[0].contains("\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"}]")
+    assert first[0].contains("\"selected\":null")
+    assert first[0].contains("\"active\":null")
+    assert !first[0].contains("\"shuffle\"")
+
+    // Second page continues in stable order without has_more.
+    let second = w.dispatch(paging_cmd(7, "queue.page", "{\"start\":\"2\",\"limit\":\"2\"}"))
+    assert second.len() == 1
+    assert second[0].contains("\"has_more\":false")
+    assert second[0].contains("\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\"}]")
+
+    // A matching revision continues the read.
+    let continued = w.dispatch(paging_cmd(8, "queue.page", "{\"start\":\"2\",\"limit\":\"2\",\"revision\":\"3\"}"))
+    assert continued.len() == 1
+    assert continued[0].contains("\"status\":\"applied\"")
+
+    // includeMode adds shuffle and repeat without disturbing other fields.
+    let with_mode = w.dispatch(paging_cmd(9, "queue.page", "{\"start\":\"0\",\"limit\":\"2\",\"includeMode\":true}"))
+    assert with_mode.len() == 1
+    assert with_mode[0].contains("\"shuffle\":false")
+    assert with_mode[0].contains("\"repeat\":\"off\"")
+    assert with_mode[0].contains("\"revision\":\"3\"")
+
+    // Page reads emit no event and consume no seq: the next mutation is seq 4.
+    let extra = w.dispatch(paging_cmd(10, "queue.enqueue", "{\"track_id\":\"9\"}"))
+    assert extra.len() == 2 && extra[1].contains("\"seq\":\"4\"")
+}
+
+test "wire queue.page refuses stale revision after queue mutation" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let page = w.dispatch(paging_cmd(4, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert page[0].contains("\"revision\":\"1\"")
+
+    // A queue mutation bumps the revision; the old one is refused.
+    let _ = w.dispatch(paging_cmd(5, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let stale = w.dispatch(paging_cmd(6, "queue.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert stale.len() == 1
+    assert stale[0].contains("\"status\":\"refused\"")
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+
+    // The current revision reads fine.
+    let fresh = w.dispatch(paging_cmd(7, "queue.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert fresh.len() == 1
+    assert fresh[0].contains("\"status\":\"applied\"")
+    assert fresh[0].contains("\"total\":\"2\"")
+}
+
+test "wire queue.page refuses stale client and caps at MAX_BROWSE_PAGE" {
+    let w = paging_session()
+    for i in 0..(MAX_BROWSE_PAGE + 10) {
+        let _ = w.model.enqueue(vehicoule.Recording { id: i })?
+    }
+
+    // Stale client is refused before any paging logic runs.
+    let stale_client = paging_cmd(3, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}").replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    let refused = w.dispatch(stale_client)
+    assert refused.len() == 1 && refused[0].contains("stale_client")
+
+    // A huge limit is capped at MAX_BROWSE_PAGE.
+    let first = w.dispatch(paging_cmd(4, "queue.page", "{\"start\":\"0\",\"limit\":\"10000\"}"))
+    assert first.len() == 1
+    assert first[0].contains("\"total\":\"138\"")
+    assert first[0].contains("\"has_more\":true")
+    assert first[0].split("\"track_id\":").len() == MAX_BROWSE_PAGE + 1
+
+    // The remaining rows fit on the next page.
+    let rest = w.dispatch(paging_cmd(5, "queue.page", "{\"start\":\"128\",\"limit\":\"10000\"}"))
+    assert rest[0].contains("\"has_more\":false")
+    assert rest[0].split("\"track_id\":").len() == 11
+}
+
+test "wire queue.page walks 2000 rows in bounded pages" {
+    let w = paging_session()
+    for i in 0..2000 {
+        let _ = w.model.enqueue(vehicoule.Recording { id: 1000 + i })?
+    }
+    let seen = 0u64
+    let start = 0u64
+    loop {
+        let id = 10 + start
+        let id_str = ""
+        id_str.push_u64(id)
+        let start_str = ""
+        start_str.push_u64(start)
+        let args = "{\"start\":\"${start_str}\",\"limit\":\"128\"}"
+        let replies = w.dispatch(paging_cmd(id, "queue.page", args))
+        assert replies.len() == 1
+        let body = replies[0]
+        assert body.contains("\"status\":\"applied\"")
+        let row_count = body.split("\"track_id\":").len() - 1
+        seen += row_count
+        if !body.contains("\"has_more\":true") { break }
+        start += 128
+        if start > 2000 { assert false; return }
+    }
+    assert seen == 2000
+}
+
+test "wire queue.page on empty queue returns zero rows without has_more" {
+    let w = paging_session()
+    let page = w.dispatch(paging_cmd(3, "queue.page", "{\"start\":\"0\",\"limit\":\"50\"}"))
+    assert page.len() == 1
+    assert page[0].contains("\"total\":\"0\"")
+    assert page[0].contains("\"has_more\":false")
+    assert page[0].contains("\"rows\":[]")
+    assert page[0].contains("\"revision\":\"0\"")
+}
+
+test "wire queue.page preserves legacy queue.list byte-for-byte" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(paging_cmd(4, "queue.enqueue", "{\"track_id\":\"7\"}"))
+
+    // Legacy queue.list is unchanged by the additive queue.page.
+    let legacy = w.dispatch(paging_cmd(5, "queue.list", "{}"))
+    assert legacy.len() == 1
+    assert legacy[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"}]")
+    assert !legacy[0].contains("\"revision\"")
+    assert !legacy[0].contains("\"has_more\"")
+    assert !legacy[0].contains("\"total\"")
+
+    // Legacy queue.list with includeMode is also unchanged.
+    let legacy_mode = w.dispatch(paging_cmd(6, "queue.list", "{\"includeMode\":true}"))
+    assert legacy_mode.len() == 1
+    assert legacy_mode[0].contains("\"shuffle\":false")
+    assert legacy_mode[0].contains("\"repeat\":\"off\"")
+    assert !legacy_mode[0].contains("\"revision\"")
+}
+
+// --- playlist.directory_page dispatch ---
+
+test "wire playlist.directory_page pages playlist summaries with stable revision" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "playlist.create", "{\"name\":\"Alpha\"}"))
+    let _ = w.dispatch(paging_cmd(4, "playlist.create", "{\"name\":\"Beta\"}"))
+    let _ = w.dispatch(paging_cmd(5, "playlist.create", "{\"name\":\"Gamma\"}"))
+
+    let first = w.dispatch(paging_cmd(6, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"2\"}"))
+    assert first.len() == 1
+    assert first[0].contains("\"status\":\"applied\"")
+    assert first[0].contains("\"change\":null")
+    assert first[0].contains("\"revision\":\"3\"")
+    assert first[0].contains("\"total\":\"3\"")
+    assert first[0].contains("\"has_more\":true")
+    assert first[0].contains("\"rows\":[{\"id\":\"1\",\"name\":\"Alpha\",\"revision\":\"1\",\"count\":\"0\"},{\"id\":\"2\",\"name\":\"Beta\",\"revision\":\"2\",\"count\":\"0\"}]")
+
+    let second = w.dispatch(paging_cmd(7, "playlist.directory_page", "{\"start\":\"2\",\"limit\":\"2\"}"))
+    assert second.len() == 1
+    assert second[0].contains("\"has_more\":false")
+    assert second[0].contains("\"rows\":[{\"id\":\"3\",\"name\":\"Gamma\",\"revision\":\"3\",\"count\":\"0\"}]")
+
+    // A matching revision continues the read.
+    let continued = w.dispatch(paging_cmd(8, "playlist.directory_page", "{\"start\":\"2\",\"limit\":\"2\",\"revision\":\"3\"}"))
+    assert continued.len() == 1 && continued[0].contains("\"status\":\"applied\"")
+
+    // Page reads consume no seq: the next mutation is seq 4.
+    let extra = w.dispatch(paging_cmd(9, "playlist.create", "{\"name\":\"Delta\"}"))
+    assert extra.len() == 2 && extra[1].contains("\"seq\":\"4\"")
+}
+
+test "wire playlist.directory_page refuses stale revision after playlist mutation" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "playlist.create", "{\"name\":\"Alpha\"}"))
+    let page = w.dispatch(paging_cmd(4, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert page[0].contains("\"revision\":\"1\"")
+
+    // A playlist mutation bumps the directory revision.
+    let _ = w.dispatch(paging_cmd(5, "playlist.create", "{\"name\":\"Beta\"}"))
+    let stale = w.dispatch(paging_cmd(6, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert stale.len() == 1
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+
+    let fresh = w.dispatch(paging_cmd(7, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert fresh.len() == 1 && fresh[0].contains("\"total\":\"2\"")
+}
+
+test "wire playlist.directory_page bounds bytes with long names and caps rows" {
+    let w = paging_session()
+    // Seed playlists directly on the model with long names that would overflow
+    // the 64 KiB reply cap if all 128 rows were encoded.
+    let long_name = ""
+    for _ in 0..2000 { long_name.push("x") }
+    for i in 0..(MAX_BROWSE_PAGE + 10) {
+        let playlist = vehicoule.Playlist { id: i + 1 }
+        let _ = w.model.create_playlist(playlist, long_name.clone())
+    }
+
+    let first = w.dispatch(paging_cmd(3, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10000\"}"))
+    assert first.len() == 1
+    // The reply must stay within the 65,536-byte bridge cap.
+    assert first[0].len() <= 65536
+    // Byte bounding stops before MAX_BROWSE_PAGE rows when names are long.
+    assert first[0].contains("\"has_more\":true")
+    let row_count = first[0].split("\"name\":").len() - 1
+    assert row_count < MAX_BROWSE_PAGE
+    assert row_count > 0
+
+    // Every row still carries the full long name; nothing is truncated.
+    assert first[0].contains(long_name)
+}
+
+test "wire playlist.directory_page walks 2000 playlists in bounded pages" {
+    let w = paging_session()
+    for i in 0..2000 {
+        let playlist = vehicoule.Playlist { id: i + 1 }
+        let name = ""
+        name.push_u64(i)
+        let _ = w.model.create_playlist(playlist, name)
+    }
+    let seen = 0u64
+    let start = 0u64
+    loop {
+        let id = 10 + start
+        let start_str = ""
+        start_str.push_u64(start)
+        let args = "{\"start\":\"${start_str}\",\"limit\":\"128\"}"
+        let replies = w.dispatch(paging_cmd(id, "playlist.directory_page", args))
+        assert replies.len() == 1
+        let body = replies[0]
+        assert body.contains("\"status\":\"applied\"")
+        assert body.len() <= 65536
+        let row_count = body.split("\"name\":").len() - 1
+        seen += row_count
+        if !body.contains("\"has_more\":true") { break }
+        start += 128
+        if start > 2000 { assert false; return }
+    }
+    assert seen == 2000
+}
+
+test "wire playlist.directory_page on empty directory returns zero rows" {
+    let w = paging_session()
+    let page = w.dispatch(paging_cmd(3, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"50\"}"))
+    assert page.len() == 1
+    assert page[0].contains("\"total\":\"0\"")
+    assert page[0].contains("\"has_more\":false")
+    assert page[0].contains("\"rows\":[]")
+    assert page[0].contains("\"revision\":\"0\"")
+}
+
+test "wire playlist.directory_page preserves legacy playlist.list byte-for-byte" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "playlist.create", "{\"name\":\"Alpha\"}"))
+    let _ = w.dispatch(paging_cmd(4, "playlist.create", "{\"name\":\"Beta\"}"))
+
+    let legacy = w.dispatch(paging_cmd(5, "playlist.list", "{}"))
+    assert legacy.len() == 1
+    assert legacy[0].contains("\"playlists\":[{\"id\":\"1\",\"name\":\"Alpha\",\"revision\":\"1\",\"count\":\"0\"},{\"id\":\"2\",\"name\":\"Beta\",\"revision\":\"2\",\"count\":\"0\"}]")
+    assert !legacy[0].contains("\"has_more\"")
+    assert !legacy[0].contains("\"total\"")
+    assert !legacy[0].contains("\"rows\"")
+}
+
+// --- bookmark.page dispatch ---
+
+test "wire bookmark.page pages bookmarks with stable revision and edition filter" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "bookmark.add", "{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"page\":\"4\"}"))
+    let _ = w.dispatch(paging_cmd(4, "bookmark.add", "{\"id\":\"2\",\"name\":\"Two\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))
+    let _ = w.dispatch(paging_cmd(5, "bookmark.add", "{\"id\":\"3\",\"name\":\"Three\",\"edition\":\"8\",\"page\":\"9\",\"layout\":\"40\"}"))
+
+    // Unfiltered: all three bookmarks in insertion order.
+    let all = w.dispatch(paging_cmd(6, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert all.len() == 1
+    assert all[0].contains("\"revision\":\"3\"")
+    assert all[0].contains("\"total\":\"3\"")
+    assert all[0].contains("\"has_more\":false")
+    assert all[0].contains("\"rows\":[{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"4\"},{\"id\":\"2\",\"name\":\"Two\",\"edition\":\"7\",\"kind\":\"passage\",\"section\":\"2\",\"offset\":\"14\"},{\"id\":\"3\",\"name\":\"Three\",\"edition\":\"8\",\"kind\":\"page\",\"page\":\"9\",\"layout\":\"40\"}]")
+
+    // Edition filter matches bookmark.list semantics.
+    let filtered = w.dispatch(paging_cmd(7, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"edition\":\"7\"}"))
+    assert filtered.len() == 1
+    assert filtered[0].contains("\"total\":\"2\"")
+    assert filtered[0].contains("\"id\":\"1\"")
+    assert filtered[0].contains("\"id\":\"2\"")
+    assert !filtered[0].contains("\"id\":\"3\"")
+
+    // Paging through the filtered set.
+    let page_one = w.dispatch(paging_cmd(8, "bookmark.page", "{\"start\":\"0\",\"limit\":\"1\",\"edition\":\"7\"}"))
+    assert page_one[0].contains("\"has_more\":true")
+    assert page_one[0].contains("\"total\":\"2\"")
+    let page_two = w.dispatch(paging_cmd(9, "bookmark.page", "{\"start\":\"1\",\"limit\":\"1\",\"edition\":\"7\"}"))
+    assert page_two[0].contains("\"has_more\":false")
+
+    // A matching revision continues the read.
+    let continued = w.dispatch(paging_cmd(10, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"3\"}"))
+    assert continued.len() == 1 && continued[0].contains("\"status\":\"applied\"")
+
+    // Page reads consume no seq: the next mutation is seq 4.
+    let extra = w.dispatch(paging_cmd(11, "bookmark.add", "{\"id\":\"4\",\"name\":\"Four\",\"edition\":\"7\",\"page\":\"1\"}"))
+    assert extra.len() == 2 && extra[1].contains("\"seq\":\"4\"")
+}
+
+test "wire bookmark.page refuses stale revision after bookmark mutation" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "bookmark.add", "{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"page\":\"4\"}"))
+    let page = w.dispatch(paging_cmd(4, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert page[0].contains("\"revision\":\"1\"")
+
+    let _ = w.dispatch(paging_cmd(5, "bookmark.add", "{\"id\":\"2\",\"name\":\"Two\",\"edition\":\"7\",\"page\":\"5\"}"))
+    let stale = w.dispatch(paging_cmd(6, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert stale.len() == 1
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+
+    let fresh = w.dispatch(paging_cmd(7, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert fresh.len() == 1 && fresh[0].contains("\"total\":\"2\"")
+}
+
+test "wire bookmark.page bounds bytes with long names and caps rows" {
+    let w = paging_session()
+    let long_name = ""
+    for _ in 0..2000 { long_name.push("y") }
+    for i in 0..(MAX_BROWSE_PAGE + 10) {
+        let _ = w.model.add_bookmark(
+            vehicoule.BookmarkId { id: i + 1 },
+            long_name.clone(),
+            .Page { layout: vehicoule.Layout { edition: vehicoule.Edition { id: 7 }, id: 0 }, page: i }
+        )
+    }
+
+    let first = w.dispatch(paging_cmd(3, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10000\"}"))
+    assert first.len() == 1
+    assert first[0].len() <= 65536
+    assert first[0].contains("\"has_more\":true")
+    let row_count = first[0].split("\"name\":").len() - 1
+    assert row_count < MAX_BROWSE_PAGE
+    assert row_count > 0
+    assert first[0].contains(long_name)
+}
+
+test "wire bookmark.page walks 2000 bookmarks in bounded pages" {
+    let w = paging_session()
+    for i in 0..2000 {
+        let name = ""
+        name.push_u64(i)
+        let _ = w.model.add_bookmark(
+            vehicoule.BookmarkId { id: i + 1 },
+            name,
+            .Page { layout: vehicoule.Layout { edition: vehicoule.Edition { id: 7 }, id: 0 }, page: i }
+        )
+    }
+    let seen = 0u64
+    let start = 0u64
+    loop {
+        let id = 10 + start
+        let start_str = ""
+        start_str.push_u64(start)
+        let args = "{\"start\":\"${start_str}\",\"limit\":\"128\"}"
+        let replies = w.dispatch(paging_cmd(id, "bookmark.page", args))
+        assert replies.len() == 1
+        let body = replies[0]
+        assert body.contains("\"status\":\"applied\"")
+        assert body.len() <= 65536
+        let row_count = body.split("\"name\":").len() - 1
+        seen += row_count
+        if !body.contains("\"has_more\":true") { break }
+        start += 128
+        if start > 2000 { assert false; return }
+    }
+    assert seen == 2000
+}
+
+test "wire bookmark.page on empty bookmarks returns zero rows" {
+    let w = paging_session()
+    let page = w.dispatch(paging_cmd(3, "bookmark.page", "{\"start\":\"0\",\"limit\":\"50\"}"))
+    assert page.len() == 1
+    assert page[0].contains("\"total\":\"0\"")
+    assert page[0].contains("\"has_more\":false")
+    assert page[0].contains("\"rows\":[]")
+    assert page[0].contains("\"revision\":\"0\"")
+}
+
+test "wire bookmark.page row shapes are identical to bookmark.list" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "bookmark.add", "{\"id\":\"1\",\"name\":\"Legacy\",\"edition\":\"7\",\"page\":\"4\"}"))
+    let _ = w.dispatch(paging_cmd(4, "bookmark.add", "{\"id\":\"2\",\"name\":\"Zero\",\"edition\":\"7\",\"page\":\"5\",\"layout\":\"0\"}"))
+    let _ = w.dispatch(paging_cmd(5, "bookmark.add", "{\"id\":\"3\",\"name\":\"Forty\",\"edition\":\"7\",\"page\":\"6\",\"layout\":\"40\"}"))
+    let _ = w.dispatch(paging_cmd(6, "bookmark.add", "{\"id\":\"4\",\"name\":\"Passage\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))
+
+    let listed = w.dispatch(paging_cmd(7, "bookmark.list", "{}"))
+    let paged = w.dispatch(paging_cmd(8, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert listed.len() == 1 && paged.len() == 1
+
+    // Extract the row arrays from both replies and compare them directly.
+    let list_rows = listed[0].split("\"bookmarks\":[")[1].split("]")[0]
+    let page_rows = paged[0].split("\"rows\":[")[1].split("]")[0]
+    assert list_rows == page_rows
+}
+
+test "wire bookmark.page preserves legacy bookmark.list byte-for-byte" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "bookmark.add", "{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"page\":\"4\"}"))
+
+    let legacy = w.dispatch(paging_cmd(4, "bookmark.list", "{}"))
+    assert legacy.len() == 1
+    assert legacy[0].contains("\"bookmarks\":[{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"4\"}]")
+    assert !legacy[0].contains("\"has_more\"")
+    assert !legacy[0].contains("\"total\"")
+    assert !legacy[0].contains("\"revision\"")
+    assert !legacy[0].contains("\"rows\"")
+}
+
+// --- Revision domain isolation ---
+
+test "wire page revisions are domain-isolated across queue, playlists and bookmarks" {
+    let w = paging_session()
+    let _ = w.dispatch(paging_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(paging_cmd(4, "playlist.create", "{\"name\":\"Alpha\"}"))
+    let _ = w.dispatch(paging_cmd(5, "bookmark.add", "{\"id\":\"1\",\"name\":\"One\",\"edition\":\"7\",\"page\":\"4\"}"))
+
+    // Each domain starts at revision 1 after its first mutation.
+    let queue_page = w.dispatch(paging_cmd(6, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert queue_page[0].contains("\"revision\":\"1\"")
+    let dir_page = w.dispatch(paging_cmd(7, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert dir_page[0].contains("\"revision\":\"1\"")
+    let bm_page = w.dispatch(paging_cmd(8, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert bm_page[0].contains("\"revision\":\"1\"")
+
+    // A queue mutation bumps only the queue revision.
+    let _ = w.dispatch(paging_cmd(9, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let queue_after = w.dispatch(paging_cmd(10, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert queue_after[0].contains("\"revision\":\"2\"")
+    let dir_after = w.dispatch(paging_cmd(11, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert dir_after[0].contains("\"status\":\"applied\"")
+    let bm_after = w.dispatch(paging_cmd(12, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert bm_after[0].contains("\"status\":\"applied\"")
+
+    // A bookmark mutation bumps only the bookmark revision.
+    let _ = w.dispatch(paging_cmd(13, "bookmark.add", "{\"id\":\"2\",\"name\":\"Two\",\"edition\":\"7\",\"page\":\"5\"}"))
+    let bm_after2 = w.dispatch(paging_cmd(14, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert bm_after2[0].contains("\"revision\":\"2\"")
+    let queue_after2 = w.dispatch(paging_cmd(15, "queue.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert queue_after2[0].contains("\"status\":\"applied\"")
+    let dir_after2 = w.dispatch(paging_cmd(16, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert dir_after2[0].contains("\"status\":\"applied\"")
+
+    // A playlist mutation bumps only the playlist directory revision.
+    let _ = w.dispatch(paging_cmd(17, "playlist.create", "{\"name\":\"Beta\"}"))
+    let dir_after3 = w.dispatch(paging_cmd(18, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert dir_after3[0].contains("\"revision\":\"2\"")
+    let queue_after3 = w.dispatch(paging_cmd(19, "queue.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert queue_after3[0].contains("\"status\":\"applied\"")
+    let bm_after3 = w.dispatch(paging_cmd(20, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert bm_after3[0].contains("\"status\":\"applied\"")
+}
+
+// --- Stale client and cross-domain refusal ---
+
+test "wire page ops refuse stale client across all three domains" {
+    let w = paging_session()
+    let cases: Vec<str> = [
+        paging_cmd(3, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}"),
+        paging_cmd(4, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\"}"),
+        paging_cmd(5, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}")
+    ]
+    for cmd in cases {
+        let stale = cmd.replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+        let replies = w.dispatch(stale)
+        assert replies.len() == 1
+        assert replies[0].contains("stale_client")
+    }
+}
+
+test "wire page ops refuse wrong session envelope" {
+    let w = paging_session()
+    let cases: Vec<str> = [
+        paging_cmd(3, "queue.page", "{\"start\":\"0\",\"limit\":\"10\"}"),
+        paging_cmd(4, "playlist.directory_page", "{\"start\":\"0\",\"limit\":\"10\"}"),
+        paging_cmd(5, "bookmark.page", "{\"start\":\"0\",\"limit\":\"10\"}")
+    ]
+    for cmd in cases {
+        let wrong = cmd.replace("\"session\":\"6\",\"client\"", "\"session\":\"99\",\"client\"")
+        let replies = w.dispatch(wrong)
+        assert replies.len() == 1
+        assert replies[0].contains("stale_client")
+    }
+}
