@@ -29,7 +29,6 @@ pub fn check_e2e_journey(session: u64, mut out: [u8], persisted: bool) -> u8 nee
 
 priv fn e2e_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.mem.Arena } fails { vehicoule.BindConflict, vehicoule.InvalidProviderRefsSnapshot, vehicoule.InvalidStreamSnapshot, vehicoule.InvalidLibrarySnapshot, vehicoule.InvalidSession, vehicoule.InvalidDeviceSettings, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.QueueExhausted, std.Malformed, std.json.Bad } {
     let plugin_ytm = "org.vehicoule.ytm"
-    let plugin_lrclib = "org.vehicoule.lrclib"
     let ytm = vehicoule.Provider { id: 2 }
     let lrclib = vehicoule.Provider { id: 1 }
     let media = "BSTsnWoslP4"
