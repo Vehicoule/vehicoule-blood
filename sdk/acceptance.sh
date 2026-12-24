@@ -60,8 +60,13 @@ for lib in libvehicoule_blood.dylib libvehicoule_owner.dylib libvehicoule_provid
     path="$dist_macos/$lib"
     [ -f "$path" ] || fail "missing SDK library: $path"
     [ -s "$path" ] || fail "empty SDK library: $path"
+    codesign --verify --strict "$path"
     echo "    ok: $lib"
 done
+
+# Load the actual distribution before Flutter tests stage their own copies.
+"$timer" -k 5 "$timeout_seconds" dart "$sdk_dir/vehicoule_blood_sdk_validation_test.dart" \
+    "$dist_macos/libvehicoule_owner.dylib"
 
 # --- Step 3: Verify Flutter app -----------------------------------------------
 [ -d "$flutter_dir" ] || fail "Flutter app not found at $flutter_dir (set VEHICOULE_FLUTTER)"

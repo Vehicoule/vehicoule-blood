@@ -43,9 +43,16 @@ export VCP_BLOOD_PLUGINS
 
 VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_lyrics_search vcp_last_error vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist vcp_catalog_explore vcp_catalog_moods_genres vcp_catalog_category vcp_artwork vcp_resolve_playback_url vcp_close"
 
+# Changing the Mach-O install name invalidates the linker signature.
+finalize_dylib() {
+    install_name_tool -id "@loader_path/${1##*/}" "$1"
+    codesign --force --sign - --timestamp=none "$1"
+    codesign --verify --strict "$1"
+}
+
 build_providers_macos() {
     [ "$(uname -s)" = Darwin ] || fail "providers-macos requires macOS"
-    for tool in cargo rustc git tar nm install_name_tool; do
+    for tool in cargo rustc git tar nm install_name_tool codesign; do
         command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
     done
 
@@ -88,7 +95,7 @@ build_providers_macos() {
         cp "$dylib" "$dest"
     )
 
-    install_name_tool -id "@loader_path/libvehicoule_providers.dylib" "$dest"
+    finalize_dylib "$dest"
 
     syms=$(nm -gU "$dest")
     for sym in $VCP_SYMBOLS; do
@@ -105,7 +112,7 @@ run_provider_dart_test() {
 
 build_bridge_macos() {
     [ "$(uname -s)" = Darwin ] || fail "macos bridge build requires macOS"
-    for tool in blood cc install_name_tool nm; do
+    for tool in blood cc install_name_tool nm codesign; do
         command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
     done
 
@@ -118,16 +125,14 @@ build_bridge_macos() {
             --emit cdylib \
             --emit-header "$tmp/probe.h" \
             -o "$dist_macos/libvehicoule_blood.dylib"
-        install_name_tool -id "@loader_path/libvehicoule_blood.dylib" \
-            "$dist_macos/libvehicoule_blood.dylib"
+        finalize_dylib "$dist_macos/libvehicoule_blood.dylib"
         cc -dynamiclib -std=c11 -Wall -Wextra -Wpedantic -Werror \
             -DVCA_PRODUCTION=1 \
             -I"$tmp" "$repo/probes/bridge/async.c" \
             "$dist_macos/libvehicoule_blood.dylib" \
             -o "$dist_macos/libvehicoule_owner.dylib" \
             -Wl,-rpath,@loader_path
-        install_name_tool -id "@loader_path/libvehicoule_owner.dylib" \
-            "$dist_macos/libvehicoule_owner.dylib"
+        finalize_dylib "$dist_macos/libvehicoule_owner.dylib"
     )
     # Post-build check: the production owner must not export the diagnostic
     # test hooks and must keep every symbol the Dart WireOwner looks up
