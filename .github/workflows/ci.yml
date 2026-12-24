@@ -261,33 +261,29 @@ jobs:
       - name: Ensure Clang and wasm-ld
         run: |
           set -eu
-          # Xcode's clang is the verified Wasm C compiler for the frozen probes.
-          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
-          echo "WASM_CC=/usr/bin/clang" >> "$GITHUB_ENV"
-          wasm_ld=""
-          for candidate in "$(command -v wasm-ld 2>/dev/null || true)" /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/lld/bin/wasm-ld; do
+          # Apple's clang cannot target wasm32; install Homebrew LLVM and LLD
+          # for the frozen Wasm probes, matching the compiler and linker.
+          brew install llvm lld
+          llvm_prefix="$(brew --prefix llvm)"
+          lld_prefix="$(brew --prefix lld)"
+          clang_bin="$llvm_prefix/bin/clang"
+          wasm_ld="$lld_prefix/bin/wasm-ld"
+          for candidate in "$llvm_prefix/bin/wasm-ld" "$lld_prefix/bin/wasm-ld" "$(command -v wasm-ld 2>/dev/null || true)"; do
             if [ -n "$candidate" ] && [ -x "$candidate" ]; then
               wasm_ld="$candidate"
               break
             fi
           done
-          if [ -z "$wasm_ld" ]; then
-            # Homebrew's llvm/lld bottles provide wasm-ld; the macOS runner image
-            # ships an llvm prefix without it, so install lld explicitly.
-            brew install llvm lld
-            for candidate in /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/lld/bin/wasm-ld; do
-              if [ -x "$candidate" ]; then
-                wasm_ld="$candidate"
-                break
-              fi
-            done
-          fi
-          if [ -z "$wasm_ld" ] || [ ! -x "$wasm_ld" ]; then
-            echo "wasm-ld not found after installing llvm and lld" >&2
+          if [ ! -x "$clang_bin" ] || [ ! -x "$wasm_ld" ]; then
+            echo "wasm toolchain missing: clang=$clang_bin wasm-ld=$wasm_ld" >&2
             exit 1
           fi
+          # Native probes keep Xcode's clang; Wasm probes use Homebrew LLVM.
+          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
+          echo "WASM_CC=$clang_bin" >> "$GITHUB_ENV"
           echo "WASM_LD=$wasm_ld" >> "$GITHUB_ENV"
           /usr/bin/clang --version
+          "$clang_bin" --version
           "$wasm_ld" --version
 
       - name: Verify toolchain
