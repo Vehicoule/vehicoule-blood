@@ -13,14 +13,14 @@ Traced production routes for lyrics sync and downloads across the Flutter Blood 
 
 ### Findings (prioritized)
 
-1. **P1 — Addressed: Flutter host now projects lyrics through Blood core when playing.** `fetchLyrics` still obtains provider text directly, but for the active matching load it sends bounded chunks through API v1 `lyrics.project` (`BridgeClient.projectLyrics`), applying the core `LyricsProjection` with load fencing and `Lyrics.parse_lrc` parsing; a rejected synced payload falls back to plain and stale-load refusals surface `unavailable`. When no active load matches the requested track, the bounded provider text is returned without projection. Word-level sync is still not rendered by Flutter.
+1. **P1 — Addressed: Flutter host now projects lyrics through Blood core when playing.** `fetchLyrics` still obtains provider text directly, but for the active matching load it sends bounded chunks through API v1 `lyrics.project` (`BridgeClient.projectLyrics`), applying the core `LyricsProjection` with load fencing and `Lyrics.parse_lrc` parsing; a rejected synced payload falls back to plain and stale-load refusals surface `unavailable`. When no active load matches the requested track, the bounded provider text is returned without projection. Enhanced-LRC word timing is now rendered by Flutter (`lyrics_timing.dart`/`lyrics_pane.dart`).
 
 2. **Source bounds.** Flutter independently validates plain and synced text
    before handing it to the player. It rejects blank variants, more than
    262,144 UTF-8 bytes or more than 4,096 lines. The other variant remains
    available. The active-load projection path now also enforces the core's bounds and parsing.
 
-3. **P2 — No word-level sync surfaced to Flutter.** `ProviderLyricsResult.hasWordSync` is parsed but never used by `fetchLyrics`. The Blood core parses enhanced-LRC `<mm:ss.xx>` word tags into `LyricWord` entries; the Flutter `SyncedLyricsView` only renders line-level timing.
+3. **P2 — Resolved: word-level sync rendered in Flutter.** `lyrics_timing.dart` parses bounded enhanced-LRC `<mm:ss.xx>`/`<mm:ss.xxx>` word timestamps and shifts offsets; `lyrics_pane.dart` highlights past, active and upcoming words on the active line with plain-text fallback and no per-tick rebuild. Visual screenshot approval is still pending on device/renderer.
 
 4. **P2 — No lyrics caching at the host level.** The Flutter `PlaybackShell` caches per-track in Dart, but the host itself has no cache. Every pane open re-calls the provider. The Blood core's `Application.lyrics` stores the timeline on the active load.
 
@@ -30,7 +30,7 @@ Traced production routes for lyrics sync and downloads across the Flutter Blood 
 
 | Layer | Route | Status |
 | --- | --- | --- |
-| Flutter Blood host | Provider downloads: `PlayerActionsController` / `DownloadsFlow` → `_BloodPlayerActionsGateway` and `_BloodPlaybackApi.offlinePage`/`manageDownload` → `BloodDownloadClient` (native methods/events) + `BridgeClient.download.*` + durable `downloads_catalog.json`. Local audio: `LocalAudioPicker` → `importLocalAudio` (OfflineStore) → local catalog → `localTracks`. Playback prefers published download/local copies through `LocalAudioPort.playLocal`. | Working (synthetic tests). Cold start restores host-re-verified published copies via `download.restore`; expired partials are cleaned and listed as retryable failures; a missing/revoked copy falls back to the remote stream when a provider identity exists. |
+| Flutter Blood host | Provider downloads: `PlayerActionsController` / `DownloadsFlow` → `_BloodPlayerActionsGateway` and `_BloodPlaybackApi.offlinePage`/`manageDownload` → `BloodDownloadClient` (native methods/events) + `BridgeClient.download.*` + durable `downloads_catalog.json`. Local audio: `LocalAudioPicker`/`BloodLocalFolderPicker` (folders + scan events) → shared verified `OfflineStore` publish with SHA-256 dedup → local audio catalog v2 + `local_folders_catalog.json` → `localTracks`/`localFolders`, plus `local_file.*` registration/restore. Playback prefers published download/local copies through `LocalAudioPort.playLocal`. | Working (synthetic tests). Cold start restores host-re-verified published copies via `download.restore`; expired partials are cleaned and listed as retryable failures; a missing/revoked copy falls back to the remote stream when a provider identity exists. |
 | Native adapters (macOS/Android) | `org.vehicoule/blood_downloads` + `org.vehicoule/blood_download_events`: native `vcp_resolve_playback_url`, Range resume with restart fallback, streaming SHA-256, re-hash and exclusive publication to `offline-v1/files/<sourceId>.bin`, sidecar metadata, cold-start reconciliation. | Working (loopback/JVM tests only; real provider session handle and on-device publication untested). |
 | Rust reference | `vehicoule-core/src/downloads.rs` `DownloadManager` — `offline_page()`, `manage_download()`, `DownloadParams`, SHA-256 verification, resumable chunked transfers over `vehicoule-egress` | Working. Full implementation with `OfflineAction` (Cancel/Retry/Remove), `OfflineEntry`, `OfflineActionOutcome`. Exposed via `vehicoule-ffi` (`FfiDownloadParams`, `FfiOfflineEntry`, `FfiOfflineAction`). |
 | Blood core | `Download` pure state machine ([core/downloads.blood](../../core/downloads.blood)) — phases `Idle/Active/Paused/Verifying/Published/Cancelled/Failed/Revoked`, `DownloadError.Unsupported`, attempt fencing, `Source.Download` only after verified publication | Working. No I/O; host feeds events. |
@@ -59,6 +59,6 @@ Traced production routes for lyrics sync and downloads across the Flutter Blood 
 | --- | --- | --- |
 | Provider downloads: native transfer, SHA-256 publish, API v1 `download.*`, host pump, Downloads UI and playback | P0 | Resolved with synthetic tests (D64); contract trusted digest/ETag, segmented streams and device verification remain open |
 | Provider download contract limits (no trusted length/digest/ETag/headers; URLs native-only) | P1 | Contract v2 decision in sibling repo; v1 accepts host-measured digests |
-| Local audio imports: folder imports still use legacy Pigeon `AudioImportApi`; device picker/audio untested | P1 | Local folder parity; physical device verification |
-| Lyrics: Flutter projects active-load text through Blood core | Resolved (synthetic) | Word-level sync rendering remains open |
-| Local verified copies / downloads: host catalogs, not Blood core `LocalFiles` API v1 | P2 | Cross-host or Blood-core catalog integration |
+| Local audio imports: single-file and folder imports wired on Blood host (D65); physical pickers/grants/audio untested | P1 | Physical device verification; per-copy removal UI; cold verify needs manifest |
+| Lyrics: Flutter projects active-load text through Blood core and renders word-level timing | Resolved (synthetic) | Visual screenshot approval pending |
+| Local verified copies / downloads: host catalogs plus session `local_file.*` API v1 | Resolved (synthetic) | `local_file.*` best-effort on older servers; `listLocalFiles`/`removeLocalFile` unused by host |
