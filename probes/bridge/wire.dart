@@ -116,6 +116,40 @@ const Set<String> _savedPageValueKeys = <String>{
   'rows',
 };
 const Set<String> _savedRowKeys = <String>{'item', 'favorite'};
+const Set<String> _playlistListValueKeys = <String>{'playlists'};
+const Set<String> _playlistSummaryKeys = <String>{
+  'id',
+  'name',
+  'revision',
+  'count',
+};
+const Set<String> _playlistPageValueKeys = <String>{
+  'rows',
+  'total',
+  'has_more',
+};
+const Set<String> _bookmarkListValueKeys = <String>{'bookmarks'};
+const Set<String> _bookmarkPassageKeys = <String>{
+  'id',
+  'name',
+  'edition',
+  'kind',
+  'section',
+  'offset',
+};
+const Set<String> _bookmarkPageKeys = <String>{
+  'id',
+  'name',
+  'edition',
+  'kind',
+  'page',
+};
+const Set<String> _settingsValueKeys = <String>{
+  'language',
+  'theme',
+  'region',
+  'disabled_providers',
+};
 const Set<String> _favoriteChangeKeys = <String>{'kind', 'item'};
 const Set<String> _saveChangeKeys = <String>{'kind', 'item'};
 const Set<String> _playbackChangeKeys = <String>{'kind', 'playing', 'active'};
@@ -126,11 +160,55 @@ const Set<String> _enqueuedChangeKeys = <String>{
   'queue_len',
 };
 const Set<String> _removedChangeKeys = <String>{'kind', 'entry', 'queue_len'};
+const Set<String> _queueMovedChangeKeys = <String>{'kind', 'entry', 'before'};
+const Set<String> _queueModeChangeKeys = <String>{'kind', 'shuffle', 'repeat'};
+const Set<String> _playlistNamedChangeKeys = <String>{
+  'kind',
+  'playlist',
+  'name',
+  'revision',
+};
+const Set<String> _playlistAddedChangeKeys = <String>{
+  'kind',
+  'playlist',
+  'entry',
+  'track_id',
+  'revision',
+};
+const Set<String> _playlistRemovedChangeKeys = <String>{
+  'kind',
+  'playlist',
+  'entry',
+  'revision',
+};
+const Set<String> _playlistMovedChangeKeys = <String>{
+  'kind',
+  'playlist',
+  'entry',
+  'before',
+  'revision',
+};
+const Set<String> _bookmarkAddedChangeKeys = <String>{
+  'kind',
+  'id',
+  'name',
+  'edition',
+};
+const Set<String> _bookmarkRemovedChangeKeys = <String>{'kind', 'id'};
+const Set<String> _settingsChangeKeys = <String>{
+  'kind',
+  'language',
+  'theme',
+  'region',
+  'disabled_providers',
+};
 const Set<String> _activeKeys = <String>{'load', 'position_ms'};
 const Set<String> _positionChangeKeys = <String>{'kind', 'load'};
 const Set<String> _positionEventKeys = <String>{'kind', 'load', 'seek_serial'};
 const Set<String> _positionRequired = <String>{'kind', 'load'};
 const Set<String> _itemKinds = <String>{'track', 'album', 'video', 'book'};
+const Set<String> _repeatModes = <String>{'off', 'all', 'one'};
+const Set<String> _themes = <String>{'system', 'zinc', 'graphite'};
 
 /// Decodes one v1 host response, retaining canonical u64 wire strings.
 ///
@@ -244,6 +322,74 @@ void _change(Object? value, String path, {required bool allowSeekSerial}) {
       _load(change['entry'], '$path.entry');
       _u64(change['queue_len'], '$path.queue_len');
       break;
+    case 'queue_moved':
+      _keys(change, _queueMovedChangeKeys, _queueMovedChangeKeys, path);
+      _load(change['entry'], '$path.entry');
+      final before = change['before'];
+      if (before != null) _load(before, '$path.before');
+      break;
+    case 'queue_mode':
+      _keys(change, _queueModeChangeKeys, _queueModeChangeKeys, path);
+      if (change['shuffle'] is! bool) {
+        _invalid('$path.shuffle must be a boolean');
+      }
+      final repeat = _string(change, 'repeat', path);
+      if (!_repeatModes.contains(repeat)) {
+        _invalid('unsupported repeat mode "$repeat"');
+      }
+      break;
+    case 'playlist_created':
+    case 'playlist_renamed':
+      _keys(change, _playlistNamedChangeKeys, _playlistNamedChangeKeys, path);
+      _u64(change['playlist'], '$path.playlist');
+      _string(change, 'name', path);
+      _u64(change['revision'], '$path.revision');
+      break;
+    case 'playlist_added':
+      _keys(change, _playlistAddedChangeKeys, _playlistAddedChangeKeys, path);
+      _u64(change['playlist'], '$path.playlist');
+      _load(change['entry'], '$path.entry');
+      _u64(change['track_id'], '$path.track_id');
+      _u64(change['revision'], '$path.revision');
+      break;
+    case 'playlist_removed':
+      _keys(
+        change,
+        _playlistRemovedChangeKeys,
+        _playlistRemovedChangeKeys,
+        path,
+      );
+      _u64(change['playlist'], '$path.playlist');
+      _load(change['entry'], '$path.entry');
+      _u64(change['revision'], '$path.revision');
+      break;
+    case 'playlist_moved':
+      _keys(change, _playlistMovedChangeKeys, _playlistMovedChangeKeys, path);
+      _u64(change['playlist'], '$path.playlist');
+      _load(change['entry'], '$path.entry');
+      final before = change['before'];
+      if (before != null) _load(before, '$path.before');
+      _u64(change['revision'], '$path.revision');
+      break;
+    case 'bookmark_added':
+      _keys(change, _bookmarkAddedChangeKeys, _bookmarkAddedChangeKeys, path);
+      _u64(change['id'], '$path.id');
+      _string(change, 'name', path);
+      _u64(change['edition'], '$path.edition');
+      break;
+    case 'bookmark_removed':
+      _keys(
+        change,
+        _bookmarkRemovedChangeKeys,
+        _bookmarkRemovedChangeKeys,
+        path,
+      );
+      _u64(change['id'], '$path.id');
+      break;
+    case 'settings':
+      _keys(change, _settingsChangeKeys, _settingsChangeKeys, path);
+      _settingsFields(change, path);
+      break;
     case 'position':
       _keys(
         change,
@@ -296,8 +442,16 @@ void _value(Object? value, String path) {
   final object = _object(value, path);
   if (object.containsKey('entries') || object.containsKey('selected')) {
     _queueListValue(object, path);
-  } else if (object.keys.any(_savedPageValueKeys.contains)) {
+  } else if (object.containsKey('playlists')) {
+    _playlistListValue(object, path);
+  } else if (object.containsKey('bookmarks')) {
+    _bookmarkListValue(object, path);
+  } else if (object.keys.any(_settingsValueKeys.contains)) {
+    _settingsValue(object, path);
+  } else if (object.containsKey('revision')) {
     _savedPageValue(object, path);
+  } else if (object.keys.any(_playlistPageValueKeys.contains)) {
+    _playlistPageValue(object, path);
   } else if (object.keys.any(_attachValueKeys.contains)) {
     _attachValue(object, path);
   } else if (object.keys.any(_seekKeys.contains)) {
@@ -321,6 +475,87 @@ void _queueListValue(Map<String, Object?> value, String path) {
   if (selected != null) _load(selected, '$path.selected');
   final active = value['active'];
   if (active != null) _active(active, '$path.active');
+}
+
+void _playlistListValue(Map<String, Object?> value, String path) {
+  _keys(value, _playlistListValueKeys, _playlistListValueKeys, path);
+  final playlists = value['playlists'];
+  if (playlists is! List) _invalid('$path.playlists must be an array');
+  for (var i = 0; i < playlists.length; i++) {
+    final rowPath = '$path.playlists[$i]';
+    final row = _object(playlists[i], rowPath);
+    _keys(row, _playlistSummaryKeys, _playlistSummaryKeys, rowPath);
+    _u64(row['id'], '$rowPath.id');
+    _string(row, 'name', rowPath);
+    _u64(row['revision'], '$rowPath.revision');
+    _u64(row['count'], '$rowPath.count');
+  }
+}
+
+void _playlistPageValue(Map<String, Object?> value, String path) {
+  _keys(value, _playlistPageValueKeys, _playlistPageValueKeys, path);
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    final rowPath = '$path.rows[$i]';
+    final row = _object(rows[i], rowPath);
+    _keys(row, _queueEntryKeys, _queueEntryKeys, rowPath);
+    _load(row['entry'], '$rowPath.entry');
+    _u64(row['track_id'], '$rowPath.track_id');
+  }
+}
+
+void _bookmarkListValue(Map<String, Object?> value, String path) {
+  _keys(value, _bookmarkListValueKeys, _bookmarkListValueKeys, path);
+  final bookmarks = value['bookmarks'];
+  if (bookmarks is! List) _invalid('$path.bookmarks must be an array');
+  for (var i = 0; i < bookmarks.length; i++) {
+    final rowPath = '$path.bookmarks[$i]';
+    final row = _object(bookmarks[i], rowPath);
+    final kind = _string(row, 'kind', rowPath);
+    switch (kind) {
+      case 'passage':
+        _keys(row, _bookmarkPassageKeys, _bookmarkPassageKeys, rowPath);
+        _u64(row['id'], '$rowPath.id');
+        _string(row, 'name', rowPath);
+        _u64(row['edition'], '$rowPath.edition');
+        _u64(row['section'], '$rowPath.section');
+        _u64(row['offset'], '$rowPath.offset');
+        break;
+      case 'page':
+        _keys(row, _bookmarkPageKeys, _bookmarkPageKeys, rowPath);
+        _u64(row['id'], '$rowPath.id');
+        _string(row, 'name', rowPath);
+        _u64(row['edition'], '$rowPath.edition');
+        _u64(row['page'], '$rowPath.page');
+        break;
+      default:
+        _invalid('unsupported bookmark kind "$kind"');
+    }
+  }
+}
+
+void _settingsValue(Map<String, Object?> value, String path) {
+  _keys(value, _settingsValueKeys, _settingsValueKeys, path);
+  _settingsFields(value, path);
+}
+
+void _settingsFields(Map<String, Object?> value, String path) {
+  _string(value, 'language', path);
+  final theme = _string(value, 'theme', path);
+  if (!_themes.contains(theme)) _invalid('unsupported theme "$theme"');
+  _string(value, 'region', path);
+  final disabled = value['disabled_providers'];
+  if (disabled is! List) {
+    _invalid('$path.disabled_providers must be an array');
+  }
+  for (var i = 0; i < disabled.length; i++) {
+    _u64(disabled[i], '$path.disabled_providers[$i]');
+  }
 }
 
 void _savedPageValue(Map<String, Object?> value, String path) {

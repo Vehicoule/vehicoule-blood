@@ -1,0 +1,166 @@
+#!/bin/sh
+# Unified Vehicoule SDK build script.
+# Produces macOS (.dylib) and Android arm64 (.so) artifacts in:
+#   sdk/dist/macos/          (libvehicoule_blood.dylib, libvehicoule_owner.dylib, libvehicoule_providers.dylib)
+#   sdk/dist/android-arm64/  (libvehicoule_blood.so, libvehicoule_owner.so, libvehicoule_providers.so)
+#
+# Usage:
+#   sh sdk/build.sh [all|macos|android|providers-macos|providers-android]
+set -eu
+
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+target=${1:-all}
+case "$target" in
+    all|macos|android|providers-macos|providers-android) ;;
+    *)
+        echo "usage: sh sdk/build.sh [all|macos|android|providers-macos|providers-android]" >&2
+        exit 2
+        ;;
+esac
+
+sdk_dir=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$sdk_dir/.." && pwd)
+dist_macos="$sdk_dir/dist/macos"
+dist_android="$sdk_dir/dist/android-arm64"
+
+if ! command -v dart >/dev/null 2>&1; then
+    for candidate in "$HOME/.local/flutter/bin" "/Users/btw/.local/flutter/bin"; do
+        if [ -x "$candidate/dart" ]; then
+            PATH="$candidate:$PATH"
+            export PATH
+            break
+        fi
+    done
+fi
+
+VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_close"
+
+build_providers_macos() {
+    [ "$(uname -s)" = Darwin ] || fail "providers-macos requires macOS"
+    for tool in cargo rustc git tar nm install_name_tool; do
+        command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
+    done
+
+    mkdir -p "$dist_macos"
+    dest="$dist_macos/libvehicoule_providers.dylib"
+
+    # Run inside a subshell so pinned.sh's cd and EXIT trap remain isolated.
+    (
+        here="$repo/probes/providers"
+        reference="$here/../../../vehicoule"
+        pin=fdbb0820e47b6c6c59d0eca2e90a6a992217fe4e
+        [ "$(git -C "$reference" rev-parse HEAD)" = "$pin" ] ||
+            fail "Expected vehicoule at $pin"
+
+        # shellcheck disable=SC1091
+        VEHICOULE_PLUGINS="${VEHICOULE_PLUGINS:-"$here/../../../vehicoule-plugins"}"
+        export VEHICOULE_PLUGINS
+        . "$here/pinned.sh"
+        root="$out/experiment"
+        host="$root/blood/probes/providers/host"
+        mkdir -p "$root/vehicoule" "$root/vehicoule-plugins" "$host/src"
+        tar -xf "$out/plugins.tar" -C "$root/vehicoule-plugins"
+        git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
+        tar -xf "$out/runtime.tar" -C "$root/vehicoule"
+        cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
+        cp "$here/host/src/lib.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
+
+        "$timer" -k 5 "$seconds" cargo build \
+            --manifest-path "$host/Cargo.toml" \
+            --release --locked --offline --quiet
+
+        dylib="$CARGO_TARGET_DIR/release/libprovider_host_probe.dylib"
+        [ -s "$dylib" ] || fail "cargo produced no $dylib"
+        cp "$dylib" "$dest"
+    )
+
+    install_name_tool -id "@loader_path/libvehicoule_providers.dylib" "$dest"
+
+    syms=$(nm -gU "$dest")
+    for sym in $VCP_SYMBOLS; do
+        printf '%s\n' "$syms" | grep -Eq "[[:space:]]T[[:space:]]_?${sym}\$" ||
+            fail "$sym is not exported by $dest"
+    done
+    echo "ok: built $dest"
+}
+
+run_provider_dart_test() {
+    command -v dart >/dev/null 2>&1 || fail "dart not found on PATH (check ~/.local/flutter/bin)"
+    dart "$sdk_dir/provider_client_test.dart" "$dist_macos/libvehicoule_providers.dylib"
+}
+
+build_bridge_macos() {
+    [ "$(uname -s)" = Darwin ] || fail "macos bridge build requires macOS"
+    for tool in blood cc install_name_tool; do
+        command -v "$tool" >/dev/null 2>&1 || fail "$tool not found on PATH"
+    done
+
+    mkdir -p "$dist_macos"
+    tmp=$(mktemp -d)
+    (
+        trap 'rm -rf "$tmp"' EXIT
+        cd "$repo/probes/bridge"
+        blood build bridgeprobe.open_session \
+            --emit cdylib \
+            --emit-header "$tmp/probe.h" \
+            -o "$dist_macos/libvehicoule_blood.dylib"
+        install_name_tool -id "@loader_path/libvehicoule_blood.dylib" \
+            "$dist_macos/libvehicoule_blood.dylib"
+        cc -dynamiclib -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            -I"$tmp" "$repo/probes/bridge/async.c" \
+            "$dist_macos/libvehicoule_blood.dylib" \
+            -o "$dist_macos/libvehicoule_owner.dylib" \
+            -Wl,-rpath,@loader_path
+        install_name_tool -id "@loader_path/libvehicoule_owner.dylib" \
+            "$dist_macos/libvehicoule_owner.dylib"
+    )
+    echo "ok: built $dist_macos/libvehicoule_blood.dylib and $dist_macos/libvehicoule_owner.dylib"
+}
+
+build_providers_android() {
+    mkdir -p "$dist_android"
+    sh "$repo/probes/providers/android.sh" "$dist_android/libvehicoule_providers.so"
+    echo "ok: built $dist_android/libvehicoule_providers.so"
+}
+
+build_bridge_android() {
+    mkdir -p "$dist_android"
+    tmp=$(mktemp -d)
+    (
+        trap 'rm -rf "$tmp"' EXIT
+        sh "$repo/probes/bridge/android.sh" "$tmp/jniLibs"
+        cp "$tmp/jniLibs/arm64-v8a/libvehicoule_blood.so" "$dist_android/libvehicoule_blood.so"
+        cp "$tmp/jniLibs/arm64-v8a/libvehicoule_owner.so" "$dist_android/libvehicoule_owner.so"
+    )
+    echo "ok: built $dist_android/libvehicoule_blood.so and $dist_android/libvehicoule_owner.so"
+}
+
+case "$target" in
+    providers-macos)
+        build_providers_macos
+        run_provider_dart_test
+        ;;
+    providers-android)
+        build_providers_android
+        ;;
+    macos)
+        build_providers_macos
+        build_bridge_macos
+        run_provider_dart_test
+        ;;
+    android)
+        build_providers_android
+        build_bridge_android
+        ;;
+    all)
+        build_providers_macos
+        build_bridge_macos
+        run_provider_dart_test
+        build_providers_android
+        build_bridge_android
+        ;;
+esac

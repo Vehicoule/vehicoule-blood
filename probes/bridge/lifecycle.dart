@@ -175,6 +175,175 @@ class ShellLifecycle {
     }
   });
 
+  Future<T> _withReattach<T>(Future<T> Function() action) => _queue(() async {
+    try {
+      return await action();
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await _attach();
+      return action();
+    }
+  });
+
+  /// Reorders the queue occurrence [entry] before [before] (or to the end when
+  /// [before] is null) through API v1 `queue.move`, recovering via reattach on
+  /// `stale_client` while propagating `stale_load`.
+  Future<QueueMoveResult> moveQueueEntry(LoadRef entry, {LoadRef? before}) =>
+      _withReattach(() => client.moveQueueEntry(entry, before: before));
+
+  /// Updates queue [shuffle] and/or [repeat] through API v1 `queue.mode`,
+  /// recovering via reattach on `stale_client`.
+  Future<QueueModeResult> setQueueMode({bool? shuffle, String? repeat}) =>
+      _withReattach(
+        () => client.setQueueMode(shuffle: shuffle, repeat: repeat),
+      );
+
+  /// Lists all playlists through API v1 `playlist.list`, recovering via
+  /// reattach on `stale_client`.
+  Future<PlaylistListResult> playlistList() =>
+      _withReattach(() => client.playlistList());
+
+  /// Reads one revision-fenced page of occurrences for [playlist] through API
+  /// v1 `playlist.page`, recovering via reattach on `stale_client` while
+  /// propagating `missing_playlist` and `stale_revision`.
+  Future<PlaylistPageResult> playlistPage({
+    required String playlist,
+    required String revision,
+    required String start,
+    required String limit,
+  }) => _withReattach(
+    () => client.playlistPage(
+      playlist: playlist,
+      revision: revision,
+      start: start,
+      limit: limit,
+    ),
+  );
+
+  /// Creates a new playlist named [name] through API v1 `playlist.create`,
+  /// recovering via reattach on `stale_client` while propagating
+  /// `invalid_name`.
+  Future<PlaylistCreateResult> createPlaylist(String name) =>
+      _withReattach(() => client.createPlaylist(name));
+
+  /// Renames [playlist] at [revision] to [name] through API v1
+  /// `playlist.rename`, recovering via reattach on `stale_client` while
+  /// propagating domain refusals.
+  Future<PlaylistRenameResult> renamePlaylist({
+    required String playlist,
+    required String name,
+    required String revision,
+  }) => _withReattach(
+    () => client.renamePlaylist(
+      playlist: playlist,
+      name: name,
+      revision: revision,
+    ),
+  );
+
+  /// Appends [trackId] to [playlist] at [revision] through API v1
+  /// `playlist.add`, recovering via reattach on `stale_client` while
+  /// propagating domain refusals.
+  Future<PlaylistAddResult> addPlaylistTrack({
+    required String playlist,
+    required String trackId,
+    required String revision,
+  }) => _withReattach(
+    () => client.addPlaylistTrack(
+      playlist: playlist,
+      trackId: trackId,
+      revision: revision,
+    ),
+  );
+
+  /// Removes occurrence [entry] from [playlist] at [revision] through API v1
+  /// `playlist.remove`, recovering via reattach on `stale_client` while
+  /// propagating domain refusals.
+  Future<PlaylistRemoveResult> removePlaylistEntry({
+    required String playlist,
+    required LoadRef entry,
+    required String revision,
+  }) => _withReattach(
+    () => client.removePlaylistEntry(
+      playlist: playlist,
+      entry: entry,
+      revision: revision,
+    ),
+  );
+
+  /// Moves occurrence [entry] before [before] (or to the end when [before] is
+  /// null) in [playlist] at [revision] through API v1 `playlist.move`,
+  /// recovering via reattach on `stale_client` while propagating domain
+  /// refusals.
+  Future<PlaylistMoveResult> movePlaylistEntry({
+    required String playlist,
+    required LoadRef entry,
+    LoadRef? before,
+    required String revision,
+  }) => _withReattach(
+    () => client.movePlaylistEntry(
+      playlist: playlist,
+      entry: entry,
+      before: before,
+      revision: revision,
+    ),
+  );
+
+  /// Lists bookmarks (optionally filtered by [edition]) through API v1
+  /// `bookmark.list`, recovering via reattach on `stale_client`.
+  Future<BookmarkListResult> bookmarkList({String? edition}) =>
+      _withReattach(() => client.bookmarkList(edition: edition));
+
+  /// Adds a passage or page bookmark through API v1 `bookmark.add`, recovering
+  /// via reattach on `stale_client` while propagating `invalid_name` and
+  /// `stale_revision`.
+  Future<BookmarkAddResult> addBookmark({
+    required String id,
+    required String name,
+    required String edition,
+    String? section,
+    String? offset,
+    String? page,
+  }) => _withReattach(
+    () => client.addBookmark(
+      id: id,
+      name: name,
+      edition: edition,
+      section: section,
+      offset: offset,
+      page: page,
+    ),
+  );
+
+  /// Removes bookmark [id] through API v1 `bookmark.remove`, recovering via
+  /// reattach on `stale_client`.
+  Future<BookmarkRemoveResult> removeBookmark(String id) =>
+      _withReattach(() => client.removeBookmark(id));
+
+  /// Reads effective device settings through API v1 `settings.get`, recovering
+  /// via reattach on `stale_client`.
+  Future<SettingsSnapshot> getSettings() =>
+      _withReattach(() => client.getSettings());
+
+  /// Atomically updates device settings through API v1 `settings.set`,
+  /// recovering via reattach on `stale_client` while propagating
+  /// `invalid_setting`.
+  Future<SettingsSetResult> setSettings({
+    String? language,
+    String? theme,
+    String? region,
+    String? providerId,
+    bool? disabled,
+  }) => _withReattach(
+    () => client.setSettings(
+      language: language,
+      theme: theme,
+      region: region,
+      providerId: providerId,
+      disabled: disabled,
+    ),
+  );
+
   Future<void> dispose() {
     if (!_closed) {
       _closed = true;

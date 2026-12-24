@@ -1,3 +1,4 @@
 .blood/
 .nix/
 .DS_Store
+sdk/dist/

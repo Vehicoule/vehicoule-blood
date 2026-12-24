@@ -17,6 +17,8 @@ const Duration _defaultTimeout = Duration(seconds: 10);
 final BigInt _maxU64 = BigInt.parse('18446744073709551615');
 
 const Set<String> _itemKinds = <String>{'track', 'album', 'video', 'book'};
+const Set<String> _repeatModes = <String>{'off', 'all', 'one'};
+const Set<String> _themes = <String>{'system', 'zinc', 'graphite'};
 
 /// Base class for every failure reported by [BridgeClient].
 class BridgeException implements Exception {
@@ -354,6 +356,341 @@ class SavedPageResult {
 
   /// Bounded page rows in stable library order.
   final List<SavedRow> rows;
+}
+
+/// Outcome of a `queue.move` request.
+class QueueMoveResult {
+  const QueueMoveResult({required this.changed, this.entry, this.before});
+
+  /// Whether the queue order changed; false for a no-op move.
+  final bool changed;
+
+  /// The moved queue occurrence identity; null for a no-op.
+  final LoadRef? entry;
+
+  /// The anchor occurrence before which [entry] was placed, or null when moved
+  /// to the end of the queue (or on no-op).
+  final LoadRef? before;
+}
+
+/// Outcome of a `queue.mode` request.
+class QueueModeResult {
+  QueueModeResult({required this.changed, this.shuffle, this.repeat}) {
+    if (repeat != null && !_repeatModes.contains(repeat)) {
+      throw ArgumentError.value(repeat, 'repeat', 'unsupported repeat mode');
+    }
+  }
+
+  /// Whether shuffle or repeat mode changed; false for a no-op.
+  final bool changed;
+
+  /// Effective shuffle flag; null for a no-op.
+  final bool? shuffle;
+
+  /// Effective repeat mode (`off`, `all`, or `one`); null for a no-op.
+  final String? repeat;
+}
+
+/// One playlist summary row returned by `playlist.list`.
+class PlaylistSummary {
+  PlaylistSummary({
+    required this.id,
+    required this.name,
+    required this.revision,
+    required this.count,
+  }) {
+    _validateU64(id, 'id');
+    _validateU64(revision, 'revision');
+    _validateU64(count, 'count');
+  }
+
+  final String id;
+  final String name;
+  final String revision;
+  final String count;
+
+  @override
+  bool operator ==(Object other) =>
+      other is PlaylistSummary &&
+      id == other.id &&
+      name == other.name &&
+      revision == other.revision &&
+      count == other.count;
+
+  @override
+  int get hashCode => Object.hash(id, name, revision, count);
+
+  @override
+  String toString() =>
+      'PlaylistSummary($id, "$name", rev:$revision, count:$count)';
+}
+
+/// Outcome of a `playlist.list` request.
+class PlaylistListResult {
+  PlaylistListResult({required List<PlaylistSummary> playlists})
+    : playlists = List<PlaylistSummary>.unmodifiable(playlists);
+
+  final List<PlaylistSummary> playlists;
+}
+
+/// Outcome of a `playlist.page` request.
+class PlaylistPageResult {
+  PlaylistPageResult({
+    required List<QueueRow> rows,
+    required this.total,
+    required this.hasMore,
+  }) : rows = List<QueueRow>.unmodifiable(rows) {
+    _validateU64(total, 'total');
+  }
+
+  final List<QueueRow> rows;
+  final String total;
+  final bool hasMore;
+}
+
+/// Outcome of a `playlist.create` request.
+class PlaylistCreateResult {
+  PlaylistCreateResult({
+    required this.playlist,
+    required this.name,
+    required this.revision,
+  }) {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+  }
+
+  final String playlist;
+  final String name;
+  final String revision;
+}
+
+/// Outcome of a `playlist.rename` request.
+class PlaylistRenameResult {
+  PlaylistRenameResult({
+    required this.changed,
+    this.playlist,
+    this.name,
+    this.revision,
+  }) {
+    if (playlist != null) _validateU64(playlist!, 'playlist');
+    if (revision != null) _validateU64(revision!, 'revision');
+  }
+
+  final bool changed;
+  final String? playlist;
+  final String? name;
+  final String? revision;
+}
+
+/// Outcome of a `playlist.add` request.
+class PlaylistAddResult {
+  PlaylistAddResult({
+    required this.playlist,
+    required this.entry,
+    required this.trackId,
+    required this.revision,
+  }) {
+    _validateU64(playlist, 'playlist');
+    _validateU64(trackId, 'trackId');
+    _validateU64(revision, 'revision');
+  }
+
+  final String playlist;
+  final LoadRef entry;
+  final String trackId;
+  final String revision;
+}
+
+/// Outcome of a `playlist.remove` request.
+class PlaylistRemoveResult {
+  PlaylistRemoveResult({
+    required this.playlist,
+    required this.entry,
+    required this.revision,
+  }) {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+  }
+
+  final String playlist;
+  final LoadRef entry;
+  final String revision;
+}
+
+/// Outcome of a `playlist.move` request.
+class PlaylistMoveResult {
+  PlaylistMoveResult({
+    required this.changed,
+    this.playlist,
+    this.entry,
+    this.before,
+    this.revision,
+  }) {
+    if (playlist != null) _validateU64(playlist!, 'playlist');
+    if (revision != null) _validateU64(revision!, 'revision');
+  }
+
+  final bool changed;
+  final String? playlist;
+  final LoadRef? entry;
+  final LoadRef? before;
+  final String? revision;
+}
+
+/// One bookmark row returned by `bookmark.list`.
+class BookmarkRow {
+  BookmarkRow({
+    required this.id,
+    required this.name,
+    required this.edition,
+    required this.kind,
+    this.section,
+    this.offset,
+    this.page,
+  }) {
+    _validateU64(id, 'id');
+    _validateU64(edition, 'edition');
+    if (kind == 'passage') {
+      if (section == null || offset == null || page != null) {
+        throw ArgumentError('passage bookmark requires section and offset only');
+      }
+      _validateU64(section!, 'section');
+      _validateU64(offset!, 'offset');
+    } else if (kind == 'page') {
+      if (page == null || section != null || offset != null) {
+        throw ArgumentError('page bookmark requires page only');
+      }
+      _validateU64(page!, 'page');
+    } else {
+      throw ArgumentError.value(kind, 'kind', 'unsupported bookmark kind');
+    }
+  }
+
+  final String id;
+  final String name;
+  final String edition;
+  final String kind;
+  final String? section;
+  final String? offset;
+  final String? page;
+
+  bool get isPassage => kind == 'passage';
+  bool get isPage => kind == 'page';
+
+  @override
+  bool operator ==(Object other) =>
+      other is BookmarkRow &&
+      id == other.id &&
+      name == other.name &&
+      edition == other.edition &&
+      kind == other.kind &&
+      section == other.section &&
+      offset == other.offset &&
+      page == other.page;
+
+  @override
+  int get hashCode =>
+      Object.hash(id, name, edition, kind, section, offset, page);
+
+  @override
+  String toString() => isPassage
+      ? 'BookmarkRow($id, "$name", ed:$edition, passage:$section:$offset)'
+      : 'BookmarkRow($id, "$name", ed:$edition, page:$page)';
+}
+
+/// Outcome of a `bookmark.list` request.
+class BookmarkListResult {
+  BookmarkListResult({required List<BookmarkRow> bookmarks})
+    : bookmarks = List<BookmarkRow>.unmodifiable(bookmarks);
+
+  final List<BookmarkRow> bookmarks;
+}
+
+/// Outcome of a `bookmark.add` request.
+class BookmarkAddResult {
+  BookmarkAddResult({
+    required this.id,
+    required this.name,
+    required this.edition,
+  }) {
+    _validateU64(id, 'id');
+    _validateU64(edition, 'edition');
+  }
+
+  final String id;
+  final String name;
+  final String edition;
+}
+
+/// Outcome of a `bookmark.remove` request.
+class BookmarkRemoveResult {
+  BookmarkRemoveResult({required this.changed, this.id}) {
+    if (id != null) _validateU64(id!, 'id');
+  }
+
+  final bool changed;
+  final String? id;
+}
+
+/// Effective device settings snapshot returned by `settings.get` and
+/// `settings.set`.
+class SettingsSnapshot {
+  SettingsSnapshot({
+    required this.language,
+    required this.theme,
+    required this.region,
+    required List<String> disabledProviders,
+  }) : disabledProviders = List<String>.unmodifiable(disabledProviders) {
+    if (!_themes.contains(theme)) {
+      throw ArgumentError.value(theme, 'theme', 'unsupported theme');
+    }
+    for (final id in this.disabledProviders) {
+      _validateU64(id, 'disabledProviders');
+    }
+  }
+
+  final String language;
+  final String theme;
+  final String region;
+  final List<String> disabledProviders;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! SettingsSnapshot) return false;
+    if (language != other.language ||
+        theme != other.theme ||
+        region != other.region ||
+        disabledProviders.length != other.disabledProviders.length) {
+      return false;
+    }
+    for (var i = 0; i < disabledProviders.length; i++) {
+      if (disabledProviders[i] != other.disabledProviders[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    language,
+    theme,
+    region,
+    Object.hashAll(disabledProviders),
+  );
+
+  @override
+  String toString() =>
+      'SettingsSnapshot(lang:$language, theme:$theme, region:$region, disabled:$disabledProviders)';
+}
+
+/// Outcome of a `settings.set` request.
+class SettingsSetResult {
+  const SettingsSetResult({required this.changed, this.settings});
+
+  /// Whether any setting actually changed; false for a no-op update.
+  final bool changed;
+
+  /// Effective settings snapshot after the change; null for a no-op.
+  final SettingsSnapshot? settings;
 }
 
 /// One host event decoded from a response line.
@@ -805,6 +1142,452 @@ class BridgeClient {
       withClient: true,
       check: (reply, _) {
         result = _checkedSavedPageResult(reply, revision);
+      },
+    );
+    return result!;
+  }
+
+  /// Reorders the queue occurrence [entry] before [before] (or to the end when
+  /// [before] is null) through API v1 `queue.move`. Requires a prior [attach].
+  Future<QueueMoveResult> moveQueueEntry(
+    LoadRef entry, {
+    LoadRef? before,
+  }) async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueMoveResult? result;
+    await _send(
+      'queue.move',
+      <String, Object?>{
+        'entry': <String, Object?>{
+          'session': entry.session,
+          'serial': entry.serial,
+        },
+        'before': before == null
+            ? null
+            : <String, Object?>{
+                'session': before.session,
+                'serial': before.serial,
+              },
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedQueueMoveResult(reply, events, session, entry, before);
+      },
+    );
+    return result!;
+  }
+
+  /// Updates queue [shuffle] and/or [repeat] (`off`, `all`, `one`) through API
+  /// v1 `queue.mode`. At least one of [shuffle] or [repeat] must be supplied.
+  /// Requires a prior [attach].
+  Future<QueueModeResult> setQueueMode({bool? shuffle, String? repeat}) async {
+    if (shuffle == null && repeat == null) {
+      throw ArgumentError('setQueueMode requires shuffle or repeat');
+    }
+    if (repeat != null && !_repeatModes.contains(repeat)) {
+      throw ArgumentError.value(repeat, 'repeat', 'unsupported repeat mode');
+    }
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueModeResult? result;
+    await _send(
+      'queue.mode',
+      <String, Object?>{
+        if (shuffle != null) 'shuffle': shuffle,
+        if (repeat != null) 'repeat': repeat,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedQueueModeResult(reply, events, shuffle, repeat);
+      },
+    );
+    return result!;
+  }
+
+  /// Lists all playlists with their id, name, revision, and track count
+  /// through API v1 `playlist.list`. Read-only; requires a prior [attach].
+  Future<PlaylistListResult> playlistList() async {
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistListResult? result;
+    await _send(
+      'playlist.list',
+      <String, Object?>{},
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedPlaylistListResult(reply);
+      },
+    );
+    return result!;
+  }
+
+  /// Reads one revision-fenced page of occurrences for [playlist] through API
+  /// v1 `playlist.page`. Requires a prior [attach].
+  Future<PlaylistPageResult> playlistPage({
+    required String playlist,
+    required String revision,
+    required String start,
+    required String limit,
+  }) async {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+    _validateU64(start, 'start');
+    _validateU64(limit, 'limit');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistPageResult? result;
+    await _send(
+      'playlist.page',
+      <String, Object?>{
+        'playlist': playlist,
+        'revision': revision,
+        'start': start,
+        'limit': limit,
+      },
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedPlaylistPageResult(reply, session);
+      },
+    );
+    return result!;
+  }
+
+  /// Creates a new playlist named [name] through API v1 `playlist.create`.
+  /// Blank names are refused `invalid_name`. Requires a prior [attach].
+  Future<PlaylistCreateResult> createPlaylist(String name) async {
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistCreateResult? result;
+    await _send(
+      'playlist.create',
+      <String, Object?>{'name': name},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaylistCreateResult(reply, events);
+      },
+    );
+    return result!;
+  }
+
+  /// Renames [playlist] at [revision] to [name] through API v1
+  /// `playlist.rename`. Requires a prior [attach].
+  Future<PlaylistRenameResult> renamePlaylist({
+    required String playlist,
+    required String name,
+    required String revision,
+  }) async {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistRenameResult? result;
+    await _send(
+      'playlist.rename',
+      <String, Object?>{
+        'playlist': playlist,
+        'name': name,
+        'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaylistRenameResult(reply, events, playlist);
+      },
+    );
+    return result!;
+  }
+
+  /// Appends [trackId] to [playlist] at [revision] through API v1
+  /// `playlist.add`. Requires a prior [attach].
+  Future<PlaylistAddResult> addPlaylistTrack({
+    required String playlist,
+    required String trackId,
+    required String revision,
+  }) async {
+    _validateU64(playlist, 'playlist');
+    _validateU64(trackId, 'trackId');
+    _validateU64(revision, 'revision');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistAddResult? result;
+    await _send(
+      'playlist.add',
+      <String, Object?>{
+        'playlist': playlist,
+        'track_id': trackId,
+        'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaylistAddResult(
+          reply,
+          events,
+          session,
+          playlist,
+          trackId,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Removes occurrence [entry] from [playlist] at [revision] through API v1
+  /// `playlist.remove`. Requires a prior [attach].
+  Future<PlaylistRemoveResult> removePlaylistEntry({
+    required String playlist,
+    required LoadRef entry,
+    required String revision,
+  }) async {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistRemoveResult? result;
+    await _send(
+      'playlist.remove',
+      <String, Object?>{
+        'playlist': playlist,
+        'entry': <String, Object?>{
+          'session': entry.session,
+          'serial': entry.serial,
+        },
+        'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaylistRemoveResult(
+          reply,
+          events,
+          session,
+          playlist,
+          entry,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Moves occurrence [entry] before [before] (or to the end when [before] is
+  /// null) in [playlist] at [revision] through API v1 `playlist.move`.
+  /// Requires a prior [attach].
+  Future<PlaylistMoveResult> movePlaylistEntry({
+    required String playlist,
+    required LoadRef entry,
+    LoadRef? before,
+    required String revision,
+  }) async {
+    _validateU64(playlist, 'playlist');
+    _validateU64(revision, 'revision');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    PlaylistMoveResult? result;
+    await _send(
+      'playlist.move',
+      <String, Object?>{
+        'playlist': playlist,
+        'entry': <String, Object?>{
+          'session': entry.session,
+          'serial': entry.serial,
+        },
+        'before': before == null
+            ? null
+            : <String, Object?>{
+                'session': before.session,
+                'serial': before.serial,
+              },
+        'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedPlaylistMoveResult(
+          reply,
+          events,
+          session,
+          playlist,
+          entry,
+          before,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Lists bookmarks (optionally filtered by [edition]) through API v1
+  /// `bookmark.list`. Read-only; requires a prior [attach].
+  Future<BookmarkListResult> bookmarkList({String? edition}) async {
+    if (edition != null) _validateU64(edition, 'edition');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    BookmarkListResult? result;
+    await _send(
+      'bookmark.list',
+      <String, Object?>{if (edition != null) 'edition': edition},
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedBookmarkListResult(reply, edition);
+      },
+    );
+    return result!;
+  }
+
+  /// Adds a passage (`section` + `offset`) or page (`page`) bookmark through
+  /// API v1 `bookmark.add`. Requires a prior [attach].
+  Future<BookmarkAddResult> addBookmark({
+    required String id,
+    required String name,
+    required String edition,
+    String? section,
+    String? offset,
+    String? page,
+  }) async {
+    _validateU64(id, 'id');
+    _validateU64(edition, 'edition');
+    if (page != null) {
+      if (section != null || offset != null) {
+        throw ArgumentError('addBookmark cannot mix page with section/offset');
+      }
+      _validateU64(page, 'page');
+    } else if (section != null && offset != null) {
+      _validateU64(section, 'section');
+      _validateU64(offset, 'offset');
+    } else {
+      throw ArgumentError(
+        'addBookmark requires either page or both section and offset',
+      );
+    }
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    BookmarkAddResult? result;
+    await _send(
+      'bookmark.add',
+      <String, Object?>{
+        'id': id,
+        'name': name,
+        'edition': edition,
+        if (page != null) 'page': page,
+        if (section != null) 'section': section,
+        if (offset != null) 'offset': offset,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedBookmarkAddResult(reply, events, id, edition);
+      },
+    );
+    return result!;
+  }
+
+  /// Removes bookmark [id] through API v1 `bookmark.remove`. Removing an
+  /// absent bookmark returns `changed: false`. Requires a prior [attach].
+  Future<BookmarkRemoveResult> removeBookmark(String id) async {
+    _validateU64(id, 'id');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    BookmarkRemoveResult? result;
+    await _send(
+      'bookmark.remove',
+      <String, Object?>{'id': id},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedBookmarkRemoveResult(reply, events, id);
+      },
+    );
+    return result!;
+  }
+
+  /// Reads effective device settings through API v1 `settings.get`.
+  /// Read-only; requires a prior [attach].
+  Future<SettingsSnapshot> getSettings() async {
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    SettingsSnapshot? result;
+    await _send(
+      'settings.get',
+      <String, Object?>{},
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedSettingsGetResult(reply);
+      },
+    );
+    return result!;
+  }
+
+  /// Atomically updates device settings through API v1 `settings.set`.
+  /// At least one field must be provided; [providerId] and [disabled] must be
+  /// supplied together. Invalid language or region is refused
+  /// `invalid_setting`. Requires a prior [attach].
+  Future<SettingsSetResult> setSettings({
+    String? language,
+    String? theme,
+    String? region,
+    String? providerId,
+    bool? disabled,
+  }) async {
+    if ((providerId == null) != (disabled == null)) {
+      throw ArgumentError(
+        'setSettings requires providerId and disabled together',
+      );
+    }
+    if (providerId != null) _validateU64(providerId, 'providerId');
+    if (theme != null && !_themes.contains(theme)) {
+      throw ArgumentError.value(theme, 'theme', 'unsupported theme');
+    }
+    if (language == null &&
+        theme == null &&
+        region == null &&
+        providerId == null) {
+      throw ArgumentError('setSettings requires at least one setting field');
+    }
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    SettingsSetResult? result;
+    await _send(
+      'settings.set',
+      <String, Object?>{
+        if (language != null) 'language': language,
+        if (theme != null) 'theme': theme,
+        if (region != null) 'region': region,
+        if (providerId != null) 'provider_id': providerId,
+        if (disabled != null) 'disabled': disabled,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedSettingsSetResult(
+          reply,
+          events,
+          language: language,
+          theme: theme,
+          region: region,
+          providerId: providerId,
+          disabled: disabled,
+        );
       },
     );
     return result!;
@@ -1612,6 +2395,841 @@ class BridgeClient {
       total: total,
       hasMore: hasMore,
       rows: rows,
+    );
+  }
+
+  QueueMoveResult _checkedQueueMoveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    LoadRef entry,
+    LoadRef? before,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final QueueMoveResult result;
+    if (change == null) {
+      result = const QueueMoveResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('queue.move change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'queue_moved') {
+        throw BridgeProtocolException(
+          'queue.move returned change kind ${changeMap['kind']}',
+        );
+      }
+      final movedEntry = _parseLoad(
+        changeMap['entry'],
+        'queue.move.change.entry',
+      );
+      if (movedEntry.session != session || movedEntry != entry) {
+        throw BridgeProtocolException(
+          'queue.move moved $movedEntry, expected $entry',
+        );
+      }
+      final rawBefore = changeMap['before'];
+      final LoadRef? movedBefore;
+      if (rawBefore == null) {
+        movedBefore = null;
+      } else {
+        movedBefore = _parseLoad(rawBefore, 'queue.move.change.before');
+        if (movedBefore.session != session) {
+          throw BridgeProtocolException(
+            'queue.move before $movedBefore does not match session $session',
+          );
+        }
+      }
+      if (movedBefore != before) {
+        throw BridgeProtocolException(
+          'queue.move before $movedBefore, expected $before',
+        );
+      }
+      result = QueueMoveResult(
+        changed: true,
+        entry: movedEntry,
+        before: movedBefore,
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'queue_moved') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      if (eventEntry.session != session || eventEntry != entry) {
+        throw BridgeProtocolException(
+          'queue_moved event entry $eventEntry does not match $entry',
+        );
+      }
+      final rawEventBefore = eventMap['before'];
+      final eventBefore = rawEventBefore == null
+          ? null
+          : _parseLoad(rawEventBefore, 'event.change.before');
+      if (eventBefore != null && eventBefore.session != session) {
+        throw BridgeProtocolException(
+          'queue_moved event before $eventBefore does not match session $session',
+        );
+      }
+      if (eventBefore != before) {
+        throw BridgeProtocolException(
+          'queue_moved event before $eventBefore does not match $before',
+        );
+      }
+    }
+    return result;
+  }
+
+  QueueModeResult _checkedQueueModeResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    bool? requestedShuffle,
+    String? requestedRepeat,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final QueueModeResult result;
+    if (change == null) {
+      result = QueueModeResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('queue.mode change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'queue_mode') {
+        throw BridgeProtocolException(
+          'queue.mode returned change kind ${changeMap['kind']}',
+        );
+      }
+      final shuffle = changeMap['shuffle'];
+      final repeat = changeMap['repeat'];
+      if (shuffle is! bool ||
+          repeat is! String ||
+          !_repeatModes.contains(repeat)) {
+        throw BridgeProtocolException('queue.mode change has bad fields');
+      }
+      if (requestedShuffle != null && shuffle != requestedShuffle) {
+        throw BridgeProtocolException(
+          'queue.mode shuffle $shuffle does not match $requestedShuffle',
+        );
+      }
+      if (requestedRepeat != null && repeat != requestedRepeat) {
+        throw BridgeProtocolException(
+          'queue.mode repeat $repeat does not match $requestedRepeat',
+        );
+      }
+      result = QueueModeResult(
+        changed: true,
+        shuffle: shuffle,
+        repeat: repeat,
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'queue_mode') continue;
+      final eventShuffle = eventMap['shuffle'];
+      final eventRepeat = eventMap['repeat'];
+      if (eventShuffle is! bool ||
+          eventRepeat is! String ||
+          !_repeatModes.contains(eventRepeat)) {
+        throw BridgeProtocolException('queue_mode event has bad fields');
+      }
+      if (result.changed &&
+          (eventShuffle != result.shuffle || eventRepeat != result.repeat)) {
+        throw BridgeProtocolException(
+          'queue_mode event ($eventShuffle, $eventRepeat) does not match reply',
+        );
+      }
+    }
+    return result;
+  }
+
+  PlaylistListResult _checkedPlaylistListResult(Map<String, Object?> reply) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'playlist.list returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('playlist.list reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final rawPlaylists = map['playlists'];
+    if (rawPlaylists is! List) {
+      throw BridgeProtocolException('playlist.list value has bad playlists');
+    }
+    final playlists = <PlaylistSummary>[];
+    for (var i = 0; i < rawPlaylists.length; i++) {
+      final raw = rawPlaylists[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException(
+          'playlist.list.playlists[$i] is not an object',
+        );
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final id = rowMap['id'];
+      final name = rowMap['name'];
+      final revision = rowMap['revision'];
+      final count = rowMap['count'];
+      if (id is! String ||
+          name is! String ||
+          revision is! String ||
+          count is! String) {
+        throw BridgeProtocolException(
+          'playlist.list.playlists[$i] has bad fields',
+        );
+      }
+      playlists.add(
+        PlaylistSummary(id: id, name: name, revision: revision, count: count),
+      );
+    }
+    return PlaylistListResult(playlists: playlists);
+  }
+
+  PlaylistPageResult _checkedPlaylistPageResult(
+    Map<String, Object?> reply,
+    String session,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'playlist.page returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('playlist.page reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    if (map.containsKey('revision')) {
+      throw BridgeProtocolException(
+        'playlist.page value carried unexpected revision field',
+      );
+    }
+    final rawRows = map['rows'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    if (rawRows is! List || total is! String || hasMore is! bool) {
+      throw BridgeProtocolException('playlist.page value has bad fields');
+    }
+    final rows = <QueueRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException(
+          'playlist.page.rows[$i] is not an object',
+        );
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final entry = _parseLoad(rowMap['entry'], 'playlist.page.rows[$i].entry');
+      if (entry.session != session) {
+        throw BridgeProtocolException(
+          'playlist.page row entry $entry does not match session $session',
+        );
+      }
+      final trackId = rowMap['track_id'];
+      if (trackId is! String) {
+        throw BridgeProtocolException(
+          'playlist.page.rows[$i].track_id is not a string',
+        );
+      }
+      rows.add(QueueRow(entry: entry, trackId: trackId));
+    }
+    return PlaylistPageResult(rows: rows, total: total, hasMore: hasMore);
+  }
+
+  PlaylistCreateResult _checkedPlaylistCreateResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change is! Map) {
+      throw BridgeProtocolException('playlist.create change is not an object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'playlist_created') {
+      throw BridgeProtocolException(
+        'playlist.create returned change kind ${changeMap['kind']}',
+      );
+    }
+    final playlist = changeMap['playlist'];
+    final name = changeMap['name'];
+    final revision = changeMap['revision'];
+    if (playlist is! String || name is! String || revision is! String) {
+      throw BridgeProtocolException('playlist.create change has bad fields');
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playlist_created') continue;
+      if (eventMap['playlist'] != playlist ||
+          eventMap['name'] != name ||
+          eventMap['revision'] != revision) {
+        throw BridgeProtocolException(
+          'playlist_created event does not match reply',
+        );
+      }
+    }
+    return PlaylistCreateResult(
+      playlist: playlist,
+      name: name,
+      revision: revision,
+    );
+  }
+
+  PlaylistRenameResult _checkedPlaylistRenameResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String expectedPlaylist,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final PlaylistRenameResult result;
+    if (change == null) {
+      result = PlaylistRenameResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('playlist.rename change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'playlist_renamed') {
+        throw BridgeProtocolException(
+          'playlist.rename returned change kind ${changeMap['kind']}',
+        );
+      }
+      final playlist = changeMap['playlist'];
+      final name = changeMap['name'];
+      final revision = changeMap['revision'];
+      if (playlist is! String || name is! String || revision is! String) {
+        throw BridgeProtocolException('playlist.rename change has bad fields');
+      }
+      if (playlist != expectedPlaylist) {
+        throw BridgeProtocolException(
+          'playlist.rename playlist $playlist does not match $expectedPlaylist',
+        );
+      }
+      result = PlaylistRenameResult(
+        changed: true,
+        playlist: playlist,
+        name: name,
+        revision: revision,
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playlist_renamed') continue;
+      if (eventMap['playlist'] != expectedPlaylist) {
+        throw BridgeProtocolException(
+          'playlist_renamed event playlist ${eventMap['playlist']} does not match $expectedPlaylist',
+        );
+      }
+      if (result.changed &&
+          (eventMap['name'] != result.name ||
+              eventMap['revision'] != result.revision)) {
+        throw BridgeProtocolException(
+          'playlist_renamed event does not match reply',
+        );
+      }
+    }
+    return result;
+  }
+
+  PlaylistAddResult _checkedPlaylistAddResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    String expectedPlaylist,
+    String expectedTrackId,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change is! Map) {
+      throw BridgeProtocolException('playlist.add change is not an object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'playlist_added') {
+      throw BridgeProtocolException(
+        'playlist.add returned change kind ${changeMap['kind']}',
+      );
+    }
+    final playlist = changeMap['playlist'];
+    final entry = _parseLoad(changeMap['entry'], 'playlist.add.change.entry');
+    final trackId = changeMap['track_id'];
+    final revision = changeMap['revision'];
+    if (playlist is! String || trackId is! String || revision is! String) {
+      throw BridgeProtocolException('playlist.add change has bad fields');
+    }
+    if (playlist != expectedPlaylist) {
+      throw BridgeProtocolException(
+        'playlist.add playlist $playlist does not match $expectedPlaylist',
+      );
+    }
+    if (entry.session != session) {
+      throw BridgeProtocolException(
+        'playlist.add entry $entry does not match session $session',
+      );
+    }
+    if (trackId != expectedTrackId) {
+      throw BridgeProtocolException(
+        'playlist.add track_id $trackId does not match $expectedTrackId',
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playlist_added') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      if (eventMap['playlist'] != playlist ||
+          eventEntry != entry ||
+          eventMap['track_id'] != trackId ||
+          eventMap['revision'] != revision) {
+        throw BridgeProtocolException(
+          'playlist_added event does not match reply',
+        );
+      }
+    }
+    return PlaylistAddResult(
+      playlist: playlist,
+      entry: entry,
+      trackId: trackId,
+      revision: revision,
+    );
+  }
+
+  PlaylistRemoveResult _checkedPlaylistRemoveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    String expectedPlaylist,
+    LoadRef expectedEntry,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change is! Map) {
+      throw BridgeProtocolException('playlist.remove change is not an object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'playlist_removed') {
+      throw BridgeProtocolException(
+        'playlist.remove returned change kind ${changeMap['kind']}',
+      );
+    }
+    final playlist = changeMap['playlist'];
+    final entry = _parseLoad(
+      changeMap['entry'],
+      'playlist.remove.change.entry',
+    );
+    final revision = changeMap['revision'];
+    if (playlist is! String || revision is! String) {
+      throw BridgeProtocolException('playlist.remove change has bad fields');
+    }
+    if (playlist != expectedPlaylist) {
+      throw BridgeProtocolException(
+        'playlist.remove playlist $playlist does not match $expectedPlaylist',
+      );
+    }
+    if (entry.session != session || entry != expectedEntry) {
+      throw BridgeProtocolException(
+        'playlist.remove entry $entry does not match $expectedEntry',
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playlist_removed') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      if (eventMap['playlist'] != playlist ||
+          eventEntry != entry ||
+          eventMap['revision'] != revision) {
+        throw BridgeProtocolException(
+          'playlist_removed event does not match reply',
+        );
+      }
+    }
+    return PlaylistRemoveResult(
+      playlist: playlist,
+      entry: entry,
+      revision: revision,
+    );
+  }
+
+  PlaylistMoveResult _checkedPlaylistMoveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String session,
+    String expectedPlaylist,
+    LoadRef expectedEntry,
+    LoadRef? expectedBefore,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final PlaylistMoveResult result;
+    if (change == null) {
+      result = PlaylistMoveResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('playlist.move change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'playlist_moved') {
+        throw BridgeProtocolException(
+          'playlist.move returned change kind ${changeMap['kind']}',
+        );
+      }
+      final playlist = changeMap['playlist'];
+      final entry = _parseLoad(
+        changeMap['entry'],
+        'playlist.move.change.entry',
+      );
+      final rawBefore = changeMap['before'];
+      final LoadRef? before;
+      if (rawBefore == null) {
+        before = null;
+      } else {
+        before = _parseLoad(rawBefore, 'playlist.move.change.before');
+        if (before.session != session) {
+          throw BridgeProtocolException(
+            'playlist.move before $before does not match session $session',
+          );
+        }
+      }
+      final revision = changeMap['revision'];
+      if (playlist is! String || revision is! String) {
+        throw BridgeProtocolException('playlist.move change has bad fields');
+      }
+      if (playlist != expectedPlaylist) {
+        throw BridgeProtocolException(
+          'playlist.move playlist $playlist does not match $expectedPlaylist',
+        );
+      }
+      if (entry.session != session || entry != expectedEntry) {
+        throw BridgeProtocolException(
+          'playlist.move entry $entry does not match $expectedEntry',
+        );
+      }
+      if (before != expectedBefore) {
+        throw BridgeProtocolException(
+          'playlist.move before $before does not match $expectedBefore',
+        );
+      }
+      result = PlaylistMoveResult(
+        changed: true,
+        playlist: playlist,
+        entry: entry,
+        before: before,
+        revision: revision,
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'playlist_moved') continue;
+      final eventEntry = _parseLoad(eventMap['entry'], 'event.change.entry');
+      final rawEventBefore = eventMap['before'];
+      final eventBefore = rawEventBefore == null
+          ? null
+          : _parseLoad(rawEventBefore, 'event.change.before');
+      if (eventMap['playlist'] != expectedPlaylist ||
+          eventEntry != expectedEntry ||
+          eventBefore != expectedBefore) {
+        throw BridgeProtocolException(
+          'playlist_moved event does not match command',
+        );
+      }
+      if (result.changed && eventMap['revision'] != result.revision) {
+        throw BridgeProtocolException(
+          'playlist_moved event revision does not match reply',
+        );
+      }
+    }
+    return result;
+  }
+
+  BookmarkListResult _checkedBookmarkListResult(
+    Map<String, Object?> reply,
+    String? expectedEdition,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'bookmark.list returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('bookmark.list reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final rawBookmarks = map['bookmarks'];
+    if (rawBookmarks is! List) {
+      throw BridgeProtocolException('bookmark.list value has bad bookmarks');
+    }
+    final bookmarks = <BookmarkRow>[];
+    for (var i = 0; i < rawBookmarks.length; i++) {
+      final raw = rawBookmarks[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException(
+          'bookmark.list.bookmarks[$i] is not an object',
+        );
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final id = rowMap['id'];
+      final name = rowMap['name'];
+      final edition = rowMap['edition'];
+      final kind = rowMap['kind'];
+      if (id is! String ||
+          name is! String ||
+          edition is! String ||
+          kind is! String) {
+        throw BridgeProtocolException(
+          'bookmark.list.bookmarks[$i] has bad fields',
+        );
+      }
+      if (expectedEdition != null && edition != expectedEdition) {
+        throw BridgeProtocolException(
+          'bookmark.list row edition $edition does not match filter $expectedEdition',
+        );
+      }
+      if (kind == 'passage') {
+        final section = rowMap['section'];
+        final offset = rowMap['offset'];
+        if (section is! String || offset is! String || rowMap['page'] != null) {
+          throw BridgeProtocolException(
+            'bookmark.list.bookmarks[$i] has bad passage fields',
+          );
+        }
+        bookmarks.add(
+          BookmarkRow(
+            id: id,
+            name: name,
+            edition: edition,
+            kind: kind,
+            section: section,
+            offset: offset,
+          ),
+        );
+      } else if (kind == 'page') {
+        final page = rowMap['page'];
+        if (page is! String ||
+            rowMap['section'] != null ||
+            rowMap['offset'] != null) {
+          throw BridgeProtocolException(
+            'bookmark.list.bookmarks[$i] has bad page fields',
+          );
+        }
+        bookmarks.add(
+          BookmarkRow(
+            id: id,
+            name: name,
+            edition: edition,
+            kind: kind,
+            page: page,
+          ),
+        );
+      } else {
+        throw BridgeProtocolException(
+          'bookmark.list.bookmarks[$i] has unknown kind $kind',
+        );
+      }
+    }
+    return BookmarkListResult(bookmarks: bookmarks);
+  }
+
+  BookmarkAddResult _checkedBookmarkAddResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String expectedId,
+    String expectedEdition,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    if (change is! Map) {
+      throw BridgeProtocolException('bookmark.add change is not an object');
+    }
+    final changeMap = change.cast<String, Object?>();
+    if (changeMap['kind'] != 'bookmark_added') {
+      throw BridgeProtocolException(
+        'bookmark.add returned change kind ${changeMap['kind']}',
+      );
+    }
+    final id = changeMap['id'];
+    final name = changeMap['name'];
+    final edition = changeMap['edition'];
+    if (id is! String || name is! String || edition is! String) {
+      throw BridgeProtocolException('bookmark.add change has bad fields');
+    }
+    if (id != expectedId) {
+      throw BridgeProtocolException(
+        'bookmark.add id $id does not match $expectedId',
+      );
+    }
+    if (edition != expectedEdition) {
+      throw BridgeProtocolException(
+        'bookmark.add edition $edition does not match $expectedEdition',
+      );
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'bookmark_added') continue;
+      if (eventMap['id'] != id ||
+          eventMap['name'] != name ||
+          eventMap['edition'] != edition) {
+        throw BridgeProtocolException(
+          'bookmark_added event does not match reply',
+        );
+      }
+    }
+    return BookmarkAddResult(id: id, name: name, edition: edition);
+  }
+
+  BookmarkRemoveResult _checkedBookmarkRemoveResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String expectedId,
+  ) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final BookmarkRemoveResult result;
+    if (change == null) {
+      result = BookmarkRemoveResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('bookmark.remove change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'bookmark_removed') {
+        throw BridgeProtocolException(
+          'bookmark.remove returned change kind ${changeMap['kind']}',
+        );
+      }
+      final id = changeMap['id'];
+      if (id is! String || id != expectedId) {
+        throw BridgeProtocolException(
+          'bookmark.remove id $id does not match $expectedId',
+        );
+      }
+      result = BookmarkRemoveResult(changed: true, id: id);
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'bookmark_removed') continue;
+      if (eventMap['id'] != expectedId) {
+        throw BridgeProtocolException(
+          'bookmark_removed event id ${eventMap['id']} does not match $expectedId',
+        );
+      }
+    }
+    return result;
+  }
+
+  SettingsSnapshot _checkedSettingsGetResult(Map<String, Object?> reply) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'settings.get returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('settings.get reply carries no value');
+    }
+    return _parseSettingsSnapshot(
+      value.cast<String, Object?>(),
+      'settings.get.value',
+    );
+  }
+
+  SettingsSetResult _checkedSettingsSetResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events, {
+    String? language,
+    String? theme,
+    String? region,
+    String? providerId,
+    bool? disabled,
+  }) {
+    final applied = _expectApplied(reply);
+    final change = applied['change'];
+    final SettingsSetResult result;
+    if (change == null) {
+      result = const SettingsSetResult(changed: false);
+    } else {
+      if (change is! Map) {
+        throw BridgeProtocolException('settings.set change is not an object');
+      }
+      final changeMap = change.cast<String, Object?>();
+      if (changeMap['kind'] != 'settings') {
+        throw BridgeProtocolException(
+          'settings.set returned change kind ${changeMap['kind']}',
+        );
+      }
+      final snapshot = _parseSettingsSnapshot(changeMap, 'settings.set.change');
+      if (language != null && snapshot.language != language) {
+        throw BridgeProtocolException(
+          'settings.set language ${snapshot.language} does not match $language',
+        );
+      }
+      if (theme != null && snapshot.theme != theme) {
+        throw BridgeProtocolException(
+          'settings.set theme ${snapshot.theme} does not match $theme',
+        );
+      }
+      if (region != null && snapshot.region != region) {
+        throw BridgeProtocolException(
+          'settings.set region ${snapshot.region} does not match $region',
+        );
+      }
+      if (providerId != null && disabled != null) {
+        final isDisabled = snapshot.disabledProviders.contains(providerId);
+        if (isDisabled != disabled) {
+          throw BridgeProtocolException(
+            'settings.set provider $providerId disabled=$isDisabled does not match $disabled',
+          );
+        }
+      }
+      result = SettingsSetResult(changed: true, settings: snapshot);
+    }
+    for (final event in events) {
+      final eventMap = (event['change'] as Map).cast<String, Object?>();
+      if (eventMap['kind'] != 'settings') continue;
+      final eventSnapshot = _parseSettingsSnapshot(eventMap, 'event.change');
+      if (result.changed && eventSnapshot != result.settings) {
+        throw BridgeProtocolException(
+          'settings event $eventSnapshot does not match reply ${result.settings}',
+        );
+      }
+    }
+    return result;
+  }
+
+  SettingsSnapshot _parseSettingsSnapshot(
+    Map<String, Object?> map,
+    String path,
+  ) {
+    final language = map['language'];
+    final theme = map['theme'];
+    final region = map['region'];
+    final rawDisabled = map['disabled_providers'];
+    if (language is! String ||
+        theme is! String ||
+        !_themes.contains(theme) ||
+        region is! String ||
+        rawDisabled is! List) {
+      throw BridgeProtocolException('$path has bad fields');
+    }
+    final disabled = <String>[];
+    for (var i = 0; i < rawDisabled.length; i++) {
+      final item = rawDisabled[i];
+      if (item is! String) {
+        throw BridgeProtocolException(
+          '$path.disabled_providers[$i] is not a string',
+        );
+      }
+      disabled.add(item);
+    }
+    return SettingsSnapshot(
+      language: language,
+      theme: theme,
+      region: region,
+      disabledProviders: disabled,
     );
   }
 

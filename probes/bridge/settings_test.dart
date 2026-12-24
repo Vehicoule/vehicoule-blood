@@ -1,6 +1,8 @@
 import 'dart:ffi';
 import 'dart:io';
 
+import 'client.dart';
+import 'lifecycle.dart';
 import 'owner.dart';
 import 'shell_path.dart';
 
@@ -140,10 +142,161 @@ Future<void> main(List<String> args) async {
     } finally {
       await plain.close();
     }
+
+    // Wave 6 API v1 settings.get & settings.set: defaults, atomic validation,
+    // no-op, cold SQLite v5 persistence, and rollback on damaged checkpoint.
+    final v1Path = selectShellPath(dir.path, 'settings-v1');
+    final v1Db = File(v1Path);
+    final v1First = WireOwner(lib, 36, checkpoint: v1Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(v1First.exchange),
+        '36',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        final defaults = await life.getSettings();
+        if (defaults.language != 'en' ||
+            defaults.theme != 'system' ||
+            defaults.region != 'world' ||
+            defaults.disabledProviders.isNotEmpty) {
+          throw StateError('Unexpected API v1 settings defaults: $defaults');
+        }
+        if ((await life.setSettings(theme: 'system')).changed) {
+          throw StateError('Expected no-op on identical settings.set');
+        }
+        var refused = false;
+        try {
+          await life.setSettings(language: 'fr', region: 'xx');
+        } on BridgeRefusedException catch (error) {
+          refused = error.refusal == 'invalid_setting';
+        }
+        if (!refused) {
+          throw StateError('Expected invalid_setting refusal on bad region');
+        }
+        if ((await life.getSettings()).language != 'en') {
+          throw StateError('Refused settings.set partially mutated language');
+        }
+        final applied = await life.setSettings(
+          language: 'fr',
+          theme: 'graphite',
+          region: 'FR',
+          providerId: '2',
+          disabled: true,
+        );
+        if (!applied.changed ||
+            applied.settings?.language != 'fr' ||
+            applied.settings?.theme != 'graphite' ||
+            applied.settings?.region != 'FR' ||
+            applied.settings?.disabledProviders.single != '2') {
+          throw StateError('API v1 settings.set did not apply: $applied');
+        }
+        final check = await v1First.deviceCheck(2, true);
+        if (check['region'] != 'FR' ||
+            check['disabled'] != true ||
+            check['allowed'] != false) {
+          throw StateError('API v1 settings.set not visible to deviceCheck: $check');
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await v1First.close();
+    }
+
+    // Cold restart 1: API v1 settings survived; update theme and clear opt-out.
+    final v1Second = WireOwner(lib, 37, checkpoint: v1Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(v1Second.exchange),
+        '37',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        final restored = await life.getSettings();
+        if (restored.language != 'fr' ||
+            restored.theme != 'graphite' ||
+            restored.region != 'FR' ||
+            restored.disabledProviders.single != '2') {
+          throw StateError('Cold restart 1 lost API v1 settings: $restored');
+        }
+        final updated = await life.setSettings(
+          theme: 'zinc',
+          providerId: '2',
+          disabled: false,
+        );
+        if (!updated.changed ||
+            updated.settings?.theme != 'zinc' ||
+            updated.settings!.disabledProviders.isNotEmpty) {
+          throw StateError('Cold restart 1 settings.set update failed');
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await v1Second.close();
+    }
+
+    // Cold restart 2: updated settings survived; damaged DB rolls back writes.
+    final v1Third = WireOwner(lib, 38, checkpoint: v1Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(v1Third.exchange),
+        '38',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        final restored = await life.getSettings();
+        if (restored.language != 'fr' ||
+            restored.theme != 'zinc' ||
+            restored.region != 'FR' ||
+            restored.disabledProviders.isNotEmpty) {
+          throw StateError('Cold restart 2 lost API v1 settings: $restored');
+        }
+        v1Db.writeAsStringSync('damaged');
+        try {
+          await life.setSettings(
+            language: 'en',
+            theme: 'system',
+            region: 'world',
+            providerId: '2',
+            disabled: true,
+          );
+          throw StateError('Damaged checkpoint accepted API v1 settings.set');
+        } on BridgeTransportException {
+          final rolled = await life.getSettings();
+          if (rolled != restored) {
+            throw StateError(
+              'Failed API v1 settings.set was not rolled back: $rolled',
+            );
+          }
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await v1Third.close();
+    }
+    try {
+      final unexpected = WireOwner(lib, 39, checkpoint: v1Path);
+      await unexpected.close();
+      throw Exception('Opened corrupt API v1 settings checkpoint');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (v1Db.readAsStringSync() != 'damaged') {
+      throw StateError('Overwrote damaged API v1 settings file');
+    }
   } finally {
     dir.deleteSync(recursive: true);
   }
   print(
     'PASS settings owner: region and opt-out persist across restarts, gate access, roll back on failed saves and refuse corruption',
+  );
+  print(
+    'PASS settings owner API v1: settings.get/set defaults, atomic validation, cold restart persistence and rollback',
   );
 }

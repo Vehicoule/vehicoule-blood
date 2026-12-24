@@ -184,6 +184,131 @@ void _validExamples() {
   _check(savedRows.length == 1, 'saved page rows length');
   _check(_object(savedRows[0])['favorite'] == true, 'saved page row favorite');
 
+  // queue.move and queue.mode results + events
+  final queueMoved = decodeReply(
+    '{"v":1,"kind":"result","id":"32","session":"6","status":"applied","change":{"kind":"queue_moved","entry":{"session":"6","serial":"2"},"before":{"session":"6","serial":"1"}}}',
+  );
+  _check(_object(queueMoved['change'])['kind'] == 'queue_moved', 'queue_moved');
+  final queueMovedEndEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"13","change":{"kind":"queue_moved","entry":{"session":"6","serial":"1"},"before":null}}',
+  );
+  _check(
+    _object(queueMovedEndEvent['change'])['before'] == null,
+    'queue_moved null before',
+  );
+  final queueMode = decodeReply(
+    '{"v":1,"kind":"result","id":"33","session":"6","status":"applied","change":{"kind":"queue_mode","shuffle":true,"repeat":"all"}}',
+  );
+  _check(_object(queueMode['change'])['shuffle'] == true, 'queue_mode shuffle');
+  _check(_object(queueMode['change'])['repeat'] == 'all', 'queue_mode repeat');
+  final queueModeEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"14","change":{"kind":"queue_mode","shuffle":false,"repeat":"one"}}',
+  );
+  _check(
+    _object(queueModeEvent['change'])['repeat'] == 'one',
+    'queue_mode event repeat',
+  );
+
+  // playlist.list, playlist.page, create, rename, add, remove, move
+  final playlistList = decodeReply(
+    '{"v":1,"kind":"result","id":"34","session":"6","status":"applied","change":null,"value":{"playlists":[{"id":"1","name":"Road","revision":"2","count":"3"}]}}',
+  );
+  final playlists = _object(playlistList['value'])['playlists'] as List;
+  _check(playlists.length == 1, 'playlist.list length');
+  _check(_object(playlists[0])['name'] == 'Road', 'playlist.list name');
+  final playlistPage = decodeReply(
+    '{"v":1,"kind":"result","id":"35","session":"6","status":"applied","change":null,"value":{"rows":[{"entry":{"session":"6","serial":"1"},"track_id":"42"}],"total":"2","has_more":true}}',
+  );
+  final plPageVal = _object(playlistPage['value']);
+  _check(plPageVal['total'] == '2' && plPageVal['has_more'] == true, 'playlist.page');
+  final plCreated = decodeReply(
+    '{"v":1,"kind":"result","id":"36","session":"6","status":"applied","change":{"kind":"playlist_created","playlist":"1","name":"Road","revision":"1"}}',
+  );
+  _check(
+    _object(plCreated['change'])['kind'] == 'playlist_created',
+    'playlist_created',
+  );
+  final plRenamedEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"15","change":{"kind":"playlist_renamed","playlist":"1","name":"Night","revision":"2"}}',
+  );
+  _check(
+    _object(plRenamedEvent['change'])['name'] == 'Night',
+    'playlist_renamed event',
+  );
+  final plAdded = decodeReply(
+    '{"v":1,"kind":"result","id":"37","session":"6","status":"applied","change":{"kind":"playlist_added","playlist":"1","entry":{"session":"6","serial":"1"},"track_id":"42","revision":"3"}}',
+  );
+  _check(
+    _object(plAdded['change'])['track_id'] == '42',
+    'playlist_added track_id',
+  );
+  final plRemovedEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"16","change":{"kind":"playlist_removed","playlist":"1","entry":{"session":"6","serial":"1"},"revision":"4"}}',
+  );
+  _check(
+    _object(plRemovedEvent['change'])['kind'] == 'playlist_removed',
+    'playlist_removed event',
+  );
+  final plMoved = decodeReply(
+    '{"v":1,"kind":"result","id":"38","session":"6","status":"applied","change":{"kind":"playlist_moved","playlist":"1","entry":{"session":"6","serial":"2"},"before":null,"revision":"5"}}',
+  );
+  _check(
+    _object(plMoved['change'])['before'] == null,
+    'playlist_moved null before',
+  );
+  final plMovedBeforeEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"17","change":{"kind":"playlist_moved","playlist":"1","entry":{"session":"6","serial":"2"},"before":{"session":"6","serial":"1"},"revision":"6"}}',
+  );
+  _check(
+    _object(_object(plMovedBeforeEvent['change'])['before'])['serial'] == '1',
+    'playlist_moved before serial',
+  );
+
+  // bookmark.list, bookmark.add, bookmark.remove
+  final bookmarkList = decodeReply(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"1","name":"Intro","edition":"7","kind":"passage","section":"2","offset":"14"},{"id":"2","name":"Cover","edition":"8","kind":"page","page":"5"}]}}',
+  );
+  final bookmarks = _object(bookmarkList['value'])['bookmarks'] as List;
+  _check(bookmarks.length == 2, 'bookmark.list count');
+  _check(_object(bookmarks[0])['section'] == '2', 'passage bookmark section');
+  _check(_object(bookmarks[1])['page'] == '5', 'page bookmark page');
+  final bmAdded = decodeReply(
+    '{"v":1,"kind":"result","id":"40","session":"6","status":"applied","change":{"kind":"bookmark_added","id":"1","name":"Intro","edition":"7"}}',
+  );
+  _check(_object(bmAdded['change'])['name'] == 'Intro', 'bookmark_added');
+  final bmRemovedEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"18","change":{"kind":"bookmark_removed","id":"1"}}',
+  );
+  _check(_object(bmRemovedEvent['change'])['id'] == '1', 'bookmark_removed');
+
+  // settings.get and settings.set
+  final settingsGet = decodeReply(
+    '{"v":1,"kind":"result","id":"41","session":"6","status":"applied","change":null,"value":{"language":"en","theme":"system","region":"world","disabled_providers":["2","9"]}}',
+  );
+  final settingsVal = _object(settingsGet['value']);
+  _check(settingsVal['language'] == 'en', 'settings language');
+  _check(settingsVal['theme'] == 'system', 'settings theme');
+  _check(settingsVal['region'] == 'world', 'settings region');
+  _check((settingsVal['disabled_providers'] as List).length == 2, 'settings disabled');
+  final settingsEvent = decodeReply(
+    '{"v":1,"kind":"event","session":"6","seq":"19","change":{"kind":"settings","language":"fr","theme":"graphite","region":"FR","disabled_providers":[]}}',
+  );
+  _check(_object(settingsEvent['change'])['theme'] == 'graphite', 'settings event');
+
+  // New refusal codes
+  for (final code in [
+    'missing_playlist',
+    'missing_occurrence',
+    'invalid_name',
+    'stale_revision',
+    'invalid_setting',
+  ]) {
+    final r = decodeReply(
+      '{"v":1,"kind":"result","id":"42","session":"6","status":"refused","refusal":"$code"}',
+    );
+    _check(r['refusal'] == code, 'refusal $code');
+  }
+
   const max = '18446744073709551615';
   final maximum = decodeReply(
     '{"v":1,"kind":"event","session":"$max","seq":"$max","change":{"kind":"position","load":{"session":"$max","serial":"$max"},"seek_serial":"$max"}}',
@@ -493,6 +618,114 @@ void _invalidNestedValues() {
     '{"v":1,"kind":"result","id":"31","session":"6","status":"applied","change":null,"value":{"revision":"4","revision":"5","total":"0","has_more":false,"rows":[]}}',
     'duplicate saved_page revision field',
   );
+  // queue_moved and queue_mode rejections.
+  _rejects(
+    '{"v":1,"kind":"result","id":"32","session":"6","status":"applied","change":{"kind":"queue_moved","entry":{"session":"6","serial":"2"}}}',
+    'queue_moved requires before key',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"32","session":"6","status":"applied","change":{"kind":"queue_moved","entry":{"session":"6","serial":"2"},"before":null,"extra":1}}',
+    'unknown queue_moved field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"33","session":"6","status":"applied","change":{"kind":"queue_mode","shuffle":1,"repeat":"off"}}',
+    'non-bool queue_mode shuffle',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"33","session":"6","status":"applied","change":{"kind":"queue_mode","shuffle":false,"repeat":"loop"}}',
+    'invalid queue_mode repeat enum',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"33","session":"6","status":"applied","change":{"kind":"queue_mode","shuffle":false,"repeat":"off","extra":0}}',
+    'unknown queue_mode field',
+  );
+  // playlist.list, playlist.page, and playlist_* change rejections.
+  _rejects(
+    '{"v":1,"kind":"result","id":"34","session":"6","status":"applied","change":null,"value":{"playlists":[],"extra":0}}',
+    'unknown playlist.list field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"34","session":"6","status":"applied","change":null,"value":{"playlists":[{"id":"1","name":"A","revision":"1"}]}}',
+    'playlist.list summary requires count',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"34","session":"6","status":"applied","change":null,"value":{"playlists":[{"id":"1","name":123,"revision":"1","count":"0"}]}}',
+    'playlist.list non-string name',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"35","session":"6","status":"applied","change":null,"value":{"rows":[],"total":"0"}}',
+    'playlist.page requires has_more',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"35","session":"6","status":"applied","change":null,"value":{"rows":[{"item":{"kind":"track","id":"42"},"favorite":true}],"total":"1","has_more":false}}',
+    'playlist.page rejects saved_page row shape',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"36","session":"6","status":"applied","change":{"kind":"playlist_created","playlist":"1","name":"A"}}',
+    'playlist_created requires revision',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"36","session":"6","status":"applied","change":{"kind":"playlist_renamed","playlist":"1","name":"A","revision":"2","extra":0}}',
+    'unknown playlist_renamed field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"37","session":"6","status":"applied","change":{"kind":"playlist_added","playlist":"1","entry":{"session":"6","serial":"1"},"revision":"2"}}',
+    'playlist_added requires track_id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"37","session":"6","status":"applied","change":{"kind":"playlist_removed","playlist":"1","entry":{"session":"6","serial":"1"},"track_id":"42","revision":"2"}}',
+    'playlist_removed rejects track_id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"38","session":"6","status":"applied","change":{"kind":"playlist_moved","playlist":"1","entry":{"session":"6","serial":"1"},"revision":"2"}}',
+    'playlist_moved requires before key',
+  );
+  // bookmark.list, bookmark_added, bookmark_removed rejections.
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[],"extra":0}}',
+    'unknown bookmark.list field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"1","name":"A","edition":"7","kind":"passage","section":"1","offset":"2","page":"3"}]}}',
+    'passage bookmark rejects page field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"2","name":"B","edition":"7","kind":"page","page":"3","section":"1"}]}}',
+    'page bookmark rejects section field',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"2","name":"B","edition":"7","kind":"unknown","page":"3"}]}}',
+    'unknown bookmark kind',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"40","session":"6","status":"applied","change":{"kind":"bookmark_added","id":"1","name":"A"}}',
+    'bookmark_added requires edition',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"40","session":"6","status":"applied","change":{"kind":"bookmark_removed","id":"1","extra":0}}',
+    'unknown bookmark_removed field',
+  );
+  // settings.get and settings change rejections.
+  _rejects(
+    '{"v":1,"kind":"result","id":"41","session":"6","status":"applied","change":null,"value":{"language":"en","theme":"dark","region":"world","disabled_providers":[]}}',
+    'invalid settings theme enum',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"41","session":"6","status":"applied","change":null,"value":{"language":"en","theme":"system","region":"world"}}',
+    'settings.get requires disabled_providers',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"41","session":"6","status":"applied","change":null,"value":{"language":"en","theme":"system","region":"world","disabled_providers":"2"}}',
+    'non-array settings disabled_providers',
+  );
+  _rejects(
+    '{"v":1,"kind":"event","session":"6","seq":"19","change":{"kind":"settings","language":"en","theme":"obsidian","region":"world","disabled_providers":[]}}',
+    'invalid settings event theme enum',
+  );
+  _rejects(
+    '{"v":1,"kind":"event","session":"6","seq":"19","change":{"kind":"settings","language":"en","theme":"zinc","region":"world","disabled_providers":[],"extra":1}}',
+    'unknown settings event field',
+  );
 }
 
 void _invalidU64() {
@@ -557,6 +790,38 @@ void _invalidU64() {
   _rejects(
     '{"v":1,"kind":"result","id":"31","session":"6","status":"applied","change":null,"value":{"revision":"4","total":"1","has_more":false,"rows":[{"item":{"kind":"track","id":"$overflow"},"favorite":false}]}}',
     'overflowing saved_page row item id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"32","session":"6","status":"applied","change":{"kind":"queue_moved","entry":{"session":"6","serial":"1"},"before":{"session":"6","serial":"$overflow"}}}',
+    'overflowing queue_moved before serial',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"34","session":"6","status":"applied","change":null,"value":{"playlists":[{"id":"$overflow","name":"A","revision":"1","count":"0"}]}}',
+    'overflowing playlist summary id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"35","session":"6","status":"applied","change":null,"value":{"rows":[{"entry":{"session":"6","serial":"1"},"track_id":"$overflow"}],"total":"1","has_more":false}}',
+    'overflowing playlist.page track_id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"36","session":"6","status":"applied","change":{"kind":"playlist_created","playlist":"1","name":"A","revision":"$overflow"}}',
+    'overflowing playlist_created revision',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"1","name":"A","edition":"7","kind":"passage","section":"$overflow","offset":"0"}]}}',
+    'overflowing passage bookmark section',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"39","session":"6","status":"applied","change":null,"value":{"bookmarks":[{"id":"1","name":"A","edition":"7","kind":"page","page":"$overflow"}]}}',
+    'overflowing page bookmark page',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"40","session":"6","status":"applied","change":{"kind":"bookmark_removed","id":"$overflow"}}',
+    'overflowing bookmark_removed id',
+  );
+  _rejects(
+    '{"v":1,"kind":"result","id":"41","session":"6","status":"applied","change":null,"value":{"language":"en","theme":"system","region":"world","disabled_providers":["$overflow"]}}',
+    'overflowing settings disabled_providers element',
   );
 }
 

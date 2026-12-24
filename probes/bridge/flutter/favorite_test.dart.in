@@ -374,6 +374,172 @@ void main() {
     expect(find.text('queue:42,43,44'), findsOneWidget);
     expect(find.text('saved:42,44'), findsOneWidget);
   });
+
+  testWidgets(
+    'playlists, bookmarks, queue modes, and settings persist over live WireOwner',
+    (tester) async {
+      final lib = DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!);
+      final tempDir = Directory.systemTemp.createTempSync('vehicoule-w6-');
+      final dbPath = '${tempDir.path}/shell.sqlite3';
+      final events = <BridgeEvent>[];
+      final summary = ValueNotifier<String>('');
+      addTearDown(() {
+        summary.dispose();
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<String>(
+              valueListenable: summary,
+              builder: (_, text, _) => Text(text),
+            ),
+          ),
+        ),
+      );
+
+      await tester.runAsync(() async {
+        final owner1 = WireOwner(lib, 9, checkpoint: dbPath);
+        final client1 = BridgeClient(owner1.exchange, onEvent: events.add);
+        try {
+          await client1.connect('9');
+          await client1.attach();
+
+          final q0 = await client1.queueList();
+          final movedQ = await client1.moveQueueEntry(
+            q0.entries[1].entry,
+            before: q0.entries[0].entry,
+          );
+          expect(movedQ.changed, true);
+          final mode = await client1.setQueueMode(repeat: 'all');
+          expect(mode.changed, true);
+          expect(mode.repeat, 'all');
+
+          final created = await client1.createPlaylist('  Road  ');
+          final renamed = await client1.renamePlaylist(
+            playlist: created.playlist,
+            name: 'Tour',
+            revision: created.revision,
+          );
+          final added1 = await client1.addPlaylistTrack(
+            playlist: created.playlist,
+            trackId: '42',
+            revision: renamed.revision!,
+          );
+          final added2 = await client1.addPlaylistTrack(
+            playlist: created.playlist,
+            trackId: '43',
+            revision: added1.revision,
+          );
+          final movedPl = await client1.movePlaylistEntry(
+            playlist: created.playlist,
+            entry: added2.entry,
+            before: added1.entry,
+            revision: added2.revision,
+          );
+          expect(movedPl.changed, true);
+          final removedPl = await client1.removePlaylistEntry(
+            playlist: created.playlist,
+            entry: added1.entry,
+            revision: movedPl.revision!,
+          );
+          expect(removedPl.entry, added1.entry);
+
+          await client1.addBookmark(
+            id: '1',
+            name: 'Ch 1',
+            edition: '10',
+            section: '1',
+            offset: '20',
+          );
+          await client1.addBookmark(
+            id: '2',
+            name: 'Pg 9',
+            edition: '20',
+            page: '9',
+          );
+          expect((await client1.bookmarkList(edition: '20')).bookmarks.length, 1);
+          expect((await client1.removeBookmark('1')).changed, true);
+
+          final defaults = await client1.getSettings();
+          expect(defaults.language, 'en');
+          expect(defaults.theme, 'system');
+          final updated = await client1.setSettings(
+            language: 'fr',
+            theme: 'graphite',
+            region: 'FR',
+            providerId: '2',
+            disabled: true,
+          );
+          expect(updated.changed, true);
+        } finally {
+          await client1.close();
+          client1.detach();
+          await owner1.close();
+        }
+
+        // Cold restart verifies every Wave 6 domain survived SQLite v5 persistence.
+        final owner2 = WireOwner(lib, 10, checkpoint: dbPath);
+        final client2 = BridgeClient(owner2.exchange);
+        try {
+          await client2.connect('10');
+          await client2.attach();
+
+          final q = await client2.queueList();
+          expect(q.entries.map((e) => e.trackId).toList(), ['43', '42', '42']);
+          expect((await client2.setQueueMode(repeat: 'all')).changed, false);
+
+          final pls = await client2.playlistList();
+          expect(pls.playlists.single.name, 'Tour');
+          expect(pls.playlists.single.count, '1');
+          final page = await client2.playlistPage(
+            playlist: pls.playlists.single.id,
+            revision: pls.playlists.single.revision,
+            start: '0',
+            limit: '5',
+          );
+          expect(page.rows.single.trackId, '43');
+
+          final bms = await client2.bookmarkList();
+          expect(bms.bookmarks.single.id, '2');
+          expect(bms.bookmarks.single.page, '9');
+
+          final restoredSettings = await client2.getSettings();
+          expect(restoredSettings.language, 'fr');
+          expect(restoredSettings.theme, 'graphite');
+          expect(restoredSettings.region, 'FR');
+          expect(restoredSettings.disabledProviders, ['2']);
+
+          summary.value =
+              'w6:${pls.playlists.single.name}:${page.rows.single.trackId}:${bms.bookmarks.single.page}:${restoredSettings.theme}';
+        } finally {
+          await client2.close();
+          client2.detach();
+          await owner2.close();
+        }
+      });
+
+      await tester.pumpAndSettle();
+      expect(find.text('w6:Tour:43:9:graphite'), findsOneWidget);
+      final kinds = events.map((e) => e.change['kind']).toSet();
+      expect(
+        kinds,
+        containsAll(<String>[
+          'queue_moved',
+          'queue_mode',
+          'playlist_created',
+          'playlist_renamed',
+          'playlist_added',
+          'playlist_moved',
+          'playlist_removed',
+          'bookmark_added',
+          'bookmark_removed',
+          'settings',
+        ]),
+      );
+    },
+  );
 }
 
 /// A favorite host that recovers from a `stale_client` refusal by reattaching

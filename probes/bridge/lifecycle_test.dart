@@ -212,7 +212,246 @@ Future<void> main(List<String> args) async {
         throw StateError('Expected stale_revision after save.set mutation');
       }
 
-      // Verify enqueued/removed events flowed through client.events and push
+      // Wave 6: queue.move, queue.mode, playlist.*, bookmark.*, and settings.*
+      // through ShellLifecycle with stale_client auto-reattach recovery and
+      // domain refusal propagation.
+      final qBeforeMove = await life.queueList();
+      staleOpOnce = 'queue.move';
+      final genBeforeMove = client.generation;
+      final movedQ = await life.moveQueueEntry(
+        qBeforeMove.entries[1].entry,
+        before: qBeforeMove.entries[0].entry,
+      );
+      if (!movedQ.changed ||
+          movedQ.entry != qBeforeMove.entries[1].entry ||
+          movedQ.before != qBeforeMove.entries[0].entry ||
+          genBeforeMove == client.generation) {
+        throw StateError('moveQueueEntry did not recover from stale_client');
+      }
+      // Move back to end; verify stale_load propagates on missing entry.
+      final movedEnd = await life.moveQueueEntry(qBeforeMove.entries[1].entry);
+      if (!movedEnd.changed || movedEnd.before != null) {
+        throw StateError('moveQueueEntry to end failed');
+      }
+      var staleMoveRefused = false;
+      try {
+        await life.moveQueueEntry(LoadRef('6', '999'));
+      } on BridgeRefusedException catch (error) {
+        staleMoveRefused = error.refusal == 'stale_load';
+      }
+      if (!staleMoveRefused) {
+        throw StateError('Expected stale_load on missing queue.move entry');
+      }
+
+      staleOpOnce = 'queue.mode';
+      final genBeforeMode = client.generation;
+      final modeRes = await life.setQueueMode(shuffle: true, repeat: 'all');
+      if (!modeRes.changed ||
+          modeRes.shuffle != true ||
+          modeRes.repeat != 'all' ||
+          genBeforeMode == client.generation) {
+        throw StateError('setQueueMode did not recover from stale_client');
+      }
+      if ((await life.setQueueMode(repeat: 'all')).changed) {
+        throw StateError('Expected no-op on identical queue.mode');
+      }
+
+      staleOpOnce = 'playlist.create';
+      final genBeforeCreate = client.generation;
+      final createdPl = await life.createPlaylist('  Road Trip  ');
+      if (createdPl.name != 'Road Trip' ||
+          genBeforeCreate == client.generation) {
+        throw StateError('createPlaylist did not recover from stale_client');
+      }
+      var badPlNameRefused = false;
+      try {
+        await life.createPlaylist('   ');
+      } on BridgeRefusedException catch (error) {
+        badPlNameRefused = error.refusal == 'invalid_name';
+      }
+      if (!badPlNameRefused) {
+        throw StateError('Expected invalid_name on blank playlist.create');
+      }
+
+      staleOpOnce = 'playlist.rename';
+      final genBeforeRename = client.generation;
+      final renamedPl = await life.renamePlaylist(
+        playlist: createdPl.playlist,
+        name: 'Highway',
+        revision: createdPl.revision,
+      );
+      if (!renamedPl.changed ||
+          renamedPl.name != 'Highway' ||
+          genBeforeRename == client.generation) {
+        throw StateError('renamePlaylist did not recover from stale_client');
+      }
+      var stalePlRevRefused = false;
+      try {
+        await life.renamePlaylist(
+          playlist: createdPl.playlist,
+          name: 'Other',
+          revision: createdPl.revision,
+        );
+      } on BridgeRefusedException catch (error) {
+        stalePlRevRefused = error.refusal == 'stale_revision';
+      }
+      if (!stalePlRevRefused) {
+        throw StateError('Expected stale_revision on playlist.rename');
+      }
+
+      staleOpOnce = 'playlist.add';
+      final genBeforeAdd = client.generation;
+      final added1 = await life.addPlaylistTrack(
+        playlist: createdPl.playlist,
+        trackId: '42',
+        revision: renamedPl.revision!,
+      );
+      if (added1.trackId != '42' || genBeforeAdd == client.generation) {
+        throw StateError('addPlaylistTrack did not recover from stale_client');
+      }
+      final added2 = await life.addPlaylistTrack(
+        playlist: createdPl.playlist,
+        trackId: '43',
+        revision: added1.revision,
+      );
+
+      staleOpOnce = 'playlist.move';
+      final genBeforePlMove = client.generation;
+      final plMoved = await life.movePlaylistEntry(
+        playlist: createdPl.playlist,
+        entry: added2.entry,
+        before: added1.entry,
+        revision: added2.revision,
+      );
+      if (!plMoved.changed || genBeforePlMove == client.generation) {
+        throw StateError('movePlaylistEntry did not recover from stale_client');
+      }
+
+      staleOpOnce = 'playlist.page';
+      final genBeforePlPage = client.generation;
+      final plPage = await life.playlistPage(
+        playlist: createdPl.playlist,
+        revision: plMoved.revision!,
+        start: '0',
+        limit: '1',
+      );
+      if (plPage.total != '2' ||
+          !plPage.hasMore ||
+          plPage.rows.single.trackId != '43' ||
+          genBeforePlPage == client.generation) {
+        throw StateError('playlistPage did not recover from stale_client');
+      }
+
+      staleOpOnce = 'playlist.remove';
+      final genBeforePlRem = client.generation;
+      final plRemoved = await life.removePlaylistEntry(
+        playlist: createdPl.playlist,
+        entry: added2.entry,
+        revision: plMoved.revision!,
+      );
+      if (plRemoved.entry != added2.entry ||
+          genBeforePlRem == client.generation) {
+        throw StateError(
+          'removePlaylistEntry did not recover from stale_client',
+        );
+      }
+      var missingOccRefused = false;
+      try {
+        await life.removePlaylistEntry(
+          playlist: createdPl.playlist,
+          entry: added2.entry,
+          revision: plRemoved.revision,
+        );
+      } on BridgeRefusedException catch (error) {
+        missingOccRefused = error.refusal == 'missing_occurrence';
+      }
+      if (!missingOccRefused) {
+        throw StateError('Expected missing_occurrence on second playlist.remove');
+      }
+
+      staleOpOnce = 'playlist.list';
+      final genBeforePlList = client.generation;
+      final plList = await life.playlistList();
+      if (plList.playlists.length != 1 ||
+          plList.playlists.single.name != 'Highway' ||
+          plList.playlists.single.count != '1' ||
+          genBeforePlList == client.generation) {
+        throw StateError('playlistList did not recover from stale_client');
+      }
+
+      staleOpOnce = 'bookmark.add';
+      final genBeforeBmAdd = client.generation;
+      final bm1 = await life.addBookmark(
+        id: '10',
+        name: '  Opening  ',
+        edition: '100',
+        section: '1',
+        offset: '25',
+      );
+      if (bm1.name != 'Opening' || genBeforeBmAdd == client.generation) {
+        throw StateError('addBookmark did not recover from stale_client');
+      }
+      await life.addBookmark(
+        id: '11',
+        name: 'Page 7',
+        edition: '200',
+        page: '7',
+      );
+      staleOpOnce = 'bookmark.list';
+      final genBeforeBmList = client.generation;
+      final bmFiltered = await life.bookmarkList(edition: '200');
+      if (bmFiltered.bookmarks.length != 1 ||
+          bmFiltered.bookmarks.single.page != '7' ||
+          genBeforeBmList == client.generation) {
+        throw StateError('bookmarkList did not recover from stale_client');
+      }
+      staleOpOnce = 'bookmark.remove';
+      final genBeforeBmRem = client.generation;
+      final bmRem = await life.removeBookmark('10');
+      if (!bmRem.changed ||
+          bmRem.id != '10' ||
+          genBeforeBmRem == client.generation) {
+        throw StateError('removeBookmark did not recover from stale_client');
+      }
+
+      staleOpOnce = 'settings.get';
+      final genBeforeSetGet = client.generation;
+      final defaultSettings = await life.getSettings();
+      if (defaultSettings.language != 'en' ||
+          defaultSettings.theme != 'system' ||
+          defaultSettings.region != 'world' ||
+          genBeforeSetGet == client.generation) {
+        throw StateError('getSettings did not recover from stale_client');
+      }
+      staleOpOnce = 'settings.set';
+      final genBeforeSetSet = client.generation;
+      final updatedSettings = await life.setSettings(
+        language: 'fr',
+        theme: 'graphite',
+        region: 'FR',
+        providerId: '2',
+        disabled: true,
+      );
+      if (!updatedSettings.changed ||
+          updatedSettings.settings?.language != 'fr' ||
+          updatedSettings.settings?.theme != 'graphite' ||
+          updatedSettings.settings?.region != 'FR' ||
+          !(updatedSettings.settings?.disabledProviders.contains('2') ??
+              false) ||
+          genBeforeSetSet == client.generation) {
+        throw StateError('setSettings did not recover from stale_client');
+      }
+      var invalidSettingRefused = false;
+      try {
+        await life.setSettings(region: 'xx');
+      } on BridgeRefusedException catch (error) {
+        invalidSettingRefused = error.refusal == 'invalid_setting';
+      }
+      if (!invalidSettingRefused) {
+        throw StateError('Expected invalid_setting on bad settings.set');
+      }
+
+      // Verify Wave 5 & Wave 6 events flowed through client.events and push
       // events are generation-fenced.
       final activeGen = client.generation!;
       client.deliverPushEvent(
@@ -239,9 +478,26 @@ Future<void> main(List<String> args) async {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      final kinds = streamEvents.map((e) => e.change['kind']).toList();
-      if (!kinds.contains('enqueued') || !kinds.contains('removed')) {
-        throw StateError('Expected enqueued and removed events on stream: $kinds');
+      final kinds = streamEvents.map((e) => e.change['kind']).toSet();
+      for (final expectedKind in const [
+        'enqueued',
+        'removed',
+        'queue_moved',
+        'queue_mode',
+        'playlist_created',
+        'playlist_renamed',
+        'playlist_added',
+        'playlist_moved',
+        'playlist_removed',
+        'bookmark_added',
+        'bookmark_removed',
+        'settings',
+      ]) {
+        if (!kinds.contains(expectedKind)) {
+          throw StateError(
+            'Expected $expectedKind event on stream: $kinds',
+          );
+        }
       }
       if (streamEvents.any((e) => e.seq == '999') ||
           !streamEvents.any((e) => e.seq == '1000')) {
@@ -261,6 +517,6 @@ Future<void> main(List<String> args) async {
     await owner.close();
   }
   print(
-    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, live load change, queue/saved_page, dispose',
+    'PASS lifecycle: retired reply, write/seek before/during resume, stale retry, live load change, queue/saved_page/playlists/bookmarks/settings, dispose',
   );
 }

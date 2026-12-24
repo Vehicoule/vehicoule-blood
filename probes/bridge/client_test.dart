@@ -40,6 +40,10 @@ Future<void> main() async {
   await _saveAndPlaybackValidation();
   await _queueAndSavedPageOps();
   await _queueAndSavedPageValidation();
+  await _queueMoveAndModeOps();
+  await _playlistOps();
+  await _bookmarkAndSettingsOps();
+  await _wave6Validation();
   await _sharedIdCounter();
   print('client tests passed');
 }
@@ -2387,6 +2391,943 @@ Future<void> _queueAndSavedPageValidation() async {
   await _expectThrows<ArgumentError>(
     () => unattached.savedPage(start: '0', limit: '1', revision: '01'),
     'savedPage non-canonical revision',
+  );
+  unattached.detach();
+}
+
+/// Queue reorder (`queue.move`) and playback mode (`queue.mode`) ops,
+/// including move-to-end, no-ops, `stale_load`, and push-event fencing.
+Future<void> _queueMoveAndModeOps() async {
+  final events = <BridgeEvent>[];
+  final streamEvents = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    step += 1;
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    final args = command['args'] as Map<String, Object?>;
+    if (op == 'queue.move' && step == 1) {
+      _check(
+        _sameJson(args, {
+          'entry': {'session': session, 'serial': '2'},
+          'before': {'session': session, 'serial': '1'},
+        }),
+        'queue.move before args',
+      );
+      final change = {
+        'kind': 'queue_moved',
+        'entry': {'session': session, 'serial': '2'},
+        'before': {'session': session, 'serial': '1'},
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '1', change),
+      ];
+    }
+    if (op == 'queue.move' && step == 2) {
+      _check(
+        _sameJson(args, {
+          'entry': {'session': session, 'serial': '2'},
+          'before': null,
+        }),
+        'queue.move to-end args',
+      );
+      final change = {
+        'kind': 'queue_moved',
+        'entry': {'session': session, 'serial': '2'},
+        'before': null,
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '2', change),
+      ];
+    }
+    if (op == 'queue.move' && step == 3) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'queue.move' && step == 4) {
+      return [_result(id, session, 'refused', refusal: 'stale_load')];
+    }
+    if (op == 'queue.mode' && step == 5) {
+      _check(_sameJson(args, {'repeat': 'all'}), 'queue.mode repeat-only args');
+      final change = {'kind': 'queue_mode', 'shuffle': false, 'repeat': 'all'};
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '3', change),
+      ];
+    }
+    if (op == 'queue.mode' && step == 6) {
+      _check(
+        _sameJson(args, {'shuffle': true, 'repeat': 'one'}),
+        'queue.mode both args',
+      );
+      final change = {'kind': 'queue_mode', 'shuffle': true, 'repeat': 'one'};
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '4', change),
+      ];
+    }
+    if (op == 'queue.mode' && step == 7) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  final sub = client.events.listen(streamEvents.add);
+  try {
+    await client.connect('6');
+    await client.attach();
+
+    final moved = await client.moveQueueEntry(
+      LoadRef('6', '2'),
+      before: LoadRef('6', '1'),
+    );
+    _check(
+      moved.changed &&
+          moved.entry == LoadRef('6', '2') &&
+          moved.before == LoadRef('6', '1'),
+      'queue.move before result',
+    );
+
+    final toEnd = await client.moveQueueEntry(LoadRef('6', '2'));
+    _check(
+      toEnd.changed && toEnd.entry == LoadRef('6', '2') && toEnd.before == null,
+      'queue.move to-end result',
+    );
+
+    final noopMove = await client.moveQueueEntry(LoadRef('6', '2'));
+    _check(!noopMove.changed && noopMove.entry == null, 'queue.move noop');
+
+    final staleMove = await _expectThrows<BridgeRefusedException>(
+      () => client.moveQueueEntry(LoadRef('6', '99')),
+      'stale_load queue.move',
+    );
+    _check(staleMove.refusal == 'stale_load', 'queue.move stale_load');
+
+    final rep = await client.setQueueMode(repeat: 'all');
+    _check(
+      rep.changed && rep.shuffle == false && rep.repeat == 'all',
+      'queue.mode repeat',
+    );
+
+    final both = await client.setQueueMode(shuffle: true, repeat: 'one');
+    _check(
+      both.changed && both.shuffle == true && both.repeat == 'one',
+      'queue.mode both',
+    );
+
+    final noopMode = await client.setQueueMode(shuffle: true);
+    _check(!noopMode.changed && noopMode.shuffle == null, 'queue.mode noop');
+
+    // Push event generation fencing for queue_mode.
+    final gen = client.generation!;
+    client.deliverPushEvent(
+      gen,
+      BridgeEvent(
+        seq: '20',
+        change: {'kind': 'queue_mode', 'shuffle': false, 'repeat': 'off'},
+      ),
+    );
+    client.deliverPushEvent(
+      '999',
+      BridgeEvent(
+        seq: '21',
+        change: {'kind': 'queue_mode', 'shuffle': true, 'repeat': 'all'},
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    _check(events.length == 4, 'four command events for queue move/mode');
+    _check(streamEvents.length == 5, 'four command + one current-gen push');
+  } finally {
+    await sub.cancel();
+    await client.close();
+    client.detach();
+  }
+}
+
+/// Playlist CRUD and paging ops (`playlist.list`, `playlist.create`,
+/// `playlist.rename`, `playlist.add`, `playlist.page`, `playlist.move`,
+/// `playlist.remove`) with refusals and event correlation.
+Future<void> _playlistOps() async {
+  final events = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    step += 1;
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    final args = command['args'] as Map<String, Object?>;
+    if (op == 'playlist.list' && step == 1) {
+      _check(args.isEmpty, 'playlist.list empty args');
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {'playlists': <Object?>[]},
+        ),
+      ];
+    }
+    if (op == 'playlist.create' && step == 2) {
+      _check(_sameJson(args, {'name': '  Road  '}), 'playlist.create args');
+      final change = {
+        'kind': 'playlist_created',
+        'playlist': '1',
+        'name': 'Road',
+        'revision': '0',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '1', change),
+      ];
+    }
+    if (op == 'playlist.create' && step == 3) {
+      return [_result(id, session, 'refused', refusal: 'invalid_name')];
+    }
+    if (op == 'playlist.rename' && step == 4) {
+      _check(
+        _sameJson(args, {'playlist': '1', 'name': 'Trip', 'revision': '0'}),
+        'playlist.rename args',
+      );
+      final change = {
+        'kind': 'playlist_renamed',
+        'playlist': '1',
+        'name': 'Trip',
+        'revision': '1',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '2', change),
+      ];
+    }
+    if (op == 'playlist.rename' && step == 5) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'playlist.add' && step == 6) {
+      _check(
+        _sameJson(args, {'playlist': '1', 'track_id': '42', 'revision': '1'}),
+        'playlist.add args',
+      );
+      final change = {
+        'kind': 'playlist_added',
+        'playlist': '1',
+        'entry': {'session': session, 'serial': '1'},
+        'track_id': '42',
+        'revision': '2',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '3', change),
+      ];
+    }
+    if (op == 'playlist.page' && step == 7) {
+      _check(
+        _sameJson(args, {
+          'playlist': '1',
+          'revision': '2',
+          'start': '0',
+          'limit': '1',
+        }),
+        'playlist.page args',
+      );
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'rows': [
+              {
+                'entry': {'session': session, 'serial': '1'},
+                'track_id': '42',
+              },
+            ],
+            'total': '2',
+            'has_more': true,
+          },
+        ),
+      ];
+    }
+    if (op == 'playlist.move' && step == 8) {
+      _check(
+        _sameJson(args, {
+          'playlist': '1',
+          'entry': {'session': session, 'serial': '2'},
+          'before': {'session': session, 'serial': '1'},
+          'revision': '2',
+        }),
+        'playlist.move args',
+      );
+      final change = {
+        'kind': 'playlist_moved',
+        'playlist': '1',
+        'entry': {'session': session, 'serial': '2'},
+        'before': {'session': session, 'serial': '1'},
+        'revision': '3',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '4', change),
+      ];
+    }
+    if (op == 'playlist.move' && step == 9) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'playlist.remove' && step == 10) {
+      _check(
+        _sameJson(args, {
+          'playlist': '1',
+          'entry': {'session': session, 'serial': '2'},
+          'revision': '3',
+        }),
+        'playlist.remove args',
+      );
+      final change = {
+        'kind': 'playlist_removed',
+        'playlist': '1',
+        'entry': {'session': session, 'serial': '2'},
+        'revision': '4',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '5', change),
+      ];
+    }
+    if (op == 'playlist.remove' && step == 11) {
+      return [_result(id, session, 'refused', refusal: 'missing_occurrence')];
+    }
+    if (op == 'playlist.list' && step == 12) {
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'playlists': [
+              {'id': '1', 'name': 'Trip', 'revision': '4', 'count': '1'},
+            ],
+          },
+        ),
+      ];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+
+  final empty = await client.playlistList();
+  _check(empty.playlists.isEmpty, 'initial playlistList empty');
+
+  final created = await client.createPlaylist('  Road  ');
+  _check(
+    created.playlist == '1' && created.name == 'Road' && created.revision == '0',
+    'playlist.create trimmed name',
+  );
+
+  final badName = await _expectThrows<BridgeRefusedException>(
+    () => client.createPlaylist('   '),
+    'blank playlist name',
+  );
+  _check(badName.refusal == 'invalid_name', 'invalid_name refusal');
+
+  final renamed = await client.renamePlaylist(
+    playlist: '1',
+    name: 'Trip',
+    revision: '0',
+  );
+  _check(
+    renamed.changed && renamed.name == 'Trip' && renamed.revision == '1',
+    'playlist.rename applied',
+  );
+
+  final noopRename = await client.renamePlaylist(
+    playlist: '1',
+    name: 'Trip',
+    revision: '1',
+  );
+  _check(!noopRename.changed && noopRename.name == null, 'playlist.rename noop');
+
+  final added = await client.addPlaylistTrack(
+    playlist: '1',
+    trackId: '42',
+    revision: '1',
+  );
+  _check(
+    added.entry == LoadRef('6', '1') &&
+        added.trackId == '42' &&
+        added.revision == '2',
+    'playlist.add applied',
+  );
+
+  final page = await client.playlistPage(
+    playlist: '1',
+    revision: '2',
+    start: '0',
+    limit: '1',
+  );
+  _check(
+    page.total == '2' &&
+        page.hasMore &&
+        page.rows.single.entry == LoadRef('6', '1') &&
+        page.rows.single.trackId == '42',
+    'playlist.page result',
+  );
+
+  final moved = await client.movePlaylistEntry(
+    playlist: '1',
+    entry: LoadRef('6', '2'),
+    before: LoadRef('6', '1'),
+    revision: '2',
+  );
+  _check(
+    moved.changed &&
+        moved.entry == LoadRef('6', '2') &&
+        moved.before == LoadRef('6', '1') &&
+        moved.revision == '3',
+    'playlist.move applied',
+  );
+
+  final noopMove = await client.movePlaylistEntry(
+    playlist: '1',
+    entry: LoadRef('6', '2'),
+    before: LoadRef('6', '1'),
+    revision: '3',
+  );
+  _check(!noopMove.changed, 'playlist.move noop');
+
+  final removed = await client.removePlaylistEntry(
+    playlist: '1',
+    entry: LoadRef('6', '2'),
+    revision: '3',
+  );
+  _check(
+    removed.entry == LoadRef('6', '2') && removed.revision == '4',
+    'playlist.remove applied',
+  );
+
+  final missingOcc = await _expectThrows<BridgeRefusedException>(
+    () => client.removePlaylistEntry(
+      playlist: '1',
+      entry: LoadRef('6', '2'),
+      revision: '4',
+    ),
+    'missing_occurrence playlist.remove',
+  );
+  _check(
+    missingOcc.refusal == 'missing_occurrence',
+    'playlist.remove missing_occurrence',
+  );
+
+  final listed = await client.playlistList();
+  _check(
+    listed.playlists.single ==
+        PlaylistSummary(id: '1', name: 'Trip', revision: '4', count: '1'),
+    'playlistList populated',
+  );
+  _check(events.length == 5, 'five playlist events emitted');
+  client.detach();
+}
+
+/// Bookmark (`bookmark.list`, `bookmark.add`, `bookmark.remove`) and settings
+/// (`settings.get`, `settings.set`) ops, no-ops, refusals, and events.
+Future<void> _bookmarkAndSettingsOps() async {
+  final events = <BridgeEvent>[];
+  var step = 0;
+  final transport = _scriptedHost((command) async {
+    step += 1;
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    final op = command['op'] as String;
+    final args = command['args'] as Map<String, Object?>;
+    if (op == 'bookmark.add' && step == 1) {
+      _check(
+        _sameJson(args, {
+          'id': '1',
+          'name': 'Ch 1',
+          'edition': '10',
+          'section': '2',
+          'offset': '15',
+        }),
+        'bookmark.add passage args',
+      );
+      final change = {
+        'kind': 'bookmark_added',
+        'id': '1',
+        'name': 'Ch 1',
+        'edition': '10',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '1', change),
+      ];
+    }
+    if (op == 'bookmark.add' && step == 2) {
+      _check(
+        _sameJson(args, {
+          'id': '2',
+          'name': 'Pg 42',
+          'edition': '20',
+          'page': '42',
+        }),
+        'bookmark.add page args',
+      );
+      final change = {
+        'kind': 'bookmark_added',
+        'id': '2',
+        'name': 'Pg 42',
+        'edition': '20',
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '2', change),
+      ];
+    }
+    if (op == 'bookmark.list' && step == 3) {
+      _check(args.isEmpty, 'bookmark.list unfiltered args');
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'bookmarks': [
+              {
+                'id': '1',
+                'name': 'Ch 1',
+                'edition': '10',
+                'kind': 'passage',
+                'section': '2',
+                'offset': '15',
+              },
+              {
+                'id': '2',
+                'name': 'Pg 42',
+                'edition': '20',
+                'kind': 'page',
+                'page': '42',
+              },
+            ],
+          },
+        ),
+      ];
+    }
+    if (op == 'bookmark.list' && step == 4) {
+      _check(_sameJson(args, {'edition': '20'}), 'bookmark.list filtered args');
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'bookmarks': [
+              {
+                'id': '2',
+                'name': 'Pg 42',
+                'edition': '20',
+                'kind': 'page',
+                'page': '42',
+              },
+            ],
+          },
+        ),
+      ];
+    }
+    if (op == 'bookmark.remove' && step == 5) {
+      _check(_sameJson(args, {'id': '99'}), 'bookmark.remove absent args');
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'bookmark.remove' && step == 6) {
+      _check(_sameJson(args, {'id': '1'}), 'bookmark.remove args');
+      final change = {'kind': 'bookmark_removed', 'id': '1'};
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '3', change),
+      ];
+    }
+    if (op == 'settings.get' && step == 7) {
+      _check(args.isEmpty, 'settings.get empty args');
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: null,
+          value: {
+            'language': 'en',
+            'theme': 'system',
+            'region': 'world',
+            'disabled_providers': <Object?>[],
+          },
+        ),
+      ];
+    }
+    if (op == 'settings.set' && step == 8) {
+      _check(
+        _sameJson(args, {
+          'language': 'fr',
+          'theme': 'graphite',
+          'region': 'FR',
+          'provider_id': '2',
+          'disabled': true,
+        }),
+        'settings.set full args',
+      );
+      final change = {
+        'kind': 'settings',
+        'language': 'fr',
+        'theme': 'graphite',
+        'region': 'FR',
+        'disabled_providers': ['2'],
+      };
+      return [
+        _result(id, session, 'applied', change: change),
+        _eventLine(session, '4', change),
+      ];
+    }
+    if (op == 'settings.set' && step == 9) {
+      return [_result(id, session, 'applied', change: null)];
+    }
+    if (op == 'settings.set' && step == 10) {
+      return [_result(id, session, 'refused', refusal: 'invalid_setting')];
+    }
+    throw StateError('unexpected step $step ($op)');
+  });
+
+  final client = BridgeClient(transport.exchange, onEvent: events.add);
+  await client.connect('6');
+  await client.attach();
+
+  final bm1 = await client.addBookmark(
+    id: '1',
+    name: 'Ch 1',
+    edition: '10',
+    section: '2',
+    offset: '15',
+  );
+  _check(
+    bm1.id == '1' && bm1.name == 'Ch 1' && bm1.edition == '10',
+    'passage bookmark added',
+  );
+
+  final bm2 = await client.addBookmark(
+    id: '2',
+    name: 'Pg 42',
+    edition: '20',
+    page: '42',
+  );
+  _check(
+    bm2.id == '2' && bm2.name == 'Pg 42' && bm2.edition == '20',
+    'page bookmark added',
+  );
+
+  final allBm = await client.bookmarkList();
+  _check(allBm.bookmarks.length == 2, 'bookmarkList count');
+  _check(allBm.bookmarks[0].isPassage && allBm.bookmarks[0].offset == '15', 'row 0 passage');
+  _check(allBm.bookmarks[1].isPage && allBm.bookmarks[1].page == '42', 'row 1 page');
+
+  final filteredBm = await client.bookmarkList(edition: '20');
+  _check(filteredBm.bookmarks.single.id == '2', 'filtered bookmarkList');
+
+  final noopRem = await client.removeBookmark('99');
+  _check(!noopRem.changed && noopRem.id == null, 'absent bookmark remove noop');
+
+  final removed = await client.removeBookmark('1');
+  _check(removed.changed && removed.id == '1', 'bookmark removed');
+
+  final defaults = await client.getSettings();
+  _check(
+    defaults ==
+        SettingsSnapshot(
+          language: 'en',
+          theme: 'system',
+          region: 'world',
+          disabledProviders: const [],
+        ),
+    'settings.get defaults',
+  );
+
+  final updated = await client.setSettings(
+    language: 'fr',
+    theme: 'graphite',
+    region: 'FR',
+    providerId: '2',
+    disabled: true,
+  );
+  _check(
+    updated.changed &&
+        updated.settings ==
+            SettingsSnapshot(
+              language: 'fr',
+              theme: 'graphite',
+              region: 'FR',
+              disabledProviders: const ['2'],
+            ),
+    'settings.set applied',
+  );
+
+  final noopSet = await client.setSettings(theme: 'graphite');
+  _check(!noopSet.changed && noopSet.settings == null, 'settings.set noop');
+
+  final badSet = await _expectThrows<BridgeRefusedException>(
+    () => client.setSettings(region: 'xx'),
+    'invalid_setting settings.set',
+  );
+  _check(badSet.refusal == 'invalid_setting', 'invalid_setting refusal');
+
+  _check(events.length == 4, 'four bookmark/settings events emitted');
+  client.detach();
+}
+
+/// Strict argument, state, and protocol validation for all 14 Wave 6 ops.
+Future<void> _wave6Validation() async {
+  Future<BridgeClient> clientReturning(
+    Future<List<String>> Function(Map<String, Object?> command) onOther,
+  ) async {
+    final client = BridgeClient(_scriptedHost(onOther).exchange);
+    await client.connect('6');
+    await client.attach();
+    return client;
+  }
+
+  // playlist.page rejecting unexpected revision field.
+  final pageWithRev = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: {
+          'revision': '1',
+          'rows': <Object?>[],
+          'total': '0',
+          'has_more': false,
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => pageWithRev.playlistPage(
+      playlist: '1',
+      revision: '1',
+      start: '0',
+      limit: '5',
+    ),
+    'playlist.page with unexpected revision field',
+  );
+  pageWithRev.detach();
+
+  // bookmark.list rejecting edition mismatch against caller filter.
+  final wrongEd = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: null,
+        value: {
+          'bookmarks': [
+            {
+              'id': '1',
+              'name': 'Wrong Ed',
+              'edition': '99',
+              'kind': 'page',
+              'page': '1',
+            },
+          ],
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => wrongEd.bookmarkList(edition: '10'),
+    'bookmark.list row violating edition filter',
+  );
+  wrongEd.detach();
+
+  // settings.set event contradicting reply suppresses emission.
+  final emitted = <BridgeEvent>[];
+  final badSettingsEvent = BridgeClient(
+    _scriptedHost((command) async {
+      final id = command['id'] as String;
+      final session = command['session'] as String;
+      return [
+        _result(
+          id,
+          session,
+          'applied',
+          change: {
+            'kind': 'settings',
+            'language': 'fr',
+            'theme': 'zinc',
+            'region': 'world',
+            'disabled_providers': <Object?>[],
+          },
+        ),
+        _eventLine(session, '1', {
+          'kind': 'settings',
+          'language': 'en',
+          'theme': 'zinc',
+          'region': 'world',
+          'disabled_providers': <Object?>[],
+        }),
+      ];
+    }).exchange,
+    onEvent: emitted.add,
+  );
+  await badSettingsEvent.connect('6');
+  await badSettingsEvent.attach();
+  await _expectThrows<BridgeProtocolException>(
+    () => badSettingsEvent.setSettings(language: 'fr', theme: 'zinc'),
+    'settings event contradicting reply',
+  );
+  _check(emitted.isEmpty, 'suppressed mismatched settings event');
+  badSettingsEvent.detach();
+
+  // queue.move foreign session in reply entry fails.
+  final foreignMove = await clientReturning((command) async {
+    final id = command['id'] as String;
+    final session = command['session'] as String;
+    return [
+      _result(
+        id,
+        session,
+        'applied',
+        change: {
+          'kind': 'queue_moved',
+          'entry': {'session': '99', 'serial': '2'},
+          'before': null,
+        },
+      ),
+    ];
+  });
+  await _expectThrows<BridgeProtocolException>(
+    () => foreignMove.moveQueueEntry(LoadRef('6', '2')),
+    'queue.move reply with foreign session',
+  );
+  foreignMove.detach();
+
+  // Argument validation and unattached StateError checks.
+  final unattached = BridgeClient(_scriptedHost((_) async {
+    throw StateError('unexpected command');
+  }).exchange);
+  await unattached.connect('6');
+
+  await _expectThrows<ArgumentError>(
+    () => unattached.setQueueMode(),
+    'setQueueMode without shuffle or repeat',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.setQueueMode(repeat: 'bogus'),
+    'setQueueMode invalid repeat',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.addBookmark(
+      id: '1',
+      name: 'x',
+      edition: '1',
+      page: '1',
+      section: '0',
+    ),
+    'addBookmark mixing page and section',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.addBookmark(id: '1', name: 'x', edition: '1'),
+    'addBookmark missing location',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.setSettings(),
+    'setSettings with no fields',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.setSettings(providerId: '2'),
+    'setSettings providerId without disabled',
+  );
+  await _expectThrows<ArgumentError>(
+    () => unattached.setSettings(theme: 'midnight'),
+    'setSettings invalid theme',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.moveQueueEntry(LoadRef('6', '1')),
+    'moveQueueEntry before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.setQueueMode(shuffle: true),
+    'setQueueMode before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.playlistList(),
+    'playlistList before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.playlistPage(
+      playlist: '1',
+      revision: '0',
+      start: '0',
+      limit: '1',
+    ),
+    'playlistPage before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.createPlaylist('A'),
+    'createPlaylist before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.renamePlaylist(playlist: '1', name: 'B', revision: '0'),
+    'renamePlaylist before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.addPlaylistTrack(playlist: '1', trackId: '42', revision: '0'),
+    'addPlaylistTrack before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.removePlaylistEntry(
+      playlist: '1',
+      entry: LoadRef('6', '1'),
+      revision: '0',
+    ),
+    'removePlaylistEntry before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.movePlaylistEntry(
+      playlist: '1',
+      entry: LoadRef('6', '1'),
+      revision: '0',
+    ),
+    'movePlaylistEntry before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.bookmarkList(),
+    'bookmarkList before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.addBookmark(id: '1', name: 'A', edition: '1', page: '1'),
+    'addBookmark before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.removeBookmark('1'),
+    'removeBookmark before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.getSettings(),
+    'getSettings before attach',
+  );
+  await _expectThrows<StateError>(
+    () => unattached.setSettings(theme: 'zinc'),
+    'setSettings before attach',
   );
   unattached.detach();
 }

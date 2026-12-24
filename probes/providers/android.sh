@@ -49,7 +49,7 @@ tar -xf "$out/plugins.tar" -C "$root/vehicoule-plugins"
 git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
 tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
-cp "$here/host/src/lib.rs" "$host/src/"
+cp "$here/host/src/lib.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
 "$timer" -k 5 "$seconds" cargo build --manifest-path "$host/Cargo.toml" \
     --target "$target" --release --locked --offline --quiet
 
@@ -63,7 +63,7 @@ grep -q 'Machine:.*AArch64' "$out/header.txt" || fail "expected an AArch64 binar
 grep -Fq 'Shared library: [libc.so]' "$out/dynamic.txt" || fail "libc.so is not linked"
 grep -Fq 'Shared library: [libdl.so]' "$out/dynamic.txt" || fail "libdl.so is not linked"
 "$nm" -D --defined-only "$so" > "$out/symbols.txt"
-for sym in fixture_invoke fixture_session_open fixture_session_open_trust fixture_session_activate fixture_session_reactivate fixture_session_deactivate fixture_session_invoke fixture_session_close; do
+for sym in fixture_invoke fixture_session_open fixture_session_open_trust fixture_session_activate fixture_session_reactivate fixture_session_deactivate fixture_session_invoke fixture_session_close vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_close; do
     grep -Eq "[[:space:]]T[[:space:]]${sym}\$" "$out/symbols.txt" ||
         fail "$sym is not exported"
 done

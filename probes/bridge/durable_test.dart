@@ -526,6 +526,287 @@ Future<void> main(List<String> args) async {
     if (w5.readAsStringSync() != 'damaged') {
       throw StateError('Overwrote damaged M6 W5 file');
     }
+
+    // M6 Wave 6: API v1 queue.move, queue.mode, playlist.*, and bookmark.*
+    // persist across cold SQLite v5 restarts and roll back cleanly on a
+    // damaged checkpoint.
+    final w6Path = selectShellPath(dir.path, 'probe-m6-w6');
+    final w6 = File(w6Path);
+    final w6First = WireOwner(lib, 61, checkpoint: w6Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(w6First.exchange),
+        '61',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        final q0 = await life.queueList();
+        if (q0.entries.map((e) => e.trackId).join(',') != '42,43,42') {
+          throw StateError('Unexpected initial W6 queue: ${q0.entries}');
+        }
+        final movedQ = await life.moveQueueEntry(
+          q0.entries[1].entry,
+          before: q0.entries[0].entry,
+        );
+        if (!movedQ.changed) {
+          throw StateError('W6 queue.move did not apply');
+        }
+        final mode1 = await life.setQueueMode(repeat: 'all');
+        if (!mode1.changed || mode1.shuffle != false || mode1.repeat != 'all') {
+          throw StateError('W6 queue.mode did not apply: $mode1');
+        }
+        final createdPl = await life.createPlaylist('  Road  ');
+        final renamedPl = await life.renamePlaylist(
+          playlist: createdPl.playlist,
+          name: 'Tour',
+          revision: createdPl.revision,
+        );
+        final added1 = await life.addPlaylistTrack(
+          playlist: createdPl.playlist,
+          trackId: '42',
+          revision: renamedPl.revision!,
+        );
+        final added2 = await life.addPlaylistTrack(
+          playlist: createdPl.playlist,
+          trackId: '43',
+          revision: added1.revision,
+        );
+        final movedPl = await life.movePlaylistEntry(
+          playlist: createdPl.playlist,
+          entry: added2.entry,
+          before: added1.entry,
+          revision: added2.revision,
+        );
+        if (!movedPl.changed) {
+          throw StateError('W6 playlist.move did not apply');
+        }
+        await life.addBookmark(
+          id: '1',
+          name: 'Passage One',
+          edition: '10',
+          section: '2',
+          offset: '50',
+        );
+        await life.addBookmark(
+          id: '2',
+          name: 'Page Nine',
+          edition: '20',
+          page: '9',
+        );
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await w6First.close();
+    }
+
+    // Cold restart 1: verify queue order, queue mode, playlist, and bookmarks
+    // all survived; mutate each (including enabling shuffle) and persist again.
+    late String expectedQueueAfterRestart2;
+    final w6Second = WireOwner(lib, 62, checkpoint: w6Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(w6Second.exchange),
+        '62',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        final q = await life.queueList();
+        if (q.entries.map((e) => e.trackId).join(',') != '43,42,42') {
+          throw StateError('W6 restart 1 lost queue order: ${q.entries}');
+        }
+        if ((await life.setQueueMode(shuffle: false, repeat: 'all')).changed) {
+          throw StateError('W6 restart 1 lost repeat mode');
+        }
+        final mode2 = await life.setQueueMode(shuffle: true, repeat: 'one');
+        if (!mode2.changed || mode2.shuffle != true || mode2.repeat != 'one') {
+          throw StateError('W6 restart 1 queue.mode update failed');
+        }
+        expectedQueueAfterRestart2 = (await life.queueList()).entries
+            .map((e) => e.trackId)
+            .join(',');
+        final pls = await life.playlistList();
+        if (pls.playlists.length != 1 ||
+            pls.playlists.single.name != 'Tour' ||
+            pls.playlists.single.count != '2') {
+          throw StateError('W6 restart 1 lost playlist: ${pls.playlists}');
+        }
+        final pl = pls.playlists.single;
+        final page = await life.playlistPage(
+          playlist: pl.id,
+          revision: pl.revision,
+          start: '0',
+          limit: '5',
+        );
+        if (page.rows.map((r) => r.trackId).join(',') != '43,42') {
+          throw StateError('W6 restart 1 lost playlist track order: $page');
+        }
+        await life.removePlaylistEntry(
+          playlist: pl.id,
+          entry: page.rows.first.entry,
+          revision: pl.revision,
+        );
+        final bms = await life.bookmarkList();
+        if (bms.bookmarks.length != 2 ||
+            !bms.bookmarks[0].isPassage ||
+            !bms.bookmarks[1].isPage) {
+          throw StateError('W6 restart 1 lost bookmarks: ${bms.bookmarks}');
+        }
+        final filtered = await life.bookmarkList(edition: '20');
+        if (filtered.bookmarks.length != 1 ||
+            filtered.bookmarks.single.id != '2') {
+          throw StateError('W6 restart 1 bookmark filter mismatch');
+        }
+        final removedBm = await life.removeBookmark('1');
+        if (!removedBm.changed || removedBm.id != '1') {
+          throw StateError('W6 restart 1 bookmark.remove failed');
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await w6Second.close();
+    }
+
+    // Cold restart 2: verify edits survived; damage DB and verify every Wave 6
+    // mutating op rolls back cleanly on BridgeTransportException.
+    final w6Third = WireOwner(lib, 63, checkpoint: w6Path);
+    try {
+      final life = ShellLifecycle(
+        BridgeClient(w6Third.exchange),
+        '63',
+        ItemRef('track', '42'),
+      );
+      try {
+        await life.resume();
+        if ((await life.setQueueMode(shuffle: true, repeat: 'one')).changed) {
+          throw StateError('W6 restart 2 lost updated queue mode');
+        }
+        final q = await life.queueList();
+        if (q.entries.map((e) => e.trackId).join(',') !=
+            expectedQueueAfterRestart2) {
+          throw StateError('W6 restart 2 queue mismatch: ${q.entries}');
+        }
+        final pl = (await life.playlistList()).playlists.single;
+        if (pl.name != 'Tour' || pl.count != '1') {
+          throw StateError('W6 restart 2 playlist mismatch: $pl');
+        }
+        final plPage = await life.playlistPage(
+          playlist: pl.id,
+          revision: pl.revision,
+          start: '0',
+          limit: '5',
+        );
+        if (plPage.rows.single.trackId != '42') {
+          throw StateError('W6 restart 2 playlist rows mismatch: $plPage');
+        }
+        final bms = await life.bookmarkList();
+        if (bms.bookmarks.length != 1 || bms.bookmarks.single.id != '2') {
+          throw StateError('W6 restart 2 bookmarks mismatch: ${bms.bookmarks}');
+        }
+
+        w6.writeAsStringSync('damaged');
+        try {
+          await life.moveQueueEntry(q.entries[0].entry);
+          throw StateError('Damaged checkpoint accepted queue.move');
+        } on BridgeTransportException {
+          final rolled = await life.queueList();
+          if (rolled.entries.map((e) => e.trackId).join(',') !=
+              expectedQueueAfterRestart2) {
+            throw StateError('Failed queue.move was not rolled back');
+          }
+        }
+        try {
+          await life.setQueueMode(repeat: 'off');
+          throw StateError('Damaged checkpoint accepted queue.mode');
+        } on BridgeTransportException {
+          if ((await life.setQueueMode(shuffle: true, repeat: 'one')).changed) {
+            throw StateError('Failed queue.mode was not rolled back');
+          }
+        }
+        try {
+          await life.createPlaylist('Should Roll Back');
+          throw StateError('Damaged checkpoint accepted playlist.create');
+        } on BridgeTransportException {
+          if ((await life.playlistList()).playlists.length != 1) {
+            throw StateError('Failed playlist.create was not rolled back');
+          }
+        }
+        try {
+          await life.renamePlaylist(
+            playlist: pl.id,
+            name: 'Broken',
+            revision: pl.revision,
+          );
+          throw StateError('Damaged checkpoint accepted playlist.rename');
+        } on BridgeTransportException {
+          if ((await life.playlistList()).playlists.single.name != 'Tour') {
+            throw StateError('Failed playlist.rename was not rolled back');
+          }
+        }
+        try {
+          await life.addPlaylistTrack(
+            playlist: pl.id,
+            trackId: '44',
+            revision: pl.revision,
+          );
+          throw StateError('Damaged checkpoint accepted playlist.add');
+        } on BridgeTransportException {
+          if ((await life.playlistList()).playlists.single.count != '1') {
+            throw StateError('Failed playlist.add was not rolled back');
+          }
+        }
+        try {
+          await life.removePlaylistEntry(
+            playlist: pl.id,
+            entry: plPage.rows.single.entry,
+            revision: pl.revision,
+          );
+          throw StateError('Damaged checkpoint accepted playlist.remove');
+        } on BridgeTransportException {
+          if ((await life.playlistList()).playlists.single.count != '1') {
+            throw StateError('Failed playlist.remove was not rolled back');
+          }
+        }
+        try {
+          await life.addBookmark(
+            id: '3',
+            name: 'Broken',
+            edition: '30',
+            page: '1',
+          );
+          throw StateError('Damaged checkpoint accepted bookmark.add');
+        } on BridgeTransportException {
+          if ((await life.bookmarkList()).bookmarks.length != 1) {
+            throw StateError('Failed bookmark.add was not rolled back');
+          }
+        }
+        try {
+          await life.removeBookmark('2');
+          throw StateError('Damaged checkpoint accepted bookmark.remove');
+        } on BridgeTransportException {
+          if ((await life.bookmarkList()).bookmarks.single.id != '2') {
+            throw StateError('Failed bookmark.remove was not rolled back');
+          }
+        }
+      } finally {
+        await life.dispose();
+      }
+    } finally {
+      await w6Third.close();
+    }
+    try {
+      final unexpected = WireOwner(lib, 64, checkpoint: w6Path);
+      await unexpected.close();
+      throw Exception('Opened corrupt M6 W6 checkpoint');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (w6.readAsStringSync() != 'damaged') {
+      throw StateError('Overwrote damaged M6 W6 file');
+    }
   } finally {
     dir.deleteSync(recursive: true);
   }
@@ -540,5 +821,8 @@ Future<void> main(List<String> args) async {
   );
   print(
     'PASS durable owner M6 Wave 5: queue.list/enqueue/remove, paginated library.saved_page, cold restart and rollback',
+  );
+  print(
+    'PASS durable owner M6 Wave 6: queue.move/mode, playlists, bookmarks, cold restart and rollback',
   );
 }

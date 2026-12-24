@@ -1583,5 +1583,1455 @@
       "refusal": "stale_revision"
     },
     "events": []
+  },
+  {
+    "name": "queue-move-before",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "40",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.move",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": {
+          "session": "6",
+          "serial": "1"
+        }
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "40",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "queue_moved",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": {
+          "session": "6",
+          "serial": "1"
+        }
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "16",
+        "change": {
+          "kind": "queue_moved",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "before": {
+            "session": "6",
+            "serial": "1"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-move-to-end",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "41",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.move",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": null
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "41",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "queue_moved",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": null
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "17",
+        "change": {
+          "kind": "queue_moved",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "before": null
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-move-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "42",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.move",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": null
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "42",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "queue-move-stale-load",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "43",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.move",
+      "args": {
+        "entry": {
+          "session": "6",
+          "serial": "99"
+        },
+        "before": null
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "43",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_load"
+    },
+    "events": []
+  },
+  {
+    "name": "queue-mode-repeat-all",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "44",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.mode",
+      "args": {
+        "repeat": "all"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "44",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "queue_mode",
+        "shuffle": false,
+        "repeat": "all"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "18",
+        "change": {
+          "kind": "queue_mode",
+          "shuffle": false,
+          "repeat": "all"
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-mode-shuffle-one",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "45",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.mode",
+      "args": {
+        "shuffle": true,
+        "repeat": "one"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "45",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "queue_mode",
+        "shuffle": true,
+        "repeat": "one"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "19",
+        "change": {
+          "kind": "queue_mode",
+          "shuffle": true,
+          "repeat": "one"
+        }
+      }
+    ]
+  },
+  {
+    "name": "queue-mode-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "46",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "queue.mode",
+      "args": {
+        "shuffle": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "46",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-list-empty",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "47",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "47",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "playlists": []
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-create-blank",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "48",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.create",
+      "args": {
+        "name": "   "
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "48",
+      "session": "6",
+      "status": "refused",
+      "refusal": "invalid_name"
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-create",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "49",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.create",
+      "args": {
+        "name": "  Road Trip  "
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "49",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_created",
+        "playlist": "1",
+        "name": "Road Trip",
+        "revision": "1"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "20",
+        "change": {
+          "kind": "playlist_created",
+          "playlist": "1",
+          "name": "Road Trip",
+          "revision": "1"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-rename",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "50",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.rename",
+      "args": {
+        "playlist": "1",
+        "name": "Highway",
+        "revision": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "50",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_renamed",
+        "playlist": "1",
+        "name": "Highway",
+        "revision": "2"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "21",
+        "change": {
+          "kind": "playlist_renamed",
+          "playlist": "1",
+          "name": "Highway",
+          "revision": "2"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-rename-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "51",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.rename",
+      "args": {
+        "playlist": "1",
+        "name": "Highway",
+        "revision": "2"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "51",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-rename-stale-revision",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "52",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.rename",
+      "args": {
+        "playlist": "1",
+        "name": "Old",
+        "revision": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "52",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_revision"
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-add-first",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "53",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.add",
+      "args": {
+        "playlist": "1",
+        "track_id": "42",
+        "revision": "2"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "53",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_added",
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "1"
+        },
+        "track_id": "42",
+        "revision": "3"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "22",
+        "change": {
+          "kind": "playlist_added",
+          "playlist": "1",
+          "entry": {
+            "session": "6",
+            "serial": "1"
+          },
+          "track_id": "42",
+          "revision": "3"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-add-second",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "54",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.add",
+      "args": {
+        "playlist": "1",
+        "track_id": "43",
+        "revision": "3"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "54",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_added",
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "track_id": "43",
+        "revision": "4"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "23",
+        "change": {
+          "kind": "playlist_added",
+          "playlist": "1",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "track_id": "43",
+          "revision": "4"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-move-before",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "55",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.move",
+      "args": {
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": {
+          "session": "6",
+          "serial": "1"
+        },
+        "revision": "4"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "55",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_moved",
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": {
+          "session": "6",
+          "serial": "1"
+        },
+        "revision": "5"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "24",
+        "change": {
+          "kind": "playlist_moved",
+          "playlist": "1",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "before": {
+            "session": "6",
+            "serial": "1"
+          },
+          "revision": "5"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-move-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "56",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.move",
+      "args": {
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "before": {
+          "session": "6",
+          "serial": "1"
+        },
+        "revision": "5"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "56",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-page-first",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "57",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.page",
+      "args": {
+        "playlist": "1",
+        "revision": "5",
+        "start": "0",
+        "limit": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "57",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "rows": [
+          {
+            "entry": {
+              "session": "6",
+              "serial": "2"
+            },
+            "track_id": "43"
+          }
+        ],
+        "total": "2",
+        "has_more": true
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-page-second",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "58",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.page",
+      "args": {
+        "playlist": "1",
+        "revision": "5",
+        "start": "1",
+        "limit": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "58",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "rows": [
+          {
+            "entry": {
+              "session": "6",
+              "serial": "1"
+            },
+            "track_id": "42"
+          }
+        ],
+        "total": "2",
+        "has_more": false
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-page-missing",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "59",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.page",
+      "args": {
+        "playlist": "99",
+        "revision": "1",
+        "start": "0",
+        "limit": "5"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "59",
+      "session": "6",
+      "status": "refused",
+      "refusal": "missing_playlist"
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-page-stale-revision",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "60",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.page",
+      "args": {
+        "playlist": "1",
+        "revision": "1",
+        "start": "0",
+        "limit": "5"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "60",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_revision"
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-remove",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "61",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.remove",
+      "args": {
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "revision": "5"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "61",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "playlist_removed",
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "revision": "6"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "25",
+        "change": {
+          "kind": "playlist_removed",
+          "playlist": "1",
+          "entry": {
+            "session": "6",
+            "serial": "2"
+          },
+          "revision": "6"
+        }
+      }
+    ]
+  },
+  {
+    "name": "playlist-remove-missing-occurrence",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "62",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.remove",
+      "args": {
+        "playlist": "1",
+        "entry": {
+          "session": "6",
+          "serial": "2"
+        },
+        "revision": "6"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "62",
+      "session": "6",
+      "status": "refused",
+      "refusal": "missing_occurrence"
+    },
+    "events": []
+  },
+  {
+    "name": "playlist-list-populated",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "63",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "playlist.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "63",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "playlists": [
+          {
+            "id": "1",
+            "name": "Highway",
+            "revision": "6",
+            "count": "1"
+          }
+        ]
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-list-empty",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "64",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "64",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "bookmarks": []
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-add-invalid-name",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "65",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.add",
+      "args": {
+        "id": "1",
+        "name": "   ",
+        "edition": "10",
+        "page": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "65",
+      "session": "6",
+      "status": "refused",
+      "refusal": "invalid_name"
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-add-passage",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "66",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.add",
+      "args": {
+        "id": "1",
+        "name": "  Ch 1  ",
+        "edition": "10",
+        "section": "2",
+        "offset": "15"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "66",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "bookmark_added",
+        "id": "1",
+        "name": "Ch 1",
+        "edition": "10"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "26",
+        "change": {
+          "kind": "bookmark_added",
+          "id": "1",
+          "name": "Ch 1",
+          "edition": "10"
+        }
+      }
+    ]
+  },
+  {
+    "name": "bookmark-add-duplicate",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "67",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.add",
+      "args": {
+        "id": "1",
+        "name": "Dup",
+        "edition": "10",
+        "page": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "67",
+      "session": "6",
+      "status": "refused",
+      "refusal": "stale_revision"
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-add-page",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "68",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.add",
+      "args": {
+        "id": "2",
+        "name": "Pg 42",
+        "edition": "20",
+        "page": "42"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "68",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "bookmark_added",
+        "id": "2",
+        "name": "Pg 42",
+        "edition": "20"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "27",
+        "change": {
+          "kind": "bookmark_added",
+          "id": "2",
+          "name": "Pg 42",
+          "edition": "20"
+        }
+      }
+    ]
+  },
+  {
+    "name": "bookmark-list-all",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "69",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.list",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "69",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "bookmarks": [
+          {
+            "id": "1",
+            "name": "Ch 1",
+            "edition": "10",
+            "kind": "passage",
+            "section": "2",
+            "offset": "15"
+          },
+          {
+            "id": "2",
+            "name": "Pg 42",
+            "edition": "20",
+            "kind": "page",
+            "page": "42"
+          }
+        ]
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-list-filtered",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "70",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.list",
+      "args": {
+        "edition": "20"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "70",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "bookmarks": [
+          {
+            "id": "2",
+            "name": "Pg 42",
+            "edition": "20",
+            "kind": "page",
+            "page": "42"
+          }
+        ]
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-remove-absent",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "71",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.remove",
+      "args": {
+        "id": "99"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "71",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "bookmark-remove-existing",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "72",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "bookmark.remove",
+      "args": {
+        "id": "1"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "72",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "bookmark_removed",
+        "id": "1"
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "28",
+        "change": {
+          "kind": "bookmark_removed",
+          "id": "1"
+        }
+      }
+    ]
+  },
+  {
+    "name": "settings-get-defaults",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "73",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "settings.get",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "73",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "language": "en",
+        "theme": "system",
+        "region": "world",
+        "disabled_providers": []
+      }
+    },
+    "events": []
+  },
+  {
+    "name": "settings-set-noop",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "74",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "settings.set",
+      "args": {
+        "theme": "system"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "74",
+      "session": "6",
+      "status": "applied",
+      "change": null
+    },
+    "events": []
+  },
+  {
+    "name": "settings-set-invalid",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "75",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "settings.set",
+      "args": {
+        "language": "fr",
+        "region": "xx"
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "75",
+      "session": "6",
+      "status": "refused",
+      "refusal": "invalid_setting"
+    },
+    "events": []
+  },
+  {
+    "name": "settings-set-applied",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "76",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "settings.set",
+      "args": {
+        "language": "fr",
+        "theme": "graphite",
+        "region": "FR",
+        "provider_id": "2",
+        "disabled": true
+      }
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "76",
+      "session": "6",
+      "status": "applied",
+      "change": {
+        "kind": "settings",
+        "language": "fr",
+        "theme": "graphite",
+        "region": "FR",
+        "disabled_providers": [
+          "2"
+        ]
+      }
+    },
+    "events": [
+      {
+        "v": 1,
+        "kind": "event",
+        "session": "6",
+        "seq": "29",
+        "change": {
+          "kind": "settings",
+          "language": "fr",
+          "theme": "graphite",
+          "region": "FR",
+          "disabled_providers": [
+            "2"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "settings-get-updated",
+    "command": {
+      "v": 1,
+      "kind": "command",
+      "id": "77",
+      "session": "6",
+      "client": {
+        "session": "6",
+        "generation": "2"
+      },
+      "op": "settings.get",
+      "args": {}
+    },
+    "reply": {
+      "v": 1,
+      "kind": "result",
+      "id": "77",
+      "session": "6",
+      "status": "applied",
+      "change": null,
+      "value": {
+        "language": "fr",
+        "theme": "graphite",
+        "region": "FR",
+        "disabled_providers": [
+          "2"
+        ]
+      }
+    },
+    "events": []
   }
 ]
