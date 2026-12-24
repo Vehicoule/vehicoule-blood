@@ -34,6 +34,105 @@ void _expectErrorCode(
 }
 
 void main(List<String> args) {
+  // ---------------------------------------------------------------------
+  // 0. Wire 1.2 model parsing (pure Dart, no native calls)
+  // ---------------------------------------------------------------------
+  final navButton = ProviderCatalogNavButton.fromJson({
+    'label': 'Moods & genres',
+    'colorArgb': 4278190286,
+    'browseId': 'FEmusic_moods_and_genres_category',
+    'params': 'agIQBA',
+  });
+  _expect(navButton.label == 'Moods & genres', 'nav button label parsed');
+  _expect(navButton.colorArgb == 4278190286, 'nav button colorArgb parsed');
+  _expect(
+    navButton.browseId == 'FEmusic_moods_and_genres_category',
+    'nav button browseId parsed',
+  );
+  _expect(navButton.params == 'agIQBA', 'nav button params parsed');
+
+  // Snake_case keys (host SDK emission) parse identically; absent optionals
+  // stay null.
+  final navButtonSnake = ProviderCatalogNavButton.fromJson({
+    'label': 'Pop',
+    'color_argb': 4294967295,
+    'browse_id': 'FEmusic_moods_and_genres_category',
+  });
+  _expect(navButtonSnake.colorArgb == 4294967295, 'snake color_argb parsed');
+  _expect(
+    navButtonSnake.browseId == 'FEmusic_moods_and_genres_category',
+    'snake browse_id parsed',
+  );
+  _expect(navButtonSnake.params == null, 'absent params stays null');
+
+  final shelfWithButtons = ProviderCatalogShelf.fromJson({
+    'id': 'FEmusic_explore',
+    'title': 'Moods & genres',
+    'items': <Object?>[],
+    'buttons': [
+      {
+        'label': 'Chill',
+        'color_argb': 4278190286,
+        'browse_id': 'FEmusic_moods_and_genres_category',
+        'params': 'agIQBA',
+      },
+    ],
+  });
+  _expect(shelfWithButtons.buttons.length == 1, 'shelf buttons parsed');
+  _expect(
+    shelfWithButtons.buttons.first.label == 'Chill',
+    'shelf button label parsed',
+  );
+  // Backwards compatibility: shelves without buttons default to const [].
+  final shelfNoButtons = ProviderCatalogShelf.fromJson({
+    'title': 'Quick Picks',
+    'items': <Object?>[],
+  });
+  _expect(shelfNoButtons.buttons.isEmpty, 'absent buttons default to empty');
+
+  final exploreResult = ProviderCatalogExploreResult.fromJson({
+    'plugin_id': ProviderHost.ytmPluginId,
+    'shelves': [
+      {
+        'title': 'Moods & genres',
+        'items': <Object?>[],
+        'buttons': [
+          {'label': 'Pop', 'browseId': 'FEmusic_moods_and_genres_category'},
+        ],
+      },
+    ],
+  });
+  _expect(
+    exploreResult.pluginId == ProviderHost.ytmPluginId,
+    'explore result pluginId parsed',
+  );
+  _expect(
+    exploreResult.shelves.first.buttons.first.browseId ==
+        'FEmusic_moods_and_genres_category',
+    'explore result shelf buttons parsed',
+  );
+
+  final categoryResult = ProviderCatalogCategoryResult.fromJson({
+    'plugin_id': ProviderHost.ytmPluginId,
+    'title': 'Chill',
+    'shelves': <Object?>[],
+    'continuation': 'cont-token',
+  });
+  _expect(categoryResult.title == 'Chill', 'category result title parsed');
+  _expect(
+    categoryResult.continuation == 'cont-token',
+    'category result continuation parsed',
+  );
+
+  final moodsGenresResult = ProviderCatalogMoodsGenresResult.fromJson({
+    'plugin_id': ProviderHost.ytmPluginId,
+    'shelves': <Object?>[],
+  });
+  _expect(
+    moodsGenresResult.shelves.isEmpty,
+    'moods & genres result shelves parsed',
+  );
+
   final defaultPath = File.fromUri(
     Platform.script.resolve('dist/macos/libvehicoule_providers.dylib'),
   ).path;
@@ -118,6 +217,27 @@ void main(List<String> args) {
         ),
         ProviderHostException.notActive,
         'lyricsSearch before activate',
+      );
+      // Wire 1.2 explore endpoints gate on activation like every other call
+      // (also proves the new symbols exist in the loaded dylib: a missing
+      // symbol would throw unsupported (-5) instead of notActive (-7)).
+      _expectErrorCode(
+        () => host1.catalogExplore(ProviderHost.ytmPluginId),
+        ProviderHostException.notActive,
+        'catalogExplore before activate',
+      );
+      _expectErrorCode(
+        () => host1.catalogMoodsGenres(ProviderHost.ytmPluginId),
+        ProviderHostException.notActive,
+        'catalogMoodsGenres before activate',
+      );
+      _expectErrorCode(
+        () => host1.catalogCategory(
+          ProviderHost.ytmPluginId,
+          params: 'agIQBA',
+        ),
+        ProviderHostException.notActive,
+        'catalogCategory before activate',
       );
 
       // ---------------------------------------------------------------------
@@ -303,6 +423,77 @@ void main(List<String> args) {
       }
 
       // ---------------------------------------------------------------------
+      // 5c. Wire 1.2 explore endpoints against wire 1.1 fixture plugins
+      // ---------------------------------------------------------------------
+      // The embedded YTM/LRCLIB guests implement wire 1.1 (CONTRACT_MINOR = 1
+      // in the pinned vehicoule-contract crate), so the host negotiates "1.1"
+      // and the guests reject the unknown explore methods with
+      // unsupported_format -> unsupported (-5), with the typed contract error
+      // code preserved across the C ABI via vcp_last_error.
+      for (final entry in [
+        (
+          'catalogExplore',
+          () => host1.catalogExplore(ProviderHost.ytmPluginId, hl: 'en', gl: 'US'),
+        ),
+        (
+          'catalogMoodsGenres',
+          () => host1.catalogMoodsGenres(ProviderHost.ytmPluginId),
+        ),
+        (
+          'catalogCategory',
+          () => host1.catalogCategory(
+            ProviderHost.ytmPluginId,
+            params: 'agIQBA',
+          ),
+        ),
+      ]) {
+        try {
+          entry.$2();
+          throw StateError(
+            'Expected ProviderHostException(unsupported) for YTM ${entry.$1}',
+          );
+        } on ProviderHostException catch (e) {
+          _expect(
+            e.code == ProviderHostException.unsupported,
+            'YTM ${entry.$1} maps to unsupported, got ${e.code}',
+          );
+          _expect(
+            e.errorCode == 'unsupported_format',
+            'YTM ${entry.$1} preserves errorCode unsupported_format, got ${e.errorCode}',
+          );
+          _expect(
+            e.providerCode == null,
+            'YTM ${entry.$1} has no providerCode for unsupported_format',
+          );
+        }
+      }
+
+      // LRCLIB (wire 1.0 guest) rejects the explore methods the same way.
+      try {
+        host1.catalogExplore(ProviderHost.lrclibPluginId);
+        throw StateError(
+          'Expected ProviderHostException(unsupported) for LRCLIB catalogExplore',
+        );
+      } on ProviderHostException catch (e) {
+        _expect(
+          e.code == ProviderHostException.unsupported,
+          'LRCLIB catalogExplore maps to unsupported, got ${e.code}',
+        );
+        _expect(
+          e.errorCode == 'unsupported_format',
+          'LRCLIB catalogExplore preserves errorCode, got ${e.errorCode}',
+        );
+      }
+
+      // catalogCategory rejects a missing/empty params host-side with
+      // invalidArgs (-1) before any plugin invocation.
+      _expectErrorCode(
+        () => host1.catalogCategory(ProviderHost.ytmPluginId, params: ''),
+        ProviderHostException.invalidArgs,
+        'catalogCategory with empty params',
+      );
+
+      // ---------------------------------------------------------------------
       // 6. Deactivate YTM and confirm grant retirement & peer isolation
       // ---------------------------------------------------------------------
       host1.deactivate(ProviderHost.ytmPluginId);
@@ -451,6 +642,7 @@ void main(List<String> args) {
       'PASS Dart provider_client E2E (${liveBuild ? 'live' : 'offline'} build): '
       'open, status, nativeHandle, activate (YTM+LRCLIB), search+artworkAsset, '
       'catalog gating, artwork checks, resolve, lyrics, lyricsSearch, '
+      'explore endpoints (wire 1.2 models + unsupported_format on 1.1 fixtures), '
       'typed error details (errorCode/providerCode), deactivate, '
       'offline persistence/reactivate, tamper refusal, close',
     );

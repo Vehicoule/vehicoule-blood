@@ -717,6 +717,111 @@ struct SdkCatalogPlaylistInput {
     continuation: Option<String>,
 }
 
+// --- Wire 1.2 Explore endpoints (EXPLORE-1.2.md) ---
+//
+// The pinned `vehicoule-contract` crate declares `CONTRACT_MINOR = 1` and has no
+// Explore types, so the wire 1.2 structs are mirrored locally here. They are
+// plain JSON pass-through shapes: the host runtime negotiates the contract
+// version with the plugin guest (`1.<min(host_minor, plugin_minor)>`,
+// runtime.rs `build_verified_slot`), and this FFI layer only forwards the
+// operation name plus JSON. Against wire 1.0/1.1 plugins the guest rejects
+// these methods with `unsupported_format` (mapped to `VCP_ERR_UNSUPPORTED`
+// with the typed detail preserved via `vcp_last_error`); once the contract
+// crate bumps `CONTRACT_MINOR` to 2, negotiation reaches `"1.2"` with no
+// change required here.
+
+/// Wire input for `catalogExplore` / `catalogMoodsGenres` (EXPLORE-1.2.md §3.1, §4.1).
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogExploreWireInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gl: Option<String>,
+}
+
+/// Wire input for `catalogCategory` (EXPLORE-1.2.md §5.1). `params` is required.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogCategoryWireInput {
+    params: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
+}
+
+/// Wire `CatalogNavButton` (EXPLORE-1.2.md §3.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogNavButtonWire {
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color_argb: Option<u64>,
+    #[serde(alias = "browse_id")]
+    browse_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<String>,
+}
+
+/// Wire `CatalogItemRef` as emitted by the explore endpoints (EXPLORE-1.2.md
+/// §3.2): `id` (aliased to the wire 1.1 `providerId` spelling), `kind`,
+/// `title`, and null-omitted optionals. Item-level `browseId`/`params` are not
+/// part of the SDK shelf-item shape (`SdkCatalogItemRef` stays aligned with
+/// `vcp_catalog_home`) and are ignored on decode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogItemRefWire {
+    #[serde(alias = "providerId", alias = "provider_id")]
+    id: String,
+    kind: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    #[serde(default, alias = "artwork_url", skip_serializing_if = "Option::is_none")]
+    artwork_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explicit: Option<bool>,
+}
+
+/// Wire `CatalogShelf` with the wire 1.2 `buttons` field (EXPLORE-1.2.md §3.2).
+/// `shelfId` is aliased to the wire 1.1 `id` spelling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogShelfWire {
+    #[serde(default, alias = "id", skip_serializing_if = "Option::is_none")]
+    shelf_id: Option<String>,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    #[serde(default)]
+    items: Vec<CatalogItemRefWire>,
+    #[serde(default)]
+    buttons: Vec<CatalogNavButtonWire>,
+}
+
+/// Plugin wire output for `catalogExplore` and `catalogMoodsGenres`: both return
+/// `{shelves: CatalogShelf[]}` (EXPLORE-1.2.md §3.2, §4.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogShelvesWireOutput {
+    #[serde(default)]
+    shelves: Vec<CatalogShelfWire>,
+}
+
+/// Plugin wire output for `catalogCategory` (EXPLORE-1.2.md §5.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogCategoryWireOutput {
+    title: String,
+    #[serde(default)]
+    shelves: Vec<CatalogShelfWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SdkCatalogItemRef {
     provider_id: String,
@@ -731,6 +836,18 @@ struct SdkCatalogItemRef {
     explicit: Option<bool>,
 }
 
+/// Sanitized catalog navigation button (wire 1.2 `CatalogNavButton`): no URLs,
+/// only the label, optional ARGB color, target browse ID, and browse params.
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogNavButton {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_argb: Option<u64>,
+    browse_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SdkCatalogShelf {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -739,6 +856,10 @@ struct SdkCatalogShelf {
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<String>,
     items: Vec<SdkCatalogItemRef>,
+    /// Wire 1.2 navigation buttons; empty (and omitted from the JSON) on wire
+    /// 1.0/1.1 shelves such as `catalogHome`, keeping those payloads unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    buttons: Vec<SdkCatalogNavButton>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -768,6 +889,25 @@ struct SdkCatalogTrack {
 #[derive(Debug, Serialize, Deserialize)]
 struct SdkCatalogHomeOutput {
     plugin_id: String,
+    shelves: Vec<SdkCatalogShelf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
+}
+
+/// Sanitized output shared by `vcp_catalog_explore` and
+/// `vcp_catalog_moods_genres` (both return `{shelves}` per EXPLORE-1.2.md
+/// §3.2/§4.2).
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogShelvesOutput {
+    plugin_id: String,
+    shelves: Vec<SdkCatalogShelf>,
+}
+
+/// Sanitized output of `vcp_catalog_category` (EXPLORE-1.2.md §5.2).
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkCatalogCategoryOutput {
+    plugin_id: String,
+    title: String,
     shelves: Vec<SdkCatalogShelf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<String>,
@@ -851,6 +991,74 @@ fn sanitize_catalog_shelf(
             .items
             .into_iter()
             .map(|item| sanitize_catalog_item(session, plugin_id, item))
+            .collect(),
+        // Wire 1.0/1.1 contract shelves carry no buttons.
+        buttons: Vec::new(),
+    }
+}
+
+fn sanitize_catalog_nav_button(button: CatalogNavButtonWire) -> SdkCatalogNavButton {
+    SdkCatalogNavButton {
+        label: button.label,
+        color_argb: button.color_argb,
+        browse_id: button.browse_id,
+        params: button.params,
+    }
+}
+
+/// Sanitizes a wire 1.2 explore shelf item: `artworkUrl` is registered through
+/// the session artwork registry and replaced with an opaque
+/// `media:remote:<hex>` token exactly like `vcp_catalog_home` items.
+fn sanitize_explore_item(
+    session: &SdkSession,
+    plugin_id: &str,
+    item: CatalogItemRefWire,
+) -> SdkCatalogItemRef {
+    let artwork_asset = session.register_artwork(plugin_id, item.artwork_url.as_deref());
+    SdkCatalogItemRef {
+        provider_id: item.id,
+        plugin_id: plugin_id.to_string(),
+        kind: item.kind,
+        title: item.title,
+        subtitle: item.subtitle,
+        artwork_asset,
+        explicit: item.explicit,
+    }
+}
+
+fn sanitize_explore_shelf(
+    session: &SdkSession,
+    plugin_id: &str,
+    shelf: CatalogShelfWire,
+) -> SdkCatalogShelf {
+    SdkCatalogShelf {
+        id: shelf.shelf_id,
+        title: shelf.title,
+        subtitle: shelf.subtitle,
+        items: shelf
+            .items
+            .into_iter()
+            .map(|item| sanitize_explore_item(session, plugin_id, item))
+            .collect(),
+        buttons: shelf
+            .buttons
+            .into_iter()
+            .map(sanitize_catalog_nav_button)
+            .collect(),
+    }
+}
+
+fn sanitize_catalog_shelves(
+    session: &SdkSession,
+    plugin_id: &str,
+    output: CatalogShelvesWireOutput,
+) -> SdkCatalogShelvesOutput {
+    SdkCatalogShelvesOutput {
+        plugin_id: plugin_id.to_string(),
+        shelves: output
+            .shelves
+            .into_iter()
+            .map(|shelf| sanitize_explore_shelf(session, plugin_id, shelf))
             .collect(),
     }
 }
@@ -1486,6 +1694,65 @@ fn catalog_playlist_impl(
     serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
 }
 
+fn catalog_explore_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: CatalogExploreWireInput = if input_json.trim().is_empty() {
+        CatalogExploreWireInput::default()
+    } else {
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?
+    };
+    let output: CatalogShelvesWireOutput =
+        invoke_plugin(session, plugin_id, "catalogExplore", &parsed)?;
+    let sanitized = sanitize_catalog_shelves(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_moods_genres_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: CatalogExploreWireInput = if input_json.trim().is_empty() {
+        CatalogExploreWireInput::default()
+    } else {
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?
+    };
+    let output: CatalogShelvesWireOutput =
+        invoke_plugin(session, plugin_id, "catalogMoodsGenres", &parsed)?;
+    let sanitized = sanitize_catalog_shelves(session, plugin_id, output);
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
+fn catalog_category_impl(
+    session: &SdkSession,
+    plugin_id: &str,
+    input_json: &str,
+) -> Result<Vec<u8>, i32> {
+    let parsed: CatalogCategoryWireInput =
+        serde_json::from_str(input_json).map_err(|_| VCP_ERR_INVALID_ARGS)?;
+    // `params` is the only identifier of the category page; reject missing or
+    // empty values before any plugin invocation (EXPLORE-1.2.md §5.3).
+    if parsed.params.trim().is_empty() {
+        return Err(VCP_ERR_INVALID_ARGS);
+    }
+    let output: CatalogCategoryWireOutput =
+        invoke_plugin(session, plugin_id, "catalogCategory", &parsed)?;
+    let sanitized = SdkCatalogCategoryOutput {
+        plugin_id: plugin_id.to_string(),
+        title: output.title,
+        shelves: output
+            .shelves
+            .into_iter()
+            .map(|shelf| sanitize_explore_shelf(session, plugin_id, shelf))
+            .collect(),
+        continuation: output.continuation,
+    };
+    serde_json::to_vec(&sanitized).map_err(|_| VCP_ERR_HOST)
+}
+
 #[cfg(feature = "live")]
 fn map_egress_error(err: &EgressError) -> i32 {
     match err {
@@ -2093,6 +2360,113 @@ pub unsafe extern "C" fn vcp_catalog_playlist(
             out_len,
             false,
             catalog_playlist_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogExplore` operation (wire 1.2+, EXPLORE-1.2.md
+/// §3) and writes sanitized JSON (opaque `artwork_asset` tokens, preserved shelf
+/// `buttons` with `color_argb`/`browse_id`/`params`) into `out_ptr`. Wire 1.0/1.1
+/// plugins reject the method with `unsupported_format` (`VCP_ERR_UNSUPPORTED`,
+/// typed detail preserved via `vcp_last_error`).
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be
+/// readable for `input_json_len` bytes (when non-zero), and if `out_len > 0`, `out_ptr`
+/// must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_explore(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            true,
+            catalog_explore_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogMoodsGenres` operation (wire 1.2+,
+/// EXPLORE-1.2.md §4) and writes sanitized JSON into `out_ptr`. Moods and genres
+/// arrive as shelves whose `buttons` carry the per-category `browse_id`/`params`
+/// consumed by `vcp_catalog_category`.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be
+/// readable for `input_json_len` bytes (when non-zero), and if `out_len > 0`, `out_ptr`
+/// must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_moods_genres(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            true,
+            catalog_moods_genres_impl,
+        )
+    }
+}
+
+/// Invokes a provider plugin's `catalogCategory` operation (wire 1.2+,
+/// EXPLORE-1.2.md §5) and writes sanitized JSON into `out_ptr`. The input JSON
+/// must carry a non-empty `params` (the Innertube browse params from the
+/// originating `CatalogNavButton`); missing or empty `params` is rejected with
+/// `VCP_ERR_INVALID_ARGS` before any plugin invocation.
+///
+/// # Safety
+/// `plugin_id_ptr` must be readable for `plugin_id_len` bytes, `input_json_ptr` must be
+/// readable for `input_json_len` bytes, and if `out_len > 0`, `out_ptr` must be
+/// writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcp_catalog_category(
+    handle: u64,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    input_json_ptr: *const u8,
+    input_json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    // SAFETY: Caller upholds all pointer/length contracts.
+    unsafe {
+        dispatch_plugin_json_ffi(
+            handle,
+            plugin_id_ptr,
+            plugin_id_len,
+            input_json_ptr,
+            input_json_len,
+            out_ptr,
+            out_len,
+            false,
+            catalog_category_impl,
         )
     }
 }
@@ -3592,5 +3966,413 @@ mod tests {
 
         // SAFETY: Clean session teardown.
         assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn catalog_explore_wire_serialization_buttons_and_null_omission() {
+        // Wire 1.2 plugin-shaped output (EXPLORE-1.2.md §3.2/§4.2) with buttons,
+        // colorArgb, params, and item artworkUrl values.
+        let wire_json = r#"{
+            "shelves": [
+                {
+                    "title": "Moods & genres",
+                    "shelfId": "FEmusic_explore",
+                    "items": [],
+                    "buttons": [
+                        {
+                            "label": "Moods & genres",
+                            "colorArgb": 4278190286,
+                            "browseId": "FEmusic_moods_and_genres_category",
+                            "params": "agIQBA"
+                        },
+                        {
+                            "label": "Pop",
+                            "browseId": "FEmusic_moods_and_genres_category"
+                        }
+                    ]
+                },
+                {
+                    "title": "New releases",
+                    "items": [
+                        {
+                            "kind": "album",
+                            "id": "MPREb_abc",
+                            "title": "Album",
+                            "subtitle": "Album",
+                            "artworkUrl": "https://lh3.googleusercontent.com/cover=w544"
+                        }
+                    ],
+                    "buttons": []
+                }
+            ]
+        }"#;
+        let wire: CatalogShelvesWireOutput = serde_json::from_str(wire_json).unwrap();
+        assert_eq!(wire.shelves.len(), 2);
+        assert_eq!(wire.shelves[0].shelf_id.as_deref(), Some("FEmusic_explore"));
+        assert_eq!(wire.shelves[0].buttons.len(), 2);
+        assert_eq!(wire.shelves[0].buttons[0].color_argb, Some(4_278_190_286));
+        assert_eq!(
+            wire.shelves[0].buttons[0].browse_id,
+            "FEmusic_moods_and_genres_category"
+        );
+        assert_eq!(wire.shelves[0].buttons[0].params.as_deref(), Some("agIQBA"));
+        assert_eq!(wire.shelves[0].buttons[1].color_argb, None);
+        assert_eq!(wire.shelves[0].buttons[1].params, None);
+
+        // Wire round-trip keeps the camelCase wire names and omits null
+        // optionals entirely (never emitted as explicit null).
+        let wire_roundtrip = serde_json::to_string(&wire).unwrap();
+        assert!(wire_roundtrip.contains("\"colorArgb\":4278190286"));
+        assert!(wire_roundtrip.contains("\"browseId\":\"FEmusic_moods_and_genres_category\""));
+        assert!(wire_roundtrip.contains("\"shelfId\":\"FEmusic_explore\""));
+        assert!(wire_roundtrip.contains("\"params\":\"agIQBA\""));
+        assert!(!wire_roundtrip.contains("null"));
+
+        // Input serialization: defaults omit hl/gl entirely; category input
+        // requires params at parse time and omits absent optionals.
+        let default_input = CatalogExploreWireInput::default();
+        assert_eq!(serde_json::to_string(&default_input).unwrap(), "{}");
+        let localized = CatalogExploreWireInput {
+            hl: Some("en".into()),
+            gl: None,
+        };
+        assert_eq!(serde_json::to_string(&localized).unwrap(), r#"{"hl":"en"}"#);
+        assert!(serde_json::from_str::<CatalogCategoryWireInput>(r#"{"hl":"en"}"#).is_err());
+        let category_input: CatalogCategoryWireInput = serde_json::from_str(
+            r#"{"params":"agIQBA","hl":"en","gl":"US","continuation":"c1"}"#,
+        )
+        .unwrap();
+        assert_eq!(category_input.params, "agIQBA");
+        let category_json = serde_json::to_string(&category_input).unwrap();
+        assert!(category_json.contains("\"params\":\"agIQBA\""));
+        assert!(category_json.contains("\"continuation\":\"c1\""));
+        let minimal_category: CatalogCategoryWireInput =
+            serde_json::from_str(r#"{"params":"agIQBA"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&minimal_category).unwrap(),
+            r#"{"params":"agIQBA"}"#
+        );
+
+        // Sanitization: artwork URLs become opaque tokens, buttons are
+        // preserved, and null optionals are omitted from the SDK emission.
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        let session = lookup_session(handle).expect("session exists");
+        let sanitized = sanitize_catalog_shelves(&session, YTM_ID, wire);
+        let sdk_json = serde_json::to_string(&sanitized).unwrap();
+        assert!(!sdk_json.contains("https://"));
+        assert!(!sdk_json.contains("artworkUrl") && !sdk_json.contains("artwork_url"));
+        assert!(sdk_json.contains("\"color_argb\":4278190286"));
+        assert!(sdk_json.contains("\"browse_id\":\"FEmusic_moods_and_genres_category\""));
+        assert!(sdk_json.contains("\"params\":\"agIQBA\""));
+        assert!(!sdk_json.contains("null"));
+        assert_eq!(sanitized.plugin_id, YTM_ID);
+        assert_eq!(sanitized.shelves[0].id.as_deref(), Some("FEmusic_explore"));
+        assert_eq!(sanitized.shelves[0].buttons.len(), 2);
+        assert_eq!(sanitized.shelves[0].buttons[0].label, "Moods & genres");
+        assert_eq!(sanitized.shelves[0].buttons[1].color_argb, None);
+        assert_eq!(sanitized.shelves[0].buttons[1].params, None);
+        // Item artwork registered as an opaque token; wire `id` mapped to
+        // `provider_id` in the SDK shape.
+        let item = &sanitized.shelves[1].items[0];
+        assert_eq!(item.provider_id, "MPREb_abc");
+        assert_eq!(item.plugin_id, YTM_ID);
+        assert!(item
+            .artwork_asset
+            .as_deref()
+            .is_some_and(|t| t.starts_with("media:remote:")));
+        // Empty buttons are omitted from the JSON (wire 1.1 shelf shape kept).
+        assert_eq!(sanitized.shelves[1].buttons.len(), 0);
+        assert!(!sdk_json.contains("\"buttons\":[]"));
+
+        // SDK output round-trips through Deserialize (the Dart-side contract).
+        let roundtrip: SdkCatalogShelvesOutput = serde_json::from_str(&sdk_json).unwrap();
+        assert_eq!(roundtrip.plugin_id, YTM_ID);
+        assert_eq!(roundtrip.shelves[0].buttons[0].label, "Moods & genres");
+        assert_eq!(
+            roundtrip.shelves[0].buttons[0].color_argb,
+            Some(4_278_190_286)
+        );
+
+        // Category output sanitization keeps title + continuation and maps
+        // shelves through the same path.
+        let category_wire: CatalogCategoryWireOutput = serde_json::from_str(r#"{
+            "title": "Chill",
+            "shelves": [{"title": "Chill playlists", "items": [], "buttons": []}],
+            "continuation": "cont-1"
+        }"#)
+        .unwrap();
+        let category_sdk = SdkCatalogCategoryOutput {
+            plugin_id: YTM_ID.into(),
+            title: category_wire.title.clone(),
+            shelves: category_wire
+                .shelves
+                .into_iter()
+                .map(|s| sanitize_explore_shelf(&session, YTM_ID, s))
+                .collect(),
+            continuation: category_wire.continuation.clone(),
+        };
+        let category_json = serde_json::to_string(&category_sdk).unwrap();
+        assert!(category_json.contains("\"title\":\"Chill\""));
+        assert!(category_json.contains("\"continuation\":\"cont-1\""));
+        let category_roundtrip: SdkCatalogCategoryOutput =
+            serde_json::from_str(&category_json).unwrap();
+        assert_eq!(category_roundtrip.title, "Chill");
+        assert_eq!(category_roundtrip.continuation.as_deref(), Some("cont-1"));
+
+        drop(session);
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+    }
+
+    #[test]
+    fn vcp_catalog_explore_entry_points_gate_and_reject_wire_1_1_plugins() {
+        // SAFETY: Ephemeral session open.
+        let handle = unsafe { vcp_open(std::ptr::null(), 0, false) };
+        assert!(handle > 0);
+        let mut out = vec![0u8; 65_536];
+        let empty = b"{}";
+        let category_req = br#"{"params":"agIQBA"}"#;
+
+        // Unknown handle is rejected for all three entry points.
+        // SAFETY: Invalid handles are safely rejected before lookup.
+        for rc in [
+            unsafe {
+                vcp_catalog_explore(
+                    999_999,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    empty.as_ptr(),
+                    empty.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            unsafe {
+                vcp_catalog_moods_genres(
+                    999_999,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    empty.as_ptr(),
+                    empty.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            unsafe {
+                vcp_catalog_category(
+                    999_999,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    category_req.as_ptr(),
+                    category_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+        ] {
+            assert_eq!(rc, i64::from(VCP_ERR_INVALID_ARGS));
+        }
+
+        // Before activation -> VCP_ERR_NOT_ACTIVE (-7) with a minimal recorded
+        // detail, for all three entry points.
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        for rc in [
+            unsafe {
+                vcp_catalog_explore(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    empty.as_ptr(),
+                    empty.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            unsafe {
+                vcp_catalog_moods_genres(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    empty.as_ptr(),
+                    empty.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            unsafe {
+                vcp_catalog_category(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    category_req.as_ptr(),
+                    category_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+        ] {
+            assert_eq!(rc, i64::from(VCP_ERR_NOT_ACTIVE));
+        }
+        let detail = call_last_error(handle).expect("gate failure records a detail");
+        assert_eq!(detail.code, VCP_ERR_NOT_ACTIVE);
+        assert_eq!(detail.error_code, None);
+        assert_eq!(detail.provider_code, None);
+
+        // SAFETY: Valid plugin ID byte slices.
+        assert_eq!(
+            unsafe { vcp_activate(handle, YTM_ID.as_ptr(), YTM_ID.len()) },
+            VCP_OK
+        );
+        // SAFETY: Valid plugin ID byte slices.
+        assert_eq!(
+            unsafe { vcp_activate(handle, LRCLIB_ID.as_ptr(), LRCLIB_ID.len()) },
+            VCP_OK
+        );
+
+        // catalogCategory rejects missing/empty params host-side with -1
+        // before any plugin invocation (EXPLORE-1.2.md §5.3).
+        for bad in [
+            &b"{}"[..],
+            &br#"{"params":""}"#[..],
+            &br#"{"params":"   "}"#[..],
+            &br#"{"hl":"en"}"#[..],
+        ] {
+            // SAFETY: All pointers are valid for their respective slice lengths.
+            let rc = unsafe {
+                vcp_catalog_category(
+                    handle,
+                    YTM_ID.as_ptr(),
+                    YTM_ID.len(),
+                    bad.as_ptr(),
+                    bad.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert_eq!(rc, i64::from(VCP_ERR_INVALID_ARGS), "input {bad:?}");
+        }
+
+        // The recorded YTM/LRCLIB guests implement wire 1.1/1.0 (pinned
+        // `CONTRACT_MINOR = 1`), so the host negotiates <= "1.1" and the guests
+        // reject the unknown explore methods with `unsupported_format` ->
+        // VCP_ERR_UNSUPPORTED (-5), with the typed contract error code
+        // preserved across the ABI via vcp_last_error.
+        for plugin_id in [YTM_ID, LRCLIB_ID] {
+            for entry in 0..3 {
+                // SAFETY: All pointers are valid for their respective slice lengths.
+                let rc = unsafe {
+                    match entry {
+                        0 => vcp_catalog_explore(
+                            handle,
+                            plugin_id.as_ptr(),
+                            plugin_id.len(),
+                            empty.as_ptr(),
+                            empty.len(),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        ),
+                        1 => vcp_catalog_moods_genres(
+                            handle,
+                            plugin_id.as_ptr(),
+                            plugin_id.len(),
+                            empty.as_ptr(),
+                            empty.len(),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        ),
+                        _ => vcp_catalog_category(
+                            handle,
+                            plugin_id.as_ptr(),
+                            plugin_id.len(),
+                            category_req.as_ptr(),
+                            category_req.len(),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        ),
+                    }
+                };
+                assert_eq!(
+                    rc,
+                    i64::from(VCP_ERR_UNSUPPORTED),
+                    "plugin {plugin_id} entry {entry}"
+                );
+                let detail = call_last_error(handle).expect("domain failure records a detail");
+                assert_eq!(detail.code, VCP_ERR_UNSUPPORTED);
+                assert_eq!(detail.error_code.as_deref(), Some("unsupported_format"));
+                assert_eq!(detail.provider_code, None);
+                assert_eq!(detail.retry_after_ms, None);
+            }
+        }
+
+        // Empty input (null/0) is accepted for explore/moods_genres
+        // (allow_empty_input, like vcp_catalog_home) and still reaches the
+        // plugin gate -> -5, not -1.
+        // SAFETY: `(null, 0)` input is explicitly allowed for these entry points.
+        let rc = unsafe {
+            vcp_catalog_explore(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_UNSUPPORTED));
+        // SAFETY: `(null, 0)` input is allowed by the size-probing contract.
+        let rc = unsafe {
+            vcp_catalog_moods_genres(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_UNSUPPORTED));
+        // ...while category with empty input is rejected as invalid args
+        // (params is required).
+        // SAFETY: `(null, 0)` input is rejected cleanly for this entry point.
+        let rc = unsafe {
+            vcp_catalog_category(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_INVALID_ARGS));
+
+        // Invalid JSON is rejected with -1.
+        let bad_json = b"{not json";
+        // SAFETY: All pointers are valid for their respective slice lengths.
+        let rc = unsafe {
+            vcp_catalog_explore(
+                handle,
+                YTM_ID.as_ptr(),
+                YTM_ID.len(),
+                bad_json.as_ptr(),
+                bad_json.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc, i64::from(VCP_ERR_INVALID_ARGS));
+
+        // SAFETY: Clean session teardown.
+        assert!(unsafe { vcp_close(handle) });
+        // SAFETY: Closed handle is rejected.
+        assert_eq!(
+            unsafe { vcp_catalog_explore(handle, YTM_ID.as_ptr(), YTM_ID.len(), empty.as_ptr(), empty.len(), std::ptr::null_mut(), 0) },
+            i64::from(VCP_ERR_INVALID_ARGS)
+        );
     }
 }

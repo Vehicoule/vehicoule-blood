@@ -73,6 +73,7 @@ for sym in \
     vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate \
     vcp_search vcp_lyrics_search vcp_resolve vcp_lyrics \
     vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist \
+    vcp_catalog_explore vcp_catalog_moods_genres vcp_catalog_category \
     vcp_artwork vcp_resolve_playback_url vcp_last_error vcp_close; do
     grep -Eq "[[:space:]]T[[:space:]]${sym}\$" "$out/symbols.txt" ||
         fail "$sym is not exported"

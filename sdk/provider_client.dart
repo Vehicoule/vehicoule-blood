@@ -530,24 +530,62 @@ class ProviderCatalogItem {
   final bool? explicit;
 }
 
-/// Sanitized catalog shelf returned by `vcp_catalog_home` / `vcp_catalog_artist`.
+/// Catalog navigation button returned on explore shelves (wire 1.2
+/// `CatalogNavButton`): `label`, optional ARGB `colorArgb`, target `browseId`,
+/// and optional Innertube browse `params`.
+class ProviderCatalogNavButton {
+  const ProviderCatalogNavButton({
+    required this.label,
+    this.colorArgb,
+    required this.browseId,
+    this.params,
+  });
+
+  factory ProviderCatalogNavButton.fromJson(Map<String, Object?> json) {
+    return ProviderCatalogNavButton(
+      label: json['label'] as String? ?? '',
+      colorArgb: ((json['colorArgb'] ?? json['color_argb']) as num?)?.toInt(),
+      browseId: (json['browseId'] ?? json['browse_id']) as String? ?? '',
+      params: json['params'] as String?,
+    );
+  }
+
+  final String label;
+  final int? colorArgb;
+  final String browseId;
+  final String? params;
+}
+
+/// Sanitized catalog shelf returned by `vcp_catalog_home` / `vcp_catalog_artist`
+/// and the wire 1.2 explore endpoints. `buttons` is empty on wire 1.0/1.1
+/// shelves and populated by `catalogExplore` / `catalogMoodsGenres` /
+/// `catalogCategory` (wire 1.2+).
 class ProviderCatalogShelf {
   const ProviderCatalogShelf({
     this.id,
     required this.title,
     this.subtitle,
     required this.items,
+    this.buttons = const [],
   });
 
   factory ProviderCatalogShelf.fromJson(Map<String, Object?> json) {
     final rawItems = json['items'] as List<Object?>? ?? const [];
+    final rawButtons = json['buttons'] as List<Object?>? ?? const [];
     return ProviderCatalogShelf(
-      id: json['id'] as String?,
+      id: (json['id'] ?? json['shelfId']) as String?,
       title: json['title'] as String,
       subtitle: json['subtitle'] as String?,
       items: rawItems
           .map(
             (e) => ProviderCatalogItem.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      buttons: rawButtons
+          .map(
+            (e) => ProviderCatalogNavButton.fromJson(
               (e as Map).cast<String, Object?>(),
             ),
           )
@@ -559,6 +597,7 @@ class ProviderCatalogShelf {
   final String title;
   final String? subtitle;
   final List<ProviderCatalogItem> items;
+  final List<ProviderCatalogNavButton> buttons;
 }
 
 /// Sanitized catalog track returned by album, artist, or playlist detail endpoints.
@@ -636,6 +675,89 @@ class ProviderCatalogHomeResult {
   }
 
   final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+  final String? continuation;
+}
+
+/// Sanitized Explore browse result returned by `vcp_catalog_explore` (wire 1.2+).
+class ProviderCatalogExploreResult {
+  const ProviderCatalogExploreResult({
+    required this.pluginId,
+    required this.shelves,
+  });
+
+  factory ProviderCatalogExploreResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogExploreResult(
+      pluginId: json['plugin_id'] as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+}
+
+/// Sanitized Moods & Genres result returned by `vcp_catalog_moods_genres`
+/// (wire 1.2+). Moods and genres arrive as shelves whose `buttons` carry the
+/// per-category `browseId`/`params` consumed by `catalogCategory`.
+class ProviderCatalogMoodsGenresResult {
+  const ProviderCatalogMoodsGenresResult({
+    required this.pluginId,
+    required this.shelves,
+  });
+
+  factory ProviderCatalogMoodsGenresResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogMoodsGenresResult(
+      pluginId: json['plugin_id'] as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+}
+
+/// Sanitized category-page result returned by `vcp_catalog_category` (wire 1.2+).
+class ProviderCatalogCategoryResult {
+  const ProviderCatalogCategoryResult({
+    required this.pluginId,
+    required this.title,
+    required this.shelves,
+    this.continuation,
+  });
+
+  factory ProviderCatalogCategoryResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogCategoryResult(
+      pluginId: json['plugin_id'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      continuation: json['continuation'] as String?,
+    );
+  }
+
+  final String pluginId;
+  final String title;
   final List<ProviderCatalogShelf> shelves;
   final String? continuation;
 }
@@ -829,6 +951,12 @@ class ProviderHost {
       _vcpCatalogPlaylist = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
         'vcp_catalog_playlist',
       ),
+      _vcpCatalogExplore = _lookupOptionalInvoke(lib, 'vcp_catalog_explore'),
+      _vcpCatalogMoodsGenres = _lookupOptionalInvoke(
+        lib,
+        'vcp_catalog_moods_genres',
+      ),
+      _vcpCatalogCategory = _lookupOptionalInvoke(lib, 'vcp_catalog_category'),
       _vcpArtwork = lib.lookupFunction<_VcpArtworkNative, _VcpArtworkDart>(
         'vcp_artwork',
       ),
@@ -932,6 +1060,9 @@ class ProviderHost {
   final _VcpInvokeDart _vcpCatalogAlbum;
   final _VcpInvokeDart _vcpCatalogArtist;
   final _VcpInvokeDart _vcpCatalogPlaylist;
+  final _VcpInvokeDart? _vcpCatalogExplore;
+  final _VcpInvokeDart? _vcpCatalogMoodsGenres;
+  final _VcpInvokeDart? _vcpCatalogCategory;
   final _VcpArtworkDart _vcpArtwork;
   final _VcpCloseDart _vcpClose;
   final _VcpLastErrorDart? _vcpLastError;
@@ -1209,6 +1340,108 @@ class ProviderHost {
     );
     final decoded = jsonDecode(raw) as Map<String, Object?>;
     return ProviderCatalogPlaylistResult.fromJson(decoded);
+  }
+
+  /// Fetches the Explore page via `vcp_catalog_explore` (wire 1.2+, plugins
+  /// with the `catalog-explore` capability). Shelves may carry navigation
+  /// `buttons`. Throws [ProviderHostException.unsupported] when the loaded
+  /// host library predates the symbol or the plugin negotiates wire 1.0/1.1
+  /// (the plugin answers `unsupported_format`).
+  ProviderCatalogExploreResult catalogExplore(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) {
+    _ensureOpen('catalogExplore');
+    final fn = _vcpCatalogExplore;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogExplore',
+        'vcp_catalog_explore is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{
+      if (hl != null) 'hl': hl,
+      if (gl != null) 'gl': gl,
+    };
+    final raw = _invokeJson(
+      'catalogExplore',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogExploreResult.fromJson(decoded);
+  }
+
+  /// Fetches the Moods & Genres page via `vcp_catalog_moods_genres` (wire 1.2+).
+  /// Moods and genres arrive as shelves whose `buttons` carry the per-category
+  /// `params` consumed by [catalogCategory].
+  ProviderCatalogMoodsGenresResult catalogMoodsGenres(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) {
+    _ensureOpen('catalogMoodsGenres');
+    final fn = _vcpCatalogMoodsGenres;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogMoodsGenres',
+        'vcp_catalog_moods_genres is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{
+      if (hl != null) 'hl': hl,
+      if (gl != null) 'gl': gl,
+    };
+    final raw = _invokeJson(
+      'catalogMoodsGenres',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogMoodsGenresResult.fromJson(decoded);
+  }
+
+  /// Fetches a single Moods & Genres category page via `vcp_catalog_category`
+  /// (wire 1.2+). [params] is the Innertube browse params token from the
+  /// originating [ProviderCatalogNavButton.params]; it is required.
+  ProviderCatalogCategoryResult catalogCategory(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  }) {
+    _ensureOpen('catalogCategory');
+    final fn = _vcpCatalogCategory;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogCategory',
+        'vcp_catalog_category is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{
+      'params': params,
+      if (hl != null) 'hl': hl,
+      if (gl != null) 'gl': gl,
+      if (continuation != null) 'continuation': continuation,
+    };
+    final raw = _invokeJson(
+      'catalogCategory',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogCategoryResult.fromJson(decoded);
   }
 
   /// Fetches HD artwork bytes for an opaque token (`"media:remote:<hex>"` or
