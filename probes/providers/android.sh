@@ -50,6 +50,11 @@ git -C "$reference" archive -o "$out/runtime.tar" "$pin" Cargo.toml crates
 tar -xf "$out/runtime.tar" -C "$root/vehicoule"
 cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
 cp "$here/host/src/lib.rs" "$here/host/src/live.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
+
+if [ "${VCP_BLOOD_PLUGINS:-0}" = "1" ]; then
+    sh "$here/blood-v12-patch.sh" "$root"
+fi
+
 set -- --manifest-path "$host/Cargo.toml" --target "$target" --release --locked --offline --quiet
 if [ "${VCP_LIVE:-0}" = "1" ]; then
     set -- "$@" --features live

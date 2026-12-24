@@ -39,6 +39,8 @@ fi
 
 VCP_LIVE=${VCP_LIVE:-0}
 export VCP_LIVE
+VCP_BLOOD_PLUGINS=${VCP_BLOOD_PLUGINS:-0}
+export VCP_BLOOD_PLUGINS
 
 VCP_SYMBOLS="vcp_open vcp_status vcp_activate vcp_reactivate vcp_deactivate vcp_search vcp_resolve vcp_lyrics vcp_lyrics_search vcp_last_error vcp_catalog_home vcp_catalog_album vcp_catalog_artist vcp_catalog_playlist vcp_catalog_explore vcp_catalog_moods_genres vcp_catalog_category vcp_artwork vcp_resolve_playback_url vcp_close"
 
@@ -72,6 +74,10 @@ build_providers_macos() {
         cp "$here/host/Cargo.toml" "$here/host/Cargo.lock" "$host/"
         cp "$here/host/src/lib.rs" "$here/host/src/live.rs" "$here/host/src/sdk_ffi.rs" "$host/src/"
 
+        if [ "${VCP_BLOOD_PLUGINS:-0}" = "1" ]; then
+            sh "$here/blood-v12-patch.sh" "$root"
+        fi
+
         set -- --manifest-path "$host/Cargo.toml" --release --locked --offline --quiet
         if [ "$VCP_LIVE" = "1" ]; then
             set -- "$@" --features live
@@ -90,7 +96,7 @@ build_providers_macos() {
         printf '%s\n' "$syms" | grep -Eq "[[:space:]]T[[:space:]]_?${sym}\$" ||
             fail "$sym is not exported by $dest"
     done
-    echo "ok: built $dest (VCP_LIVE=$VCP_LIVE)"
+    echo "ok: built $dest (VCP_LIVE=$VCP_LIVE VCP_BLOOD_PLUGINS=$VCP_BLOOD_PLUGINS)"
 }
 
 run_provider_dart_test() {
@@ -128,8 +134,8 @@ build_bridge_macos() {
 
 build_providers_android() {
     mkdir -p "$dist_android"
-    VCP_LIVE="$VCP_LIVE" sh "$repo/probes/providers/android.sh" "$dist_android/libvehicoule_providers.so"
-    echo "ok: built $dist_android/libvehicoule_providers.so (VCP_LIVE=$VCP_LIVE)"
+    VCP_LIVE="$VCP_LIVE" VCP_BLOOD_PLUGINS="$VCP_BLOOD_PLUGINS" sh "$repo/probes/providers/android.sh" "$dist_android/libvehicoule_providers.so"
+    echo "ok: built $dist_android/libvehicoule_providers.so (VCP_LIVE=$VCP_LIVE VCP_BLOOD_PLUGINS=$VCP_BLOOD_PLUGINS)"
 }
 
 build_bridge_android() {
