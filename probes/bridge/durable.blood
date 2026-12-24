@@ -28,14 +28,16 @@ priv fn open_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
         move state.library, move state.sessions, move state.metadata, move settings_copy
     )
     let queue = model.queue()
-    if queue.is_empty() { return 0 }
-    for entry in queue {
-        if model.queued_track(entry).is_none() { return 0 }
+    if !queue.is_empty() {
+        for entry in queue {
+            if model.queued_track(entry).is_none() { return 0 }
+        }
+        // Resume the persisted selection so a cold restart restores whichever
+        // queue entry was active before shutdown; a fresh queue starts on entry 0.
+        // An existing empty queue stays empty and paused instead of being reseeded.
+        let target = model.selected() ?? queue[0]
+        if model.play_music(target).is_none() { return 0 }
     }
-    // Resume the persisted selection so a cold restart restores whichever
-    // queue entry was active before shutdown; a fresh queue starts on entry 0.
-    let target = model.selected() ?? queue[0]
-    if model.play_music(target).is_none() { return 0 }
     let checkpoint = Checkpoint { path: path.clone(), history: move state.history, resources: move state.resources }
     let bridge = WireBridge {
         session: app.WireSession.new(move model), pending: .None, checkpoint: .Some(move checkpoint)
@@ -105,11 +107,13 @@ priv fn is_mutating_command(text: str) -> bool {
         .Hello => false
         .Attach => false
         .QueueList => false
+        .QueueListMode => false
         .LibrarySavedPage(_) => false
         .PlaylistList => false
         .PlaylistPage(_) => false
         .BookmarkList(_) => false
         .SettingsGet => false
+        .PlaybackEnded(_) => true
         _ => true
     }
 }

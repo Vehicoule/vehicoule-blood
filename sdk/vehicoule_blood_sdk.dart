@@ -45,22 +45,30 @@ class VehicouleBloodSdk {
     String? providerTrustDir,
     bool providerLiveMode = false,
   }) async {
+    if (sessionId <= 0) {
+      throw ArgumentError.value(sessionId, 'sessionId', 'must be positive');
+    }
+    if (timeout <= Duration.zero) {
+      throw ArgumentError.value(timeout, 'timeout', 'must be positive');
+    }
     final owner = WireOwner(
       ownerLibrary,
       sessionId,
       shell: shell,
       checkpoint: checkpointPath,
     );
-    final client = BridgeClient(
-      owner.exchange,
-      timeout: timeout,
-      onEvent: onEvent,
-      ids: ids,
-    );
+    BridgeClient? client;
     ProviderHost? providers;
     try {
-      await client.connect('$sessionId');
-      await client.attach();
+      final newClient = BridgeClient(
+        owner.exchange,
+        timeout: timeout,
+        onEvent: onEvent,
+        ids: ids,
+      );
+      client = newClient;
+      await newClient.connect('$sessionId');
+      await newClient.attach();
       if (providerLibrary != null) {
         providers = ProviderHost.open(
           providerLibrary,
@@ -70,13 +78,13 @@ class VehicouleBloodSdk {
       }
       return VehicouleBloodSdk._(
         owner: owner,
-        client: client,
+        client: newClient,
         providers: providers,
       );
     } catch (_) {
       providers?.close();
-      await client.close();
-      client.detach();
+      await client?.close();
+      client?.detach();
       await owner.close();
       rethrow;
     }

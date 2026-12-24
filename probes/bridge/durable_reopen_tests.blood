@@ -1,0 +1,52 @@
+namespace bridgeprobe
+
+test "persistent open restores an existing empty queue without reseeding" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-durable-reopen-")?
+        defer { let _ = try dir.close() }
+        let fresh_db = std.path.join(dir.path(), "fresh.db")
+        let empty_db = std.path.join(dir.path(), "empty.db")
+
+        // A missing checkpoint still gets the diagnostic fixture and its initial load.
+        let fresh = open_checkpoint(70, fresh_db)
+        assert fresh != 0
+        let seeded = std.hot.try_with_box_mut<WireBridge, bool>(fresh) { bridge =>
+            bridge.session.model.queue().len() == 3 && bridge.session.model.active().is_some()
+        } ?? false
+        assert seeded
+        assert wire_close(fresh)
+
+        // Save a valid checkpoint whose queue is intentionally empty.
+        storage.save(empty_db, vehicoule.Library.new(), vehicoule.Sessions.new(71),
+            vehicoule.Metadata.new(), vehicoule.History.new(0), storage.Resources.new())?
+        let restored = open_checkpoint(72, empty_db)
+        assert restored != 0
+        let empty = std.hot.try_with_box_mut<WireBridge, bool>(restored) { bridge =>
+            bridge.session.model.queue().is_empty() &&
+                bridge.session.model.selected().is_none() &&
+                bridge.session.model.active().is_none()
+        } ?? false
+        assert empty
+        assert wire_close(restored)
+
+        // Reopening the same persistent state must not invent fixture entries.
+        let reopened = open_checkpoint(73, empty_db)
+        assert reopened != 0
+        let still_empty = std.hot.try_with_box_mut<WireBridge, bool>(reopened) { bridge =>
+            bridge.session.model.queue().is_empty() && bridge.session.model.active().is_none()
+        } ?? false
+        assert still_empty
+        assert wire_close(reopened)
+    }
+}
+
+priv fn reopen_command(op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+test "durable checkpoint classifies natural end as mutating and queue list mode as read-only" {
+    let ended = reopen_command("playback.ended", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"}}")
+    assert is_mutating_command(ended)
+    let list_with_mode = reopen_command("queue.list", "{\"includeMode\":true}")
+    assert !is_mutating_command(list_with_mode)
+}

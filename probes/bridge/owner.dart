@@ -27,6 +27,9 @@ class WireOwner {
     String? checkpoint,
     bool cleanApp = false,
   }) {
+    if (session <= 0) {
+      throw ArgumentError.value(session, 'session', 'must be positive');
+    }
     final start = lib
         .lookupFunction<
           Int32 Function(Uint64, Pointer<NativeFunction<_Listener>>),

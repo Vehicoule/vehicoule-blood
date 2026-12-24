@@ -1,0 +1,189 @@
+namespace bridgeprobe
+
+// Oversize response handling at the 65,536-byte reply cap
+// (MAX_WIRE_RESPONSE_BYTES in payload.blood). These tests prove that oversize
+// is detected before persistence, that a mutating command rolls its model back
+// without losing request-id dedupe or event-sequence consistency, and that a
+// later small request recovers on the same handle.
+
+/// Enqueue `count` tracks directly on the bridge model, bypassing the wire.
+/// Used only to set up an oversized read; the entries are never persisted.
+priv fn seed_queue(handle: u64, session: u64, count: u64) -> bool {
+    std.hot.try_with_box_mut<WireBridge, bool>(handle) { bridge =>
+        for i in 0..count {
+            let _ = bridge.session.model.enqueue(vehicoule.Recording { id: 1000 + i }) catch {
+                vehicoule.QueueExhausted { .. } => return false
+            }
+        }
+        true
+    } ?? false
+}
+
+/// Disable `count` providers directly on the bridge model, bypassing the wire.
+/// The opt-out list inflates every settings reply; the seeds are never persisted.
+priv fn seed_disabled_providers(handle: u64, count: u64) -> bool {
+    std.hot.try_with_box_mut<WireBridge, bool>(handle) { bridge =>
+        for i in 0..count {
+            bridge.session.model.set_provider_disabled(vehicoule.Provider { id: 100000 + i }, true)
+        }
+        true
+    } ?? false
+}
+
+priv fn oversize_cmd(id: u64, session: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn oversize_client_cmd(id: u64, session: u64, gen: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+test "wire bridge detects oversized nonmutating read before persistence and recovers with a small request" {
+    let handle = wire_open(6)
+    assert handle != 0
+    let wide = ""
+    for _ in 0..4096 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let short = [13u8]
+
+    // Seed a queue large enough that queue.list exceeds the 64 KiB cap.
+    assert seed_queue(handle, 6, 2000)
+
+    // hello and attach are small and succeed normally.
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(1, 6, "hello", "{}"))) == 1
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n <= 4096
+    assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(2, 6, "attach", "{}"))) == 1
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n <= 4096
+    assert std.text.from_utf8(room.slice(0, n))?.contains("\"generation\":\"1\"")
+
+    // queue.list is non-mutating; the seeded queue pushes the reply past the
+    // cap. The bridge returns -2 and keeps no pending response.
+    assert wire_send(handle, std.bytes.of_str(oversize_client_cmd(3, 6, 1, "queue.list", "{}"))) == -2
+    assert wire_read(handle, mut short) == 0
+    assert short[0] == 13
+
+    // A later small request recovers on the same handle with a fresh request id.
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(4, 6, "hello", "{}"))) == 1
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n <= 4096
+    assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+    assert wire_read(handle, mut short) == 0
+
+    // The oversized request id was consumed by dispatch (non-mutating reads do
+    // not roll back), so replaying it is refused as a duplicate.
+    assert wire_send(handle, std.bytes.of_str(oversize_client_cmd(3, 6, 1, "queue.list", "{}"))) == 1
+    let n = wire_read(handle, mut room)
+    assert std.text.from_utf8(room.slice(0, n))?.contains("\"error\":\"duplicate_request\"")
+
+    assert wire_close(handle)
+}
+
+test "wire bridge rolls back mutating model on oversize before persistence and keeps request-id consistency" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-oversize-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "oversize.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+        let short = [13u8]
+
+        let handle = open_checkpoint(6, db)
+        assert handle != 0
+
+        // hello + attach on the durable fixture handle.
+        assert wire_send(handle, std.bytes.of_str(oversize_cmd(1, 6, "hello", "{}"))) == 1
+        let _ = wire_read(handle, mut room)
+        assert wire_send(handle, std.bytes.of_str(oversize_cmd(2, 6, "attach", "{}"))) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"generation\":\"1\"")
+
+        // Persist region FR through the wire; the reply is small (no opt-outs yet).
+        assert wire_send(handle, std.bytes.of_str(oversize_client_cmd(3, 6, 1, "settings.set", "{\"region\":\"FR\"}"))) == 1
+        let _ = wire_read(handle, mut room)
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"region\":\"FR\"")
+
+        // Seed thousands of provider opt-outs directly on the model. Every
+        // settings reply carries the full list twice (result + event), so the
+        // next settings.set response exceeds the 64 KiB cap. The seeds bypass
+        // the wire and are never persisted.
+        assert seed_disabled_providers(handle, 5000)
+
+        // settings.set is mutating. The region change to DE applies in-memory,
+        // but the encoded reply is oversized. Oversize is detected BEFORE
+        // persistence, so the pre-dispatch session clone is swapped back in:
+        // the region returns to FR and the checkpoint is never written.
+        assert wire_send(handle, std.bytes.of_str(oversize_client_cmd(4, 6, 1, "settings.set", "{\"region\":\"DE\"}"))) == -2
+        assert wire_read(handle, mut short) == 0
+        assert short[0] == 13
+
+        // The in-memory region rolled back to FR; the seeded opt-outs survive
+        // because they were part of the pre-dispatch clone.
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        let after = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert after.contains("\"region\":\"FR\"")
+        let n_seeded = wire_device_check(handle, 100000, false, mut room)
+        assert n_seeded > 0
+        assert std.text.from_utf8(room.slice(0, n_seeded.to_u64()))?.contains("\"disabled\":true")
+
+        // Request-id consistency: id 4 was rolled back with the session clone,
+        // so reusing it is not a duplicate. A fresh id also succeeds.
+        assert wire_send(handle, std.bytes.of_str(oversize_cmd(4, 6, "hello", "{}"))) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(handle, std.bytes.of_str(oversize_cmd(5, 6, "hello", "{}"))) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+
+        assert wire_close(handle)
+
+        // Cold restart: the checkpoint still holds region FR (the DE change was
+        // never persisted) and none of the directly-seeded opt-outs.
+        let again = open_checkpoint(7, db)
+        assert again != 0
+        let n = wire_device_check(again, 2, false, mut room)
+        assert n > 0
+        let restored = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert restored.contains("\"region\":\"FR\"")
+        assert restored.contains("\"disabled\":false")
+        let n_seeded = wire_device_check(again, 100000, false, mut room)
+        assert n_seeded > 0
+        assert std.text.from_utf8(room.slice(0, n_seeded.to_u64()))?.contains("\"disabled\":false")
+        assert wire_close(again)
+    }
+}
+
+test "wire bridge oversize on non-durable mutating-classified command leaves no pending response" {
+    let handle = wire_open(6)
+    assert handle != 0
+    let wide = ""
+    for _ in 0..4096 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let short = [13u8]
+
+    assert seed_queue(handle, 6, 2000)
+
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(1, 6, "hello", "{}"))) == 1
+    let _ = wire_read(handle, mut room)
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(2, 6, "attach", "{}"))) == 1
+    let _ = wire_read(handle, mut room)
+
+    // On a non-durable handle, mutating is false (no checkpoint), so an
+    // oversized queue.list returns -2 without any rollback path. The handle
+    // stays usable for the next small request.
+    assert wire_send(handle, std.bytes.of_str(oversize_client_cmd(3, 6, 1, "queue.list", "{}"))) == -2
+    assert wire_read(handle, mut short) == 0
+
+    assert wire_send(handle, std.bytes.of_str(oversize_cmd(4, 6, "hello", "{}"))) == 1
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n <= 4096
+    assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+
+    assert wire_close(handle)
+}

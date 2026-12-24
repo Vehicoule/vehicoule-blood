@@ -10,7 +10,10 @@ namespace bridgeprobe
 // large is filled with the JSON array of raw reply envelopes and consumes the
 // response once, while an undersized buffer stays untouched and the response
 // stays pending. Only persistent handles write through on mutating API v1
-// commands and roll back in-memory state if persistence fails.
+// commands and roll back in-memory state if persistence fails. Oversize is
+// detected before persistence: a mutating command whose encoded reply exceeds
+// the cap rolls the session back to its pre-dispatch clone (model, request-id
+// dedupe watermark and event sequence together) and never writes the checkpoint.
 
 priv struct WireBridge {
     priv session: app.WireSession
@@ -78,7 +81,23 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
                     confirmed_seek = .Some(token)
                 }
             }
-            if mutating && replies.len() > 1 {
+            let reply_count = replies.len()
+            let payload = encode_envelopes(replies)
+            // Detect oversize BEFORE persistence: a mutating command whose
+            // response cannot be delivered must never reach the checkpoint.
+            // Swapping in the pre-dispatch session clone rolls back the model,
+            // the request-id dedupe watermark and the event sequence together,
+            // keeping them consistent with a request that never happened.
+            if payload.len() > MAX_WIRE_RESPONSE_BYTES {
+                if mutating {
+                    if rollback_session is .Some(prior) {
+                        bridge.session = move prior
+                    }
+                    bridge.last_seek = rollback_last_seek
+                }
+                return -2
+            }
+            if mutating && reply_count > 1 {
                 let .Some(checkpoint) = std.mem.take(mut bridge.checkpoint) else { return -1 }
                 let saved = persist(mut checkpoint, bridge.session.model)
                 bridge.checkpoint = .Some(move checkpoint)
@@ -100,14 +119,8 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
             } else if confirmed_seek is .Some(token) {
                 bridge.last_seek = .Some(token)
             }
-            let payload = encode_envelopes(replies)
-            // Bound control responses before marking the handle busy.
-            if payload.len() > MAX_WIRE_RESPONSE_BYTES {
-                -2
-            } else {
-                bridge.pending = .Some(move payload)
-                1
-            }
+            bridge.pending = .Some(move payload)
+            1
         }
     }
     result ?? -1
