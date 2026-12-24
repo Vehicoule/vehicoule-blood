@@ -1,12 +1,14 @@
 //! Signed guest experiment. host.sh builds only from archived sibling pins.
 //! Trust materials, verified guests and recorded fixtures are embedded at compile time
 //! via `include_bytes!` from the isolated git archive. Network access requires both the live feature and the explicit live command.
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vehicoule_contract::{
-    LyricsInput, LyricsOutput, ResolveInput, ResolveOutput, SearchInput, SearchOutput,
+    ErrorCode, LyricsInput, LyricsOutput, ResolveInput, ResolveOutput, SearchInput, SearchOutput,
 };
 use vehicoule_egress::{EgressError, EgressRequest, EgressResponse};
 use vehicoule_plugins_host::{
@@ -35,11 +37,187 @@ const MAX_COMMAND_BYTES: u64 = 64;
 #[cfg(not(feature = "live"))]
 const MAX_PATH_BYTES: u64 = 4096;
 const MAX_OUTPUT_BYTES: u64 = 1_048_576;
+const MAX_COOLDOWN_MS: u64 = 86_400_000;
+
+/// Host-side per-plugin rate-limit cooldown gate.
+///
+/// Tracks per-plugin cooldown deadlines armed by `HostError::Domain` responses
+/// carrying `ErrorCode::RateLimited` and `retry_after_ms`. Premature retries
+/// during an active cooldown fail fast before entering the guest or transport,
+/// while other plugins remain completely unaffected.
+pub struct PluginCooldown {
+    deadlines: Mutex<BTreeMap<String, Instant>>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum CooldownError {
+    /// Call rejected by the host cooldown gate before entering guest/transport.
+    CoolingDown {
+        plugin_id: String,
+        remaining_ms: u64,
+    },
+    /// Underlying host or guest error from an admitted invocation.
+    Host(HostError),
+}
+
+impl Default for PluginCooldown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginCooldown {
+    pub fn new() -> Self {
+        Self {
+            deadlines: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Checks whether `plugin_id` may be invoked at `now`. Returns `Err(remaining)`
+    /// while a cooldown deadline is still active; expired deadlines are evicted.
+    pub fn check_at(&self, plugin_id: &str, now: Instant) -> Result<(), Duration> {
+        let mut guard = self.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&until) = guard.get(plugin_id) {
+            if until > now {
+                return Err(until.saturating_duration_since(now));
+            }
+            guard.remove(plugin_id);
+        }
+        Ok(())
+    }
+
+    pub fn check(&self, plugin_id: &str) -> Result<(), Duration> {
+        self.check_at(plugin_id, Instant::now())
+    }
+
+    #[allow(dead_code)]
+    pub fn remaining_at(&self, plugin_id: &str, now: Instant) -> Option<Duration> {
+        self.check_at(plugin_id, now).err()
+    }
+
+    #[allow(dead_code)]
+    pub fn remaining(&self, plugin_id: &str) -> Option<Duration> {
+        self.remaining_at(plugin_id, Instant::now())
+    }
+
+    /// Arms or extends the cooldown for `plugin_id` at `now`. Never shortens an
+    /// already longer active cooldown.
+    pub fn record_cooldown_at(&self, plugin_id: &str, retry_after_ms: u64, now: Instant) {
+        if retry_after_ms == 0 {
+            return;
+        }
+        let clamped_ms = retry_after_ms.min(MAX_COOLDOWN_MS);
+        let Some(until) = now.checked_add(Duration::from_millis(clamped_ms)) else {
+            return;
+        };
+        let mut guard = self.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(plugin_id.to_string())
+            .and_modify(|existing| {
+                if *existing < until {
+                    *existing = until;
+                }
+            })
+            .or_insert(until);
+    }
+
+    /// Records a cooldown when `err` is a typed domain `RateLimited` error with a
+    /// positive `retry_after_ms`. Non-rate-limit errors never arm the gate.
+    pub fn observe_host_error_at(
+        &self,
+        plugin_id: &str,
+        err: &HostError,
+        now: Instant,
+    ) -> Option<Duration> {
+        match err {
+            HostError::Domain(e) if e.code == ErrorCode::RateLimited => {
+                let ms = e.retry_after_ms.filter(|&ms| ms > 0)?;
+                self.record_cooldown_at(plugin_id, ms, now);
+                Some(Duration::from_millis(ms.min(MAX_COOLDOWN_MS)))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn observe_host_error(&self, plugin_id: &str, err: &HostError) -> Option<Duration> {
+        self.observe_host_error_at(plugin_id, err, Instant::now())
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&self, plugin_id: &str) {
+        let mut guard = self.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(plugin_id);
+    }
+
+    /// Admits or rejects an invocation at deterministic instant `now`.
+    /// Rejected calls never enter the guest or transport.
+    #[allow(dead_code)]
+    pub fn invoke_with_custom_transport_at<I, O>(
+        &self,
+        runtime: &PluginRuntime,
+        plugin_id: &str,
+        operation: &str,
+        input: &I,
+        transport: Arc<dyn HttpTransport>,
+        now: Instant,
+    ) -> Result<O, CooldownError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        if let Err(remaining) = self.check_at(plugin_id, now) {
+            let remaining_ms = remaining.as_millis().max(1) as u64;
+            return Err(CooldownError::CoolingDown {
+                plugin_id: plugin_id.to_string(),
+                remaining_ms,
+            });
+        }
+        match runtime.invoke_with_custom_transport(plugin_id, operation, input, transport) {
+            Ok(output) => Ok(output),
+            Err(err) => {
+                self.observe_host_error_at(plugin_id, &err, now);
+                Err(CooldownError::Host(err))
+            }
+        }
+    }
+
+    /// Real-clock invocation gated by this cooldown tracker.
+    #[allow(dead_code)]
+    pub fn invoke_with_custom_transport<I, O>(
+        &self,
+        runtime: &PluginRuntime,
+        plugin_id: &str,
+        operation: &str,
+        input: &I,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<O, CooldownError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        if let Err(remaining) = self.check(plugin_id) {
+            let remaining_ms = remaining.as_millis().max(1) as u64;
+            return Err(CooldownError::CoolingDown {
+                plugin_id: plugin_id.to_string(),
+                remaining_ms,
+            });
+        }
+        match runtime.invoke_with_custom_transport(plugin_id, operation, input, transport) {
+            Ok(output) => Ok(output),
+            Err(err) => {
+                self.observe_host_error(plugin_id, &err);
+                Err(CooldownError::Host(err))
+            }
+        }
+    }
+}
 
 struct FixtureSession {
     runtime: PluginRuntime,
     index: Option<VerifiedIndex>,
     trust_dir: Option<PathBuf>,
+    cooldown: PluginCooldown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,12 +273,24 @@ fn write_installed_slot(
     Ok(())
 }
 
-fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, SessionError> {
+fn invoke_recorded(
+    runtime: &PluginRuntime,
+    cooldown: Option<&PluginCooldown>,
+    command: &[u8],
+) -> Result<Vec<u8>, SessionError> {
     let (plugin, fixture) = match command {
         b"lyrics" => ("org.vehicoule.lrclib", "lrclib"),
         b"search" | b"BSTsnWoslP4" => ("org.vehicoule.ytm", "ytm"),
         _ => return Err(SessionError::Other("unrecorded operation".into())),
     };
+    if let Some(gate) = cooldown {
+        if let Err(remaining) = gate.check(plugin) {
+            return Err(SessionError::Other(format!(
+                "plugin {plugin} cooling down for {}ms",
+                remaining.as_millis().max(1)
+            )));
+        }
+    }
     let fixture_bytes = match fixture {
         "lrclib" => LRCLIB_FIXTURE,
         "ytm" => YTM_FIXTURE,
@@ -117,8 +307,14 @@ fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, S
             limit: 5,
             locale: None,
         };
-        let result: SearchOutput =
-            runtime.invoke_with_custom_transport(plugin, "search", &input, transport)?;
+        let result: SearchOutput = runtime
+            .invoke_with_custom_transport(plugin, "search", &input, transport)
+            .map_err(|err| {
+                if let Some(gate) = cooldown {
+                    gate.observe_host_error(plugin, &err);
+                }
+                SessionError::from(err)
+            })?;
         if result.query != input.query
             || result.items.is_empty()
             || result.items.len() > input.limit
@@ -133,8 +329,14 @@ fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, S
             provider_id: String::from_utf8(command.to_vec()).unwrap(),
             preferred_client: None,
         };
-        let result: ResolveOutput =
-            runtime.invoke_with_custom_transport(plugin, "resolve", &input, transport)?;
+        let result: ResolveOutput = runtime
+            .invoke_with_custom_transport(plugin, "resolve", &input, transport)
+            .map_err(|err| {
+                if let Some(gate) = cooldown {
+                    gate.observe_host_error(plugin, &err);
+                }
+                SessionError::from(err)
+            })?;
         if result.provider_id != input.provider_id
             || result.streams.is_empty()
             || result
@@ -157,12 +359,14 @@ fn invoke_recorded(runtime: &PluginRuntime, command: &[u8]) -> Result<Vec<u8>, S
         isrc: None,
     };
 
-    let output: LyricsOutput = runtime.invoke_with_custom_transport(
-        "org.vehicoule.lrclib",
-        "lyrics",
-        &input,
-        transport,
-    )?;
+    let output: LyricsOutput = runtime
+        .invoke_with_custom_transport("org.vehicoule.lrclib", "lyrics", &input, transport)
+        .map_err(|err| {
+            if let Some(gate) = cooldown {
+                gate.observe_host_error(plugin, &err);
+            }
+            SessionError::from(err)
+        })?;
 
     if output.provider_id != "19080"
         || output.instrumental
@@ -200,6 +404,7 @@ impl FixtureSession {
                 runtime,
                 index: None,
                 trust_dir,
+                cooldown: PluginCooldown::new(),
             });
         }
         let now = time::OffsetDateTime::now_utc();
@@ -217,6 +422,7 @@ impl FixtureSession {
             runtime,
             index: Some(verification.index),
             trust_dir,
+            cooldown: PluginCooldown::new(),
         })
     }
 }
@@ -484,7 +690,7 @@ pub unsafe extern "C" fn fixture_session_invoke(
     let session = unsafe { &*(handle as *const FixtureSession) };
     let command = unsafe { std::slice::from_raw_parts(input, len as usize) };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        invoke_recorded(&session.runtime, command)
+        invoke_recorded(&session.runtime, Some(&session.cooldown), command)
     })) {
         Ok(Ok(bytes)) if bytes.len() <= capacity as usize => {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
@@ -600,7 +806,7 @@ fn run(command: &[u8]) -> Result<Vec<u8>, String> {
         return live::invoke(&runtime, plugin, command, selected);
     }
 
-    invoke_recorded(&runtime, command).map_err(|e| match e {
+    invoke_recorded(&runtime, None, command).map_err(|e| match e {
         SessionError::NotInstalled => "plugin not installed".into(),
         SessionError::Revoked => "plugin grant revoked".into(),
         SessionError::Other(msg) => msg,
@@ -679,6 +885,8 @@ mod negative;
 mod overlap;
 #[cfg(test)]
 mod reuse;
+#[cfg(test)]
+mod stress;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

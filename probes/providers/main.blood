@@ -81,7 +81,9 @@ priv fn run_offline(session: u64, mut out: [u8], persisted: bool) -> u8 needs { 
     if code != 0 { return code }
     let code = check_correction(session, mut out, persisted)
     if code != 0 { return code }
-    check_e2e_journey(session, mut out, persisted)
+    let code = check_e2e_journey(session, mut out, persisted)
+    if code != 0 { return code }
+    check_resilience_journey(session, mut out, persisted)
 }
 
 priv fn run_restored(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem.Arena } {
@@ -95,7 +97,9 @@ priv fn run_restored(session: u64, mut out: [u8]) -> u8 needs { Fixture, std.mem
     if code != 0 { return code }
     let code = check_correction(session, mut out, true)
     if code != 0 { return code }
-    check_e2e_journey(session, mut out, true)
+    let code = check_e2e_journey(session, mut out, true)
+    if code != 0 { return code }
+    check_resilience_journey(session, mut out, true)
 }
 
 priv fn run_refused(session: u64, mut out: [u8], expected: i64) -> u8 needs { Fixture } {

@@ -194,3 +194,302 @@ priv fn e2e_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { 
 
     0
 }
+
+// Resilience journey verifying:
+// 1) Source correction + Catalog.undo + stale undo refusal + SQLite v5 cold
+//    restart (streams + ProviderRefs + DeviceSettings without grants) +
+//    offline YTM reauthorization resolving only Recording 42.
+// 2) Multi-provider lyrics fallback ([primary_missing, lrclib]) + real LRCLIB
+//    timed lyrics + load-switch stale lyrics refusal without overwriting the
+//    replacement load + DeviceSettings YTM opt-out isolation keeping LRCLIB
+//    operational across a cold SQLite v5 restart.
+// Error codes 200-255 are reserved for this journey.
+pub fn check_resilience_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.mem.Arena } {
+    provide { std.sys.MemFs } {
+        return resilience_journey(session, mut out, persisted) catch {
+            vehicoule.BindConflict.PluginBound { .. } => return 200
+            vehicoule.BindConflict.ProviderBound { .. } => return 200
+            vehicoule.BindConflict.MediaBound { .. } => return 201
+            vehicoule.BindConflict.EntryBound { .. } => return 201
+            vehicoule.UnsupportedStream { .. } => return 202
+            vehicoule.SourceConflict { .. } => return 203
+            vehicoule.NotStream { .. } => return 204
+            vehicoule.ReassignConflict { .. } => return 205
+            vehicoule.ReceiptExhausted { .. } => return 206
+            vehicoule.StaleReceipt { .. } => return 207
+            vehicoule.QueueExhausted { .. } => return 208
+            bsqlite.Error.Io => return 209
+            bsqlite.Error.Truncated => return 209
+            bsqlite.Error.Corrupt => return 209
+            bsqlite.Error.InvalidHeader => return 209
+            bsqlite.Error.Unsupported => return 209
+            bsqlite.Error.Sql { .. } => return 209
+            bsqlite.Error.NotFound => return 209
+            bsqlite.Error.Usage => return 209
+            bsqlite.Error.Ambiguous => return 209
+            bsqlite.Error.IntegerOverflow => return 209
+            bsqlite.Error.ResourceLimit => return 209
+            bsqlite.Error.Full => return 209
+            bsqlite.Error.BrokenPipe => return 209
+            bsqlite.Error.Busy => return 209
+            bsqlite.Error.Constraint => return 209
+            bsqlite.Error.Mismatch => return 209
+            bsqlite.Error.Transaction => return 209
+            std.Malformed { .. } => return 254
+            std.json.Bad { .. } => return 255
+        }
+    }
+}
+
+priv fn resilience_journey(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.sys.Fs } fails { vehicoule.BindConflict, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.NotStream, vehicoule.ReassignConflict, vehicoule.ReceiptExhausted, vehicoule.StaleReceipt, vehicoule.QueueExhausted, bsqlite.Error, std.Malformed, std.json.Bad } {
+    let code = check_source_correction_undo_sqlite_v5(session, mut out, persisted)?
+    if code != 0 { return code }
+    check_lyrics_fallback_and_optout_sqlite_v5(session, mut out, persisted)?
+}
+
+priv fn verify_sqlite_v5_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT * FROM vehicoule_state")?
+    let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+    if rows.rows.len() != 1 || rows.columns.len() != 12 || version.as_i64() != .Some(5) {
+        fail bsqlite.Error.Mismatch
+    }
+    if rows.columns[11].name != "provider_refs" { fail bsqlite.Error.Mismatch }
+}
+
+priv fn check_source_correction_undo_sqlite_v5(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.sys.Fs } fails { vehicoule.BindConflict, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.NotStream, vehicoule.ReassignConflict, vehicoule.ReceiptExhausted, vehicoule.StaleReceipt, bsqlite.Error, std.Malformed } {
+    let plugin_ytm = "org.vehicoule.ytm"
+    let ytm = vehicoule.Provider { id: 2 }
+    let media = "BSTsnWoslP4"
+    let wrong: vehicoule.Item = .Track(vehicoule.Recording { id: 41 })
+    let right: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    let stream: vehicoule.Source = .Stream { provider: ytm, entry: 7 }
+
+    let settings = vehicoule.DeviceSettings.new()
+    if !settings.set_region("FR") { return 210 }
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider(plugin_ytm.clone(), ytm)?
+    refs.bind_media(plugin_ytm.clone(), media.clone(), 7)?
+
+    let catalog = vehicoule.Catalog.for_host()
+    catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, settings.allows_provider(ytm, true))
+    catalog.link_stream(wrong, ytm, 7)?
+    if catalog.owner(stream) != .Some(wrong) || catalog.resolve(wrong) != .Some(stream) || catalog.resolve(right).is_some() {
+        return 210
+    }
+
+    // Reassign Recording 41 -> Recording 42.
+    let receipt = catalog.reassign(stream, wrong, right)?
+    if catalog.owner(stream) != .Some(right) || catalog.resolve(wrong).is_some() || catalog.resolve(right) != .Some(stream) {
+        return 211
+    }
+
+    // Undo back to Recording 41.
+    catalog.undo(receipt)?
+    if catalog.owner(stream) != .Some(wrong) || catalog.resolve(wrong) != .Some(stream) || catalog.resolve(right).is_some() {
+        return 212
+    }
+
+    // Reject stale undo replay without mutating catalog state.
+    let stale_rejected = try {
+        catalog.undo(receipt)?
+        false
+    } catch {
+        vehicoule.StaleReceipt { .. } => true
+    }
+    if !stale_rejected { return 213 }
+    if catalog.owner(stream) != .Some(wrong) || catalog.resolve(wrong) != .Some(stream) || catalog.resolve(right).is_some() {
+        return 214
+    }
+
+    // Re-apply reassignment to Recording 42 and confirm old receipt stays stale.
+    let receipt2 = catalog.reassign(stream, wrong, right)?
+    if receipt2 == receipt || catalog.owner(stream) != .Some(right) || catalog.resolve(wrong).is_some() || catalog.resolve(right) != .Some(stream) {
+        return 215
+    }
+    let old_still_stale = try {
+        catalog.undo(receipt)?
+        false
+    } catch {
+        vehicoule.StaleReceipt { .. } => true
+    }
+    if !old_still_stale { return 216 }
+
+    // Persist SQLite v5 checkpoint (streams + ProviderRefs + DeviceSettings) without grants.
+    let resources = storage.Resources {
+        music: vehicoule.Music.new()
+        books: vehicoule.Books.new()
+        video: vehicoule.VideoCatalog.new()
+        streams: move catalog
+        settings: move settings
+        provider_refs: move refs
+    }
+    let db_path = "/provider_correction_v5.db"
+    storage.save(db_path, vehicoule.Library.new(), vehicoule.Sessions.new(10), vehicoule.Metadata.new(), vehicoule.History.new(0), resources)?
+    verify_sqlite_v5_schema(db_path)?
+
+    // Cold-restart from SQLite v5: neither recording resolves before grant renewal.
+    let restored = storage.load(db_path, 11)?
+    if restored.resources.settings.r#region() != "FR" { return 217 }
+    if restored.resources.streams.resolve(wrong).is_some() { return 218 }
+    if restored.resources.streams.resolve(right).is_some() { return 219 }
+    if restored.resources.provider_refs.provider_for(plugin_ytm) != .Some(ytm) { return 220 }
+    if restored.resources.provider_refs.media_for(plugin_ytm, 7) != .Some(media.clone()) { return 221 }
+
+    // Reauthorize YTM offline: fail closed while deactivated, then reactivate and renew grant.
+    if Fixture.deactivate(session, plugin_ytm) != 0 { return 222 }
+    if Fixture.call(session, media, mut out) != -7 { return 223 }
+    let reauth = if persisted {
+        Fixture.reactivate(session, plugin_ytm)
+    } else {
+        Fixture.activate(session, plugin_ytm)
+    }
+    if reauth != 0 { return 224 }
+    if restored.resources.streams.resolve(right).is_some() { return 225 }
+
+    restored.resources.streams.configure(ytm, vehicoule.ProviderAccess { music: true }, restored.resources.settings.allows_provider(ytm, true))
+
+    // Only Recording 42 resolves via the real YTM guest; Recording 41 stays unresolved.
+    if restored.resources.streams.resolve(wrong).is_some() { return 226 }
+    let .Some(.Stream { provider, entry }) = restored.resources.streams.resolve(right) else { return 227 }
+    if provider != ytm || entry != 7 { return 228 }
+    let .Some(resolved_media) = restored.resources.provider_refs.media_for(plugin_ytm, entry) else { return 228 }
+    let count = Fixture.call(session, resolved_media, mut out)
+    if count <= 0 || count.to_u64() > out.len() { return 229 }
+    if std.bytes.to_str(out[0..count.to_u64()])? != media { return 229 }
+
+    0
+}
+
+priv fn check_lyrics_fallback_and_optout_sqlite_v5(session: u64, mut out: [u8], persisted: bool) -> u8 needs { Fixture, std.sys.Fs } fails { vehicoule.BindConflict, vehicoule.UnsupportedStream, vehicoule.SourceConflict, vehicoule.QueueExhausted, bsqlite.Error, std.Malformed, std.json.Bad } {
+    let plugin_ytm = "org.vehicoule.ytm"
+    let primary_missing = vehicoule.Provider { id: 3 }
+    let lrclib = vehicoule.Provider { id: 1 }
+    let ytm = vehicoule.Provider { id: 2 }
+    let media = "BSTsnWoslP4"
+    let rec_a = vehicoule.Recording { id: 42 }
+    let rec_b = vehicoule.Recording { id: 43 }
+    let track_a: vehicoule.Item = .Track(rec_a)
+
+    let settings = vehicoule.DeviceSettings.new()
+    if !settings.set_region("FR") { return 230 }
+    let catalog = vehicoule.Catalog.for_host()
+    catalog.configure(primary_missing, vehicoule.ProviderAccess { lyrics: true }, settings.allows_provider(primary_missing, true))
+    catalog.configure(lrclib, vehicoule.ProviderAccess { lyrics: true }, settings.allows_provider(lrclib, true))
+    catalog.configure(ytm, vehicoule.ProviderAccess { music: true }, settings.allows_provider(ytm, true))
+
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider(plugin_ytm.clone(), ytm)?
+    refs.bind_media(plugin_ytm.clone(), media.clone(), 7)?
+    catalog.link_stream(track_a, ytm, 7)?
+
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(20))
+    let entry_a = model.enqueue(rec_a)?
+    let entry_b = model.enqueue(rec_b)?
+    let .Some(active_a) = model.play_music(entry_a) else { return 230 }
+
+    // Plan multi-provider lyrics chain [primary_missing, lrclib] on active load A.
+    let lc = app.LyricsCoordinator.new()
+    let .Some(plan1) = model.plan_lyrics(mut lc, catalog, [primary_missing, lrclib]) else { return 231 }
+    let .Fetch { request: req_a, provider: p1 } = model.authorize_lyrics(mut lc, catalog, plan1) else { return 231 }
+    if p1 != primary_missing || req_a.load != active_a.load { return 232 }
+
+    // Primary returns missing lyrics -> fallback chain advances to LRCLIB.
+    let missing_payload = "{\"instrumental\":false,\"plainLyrics\":null,\"syncedLyrics\":null}"
+    let .Fetch { request: req_fb, provider: p2 } = model.receive_provider_lyrics(mut lc, req_a, primary_missing, missing_payload)? else { return 233 }
+    if req_fb != req_a || p2 != lrclib { return 234 }
+    let .Fetch { request: req_lrclib, provider: p_auth } = model.authorize_lyrics(mut lc, catalog, .Fetch { request: req_fb, provider: p2 }) else { return 235 }
+    if p_auth != lrclib { return 236 }
+
+    // Fetch real timed lyrics from the signed LRCLIB guest and apply to load A.
+    let ln = Fixture.call(session, "lyrics", mut out)
+    if ln <= 0 || ln.to_u64() > out.len() { return 237 }
+    let lyric_text = std.bytes.to_str(out[0..ln.to_u64()])?
+    let .Applied { load: applied_load, .. } = model.receive_provider_lyrics(mut lc, req_lrclib, lrclib, lyric_text)? else { return 237 }
+    if applied_load != active_a.load { return 238 }
+    let .Some(tl_a) = model.lyrics() else { return 238 }
+    if tl_a.lines().len() < 2 { return 238 }
+
+    // Plan an in-flight lyrics request on load A, then switch to replacement load B.
+    let .Some(plan_stale) = model.plan_lyrics(mut lc, catalog, [lrclib]) else { return 239 }
+    let .Fetch { request: retired_req, provider: retired_prov } = model.authorize_lyrics(mut lc, catalog, plan_stale) else { return 240 }
+    if retired_req.load != active_a.load || retired_prov != lrclib { return 241 }
+
+    let .Some(active_b) = model.play_music(entry_b) else { return 242 }
+    if active_b.load == active_a.load || model.lyrics().is_some() { return 243 }
+
+    // Stale lyrics delivery for retired load A must be ignored.
+    let stale_before = model.receive_provider_lyrics(mut lc, retired_req, lrclib, lyric_text)?
+    if stale_before != .Ignored || model.lyrics().is_some() { return 244 }
+
+    // Apply replacement load B's own lyrics, then replay retired load A's delivery:
+    // stale delivery must remain ignored and never overwrite load B's lyrics state.
+    let .Some(plan_b) = model.plan_lyrics(mut lc, catalog, [lrclib]) else { return 245 }
+    let .Fetch { request: req_b, provider: pb } = model.authorize_lyrics(mut lc, catalog, plan_b) else { return 245 }
+    if pb != lrclib || req_b.load != active_b.load { return 245 }
+    let applied_b = model.receive_lyrics_text(mut lc, req_b, pb, "[00:01.00]Replacement load line\n")
+    let .Applied { load: load_b } = applied_b else { return 246 }
+    if load_b != active_b.load { return 246 }
+
+    let stale_after = model.receive_provider_lyrics(mut lc, retired_req, lrclib, lyric_text)?
+    if stale_after != .Ignored { return 247 }
+    let .Some(tl_b) = model.lyrics() else { return 247 }
+    if tl_b.lines().len() != 1 { return 247 }
+    let .Some(line_b) = tl_b.line_at(1000) else { return 247 }
+    if line_b.text != "Replacement load line" { return 247 }
+
+    // Opt out YTM via DeviceSettings and persist full SQLite v5 checkpoint.
+    settings.set_disabled(ytm, true)
+    if settings.allows_provider(ytm, true) || !settings.allows_provider(lrclib, true) { return 248 }
+    let resources = storage.Resources {
+        music: vehicoule.Music.new()
+        books: vehicoule.Books.new()
+        video: vehicoule.VideoCatalog.new()
+        streams: move catalog
+        settings: move settings
+        provider_refs: move refs
+    }
+    let db_path = "/provider_optout_v5.db"
+    storage.save(db_path, model.library_view(), model.sessions_view(), vehicoule.Metadata.new(), vehicoule.History.new(0), resources)?
+    verify_sqlite_v5_schema(db_path)?
+
+    // Cold-restart from SQLite v5: YTM opt-out stays blocked while LRCLIB stays operational.
+    let restored = storage.load(db_path, 21)?
+    if restored.resources.settings.allows_provider(ytm, true) { return 248 }
+    if !restored.resources.settings.allows_provider(lrclib, true) { return 248 }
+
+    restored.resources.streams.configure(ytm, vehicoule.ProviderAccess { music: true }, restored.resources.settings.allows_provider(ytm, true))
+    restored.resources.streams.configure(lrclib, vehicoule.ProviderAccess { lyrics: true }, restored.resources.settings.allows_provider(lrclib, true))
+    if restored.resources.streams.resolve(track_a).is_some() { return 249 }
+
+    // Deactivate YTM guest on the runtime; YTM refuses while LRCLIB keeps serving lyrics.
+    if Fixture.deactivate(session, plugin_ytm) != 0 { return 250 }
+    if Fixture.call(session, media, mut out) != -7 { return 250 }
+
+    let restored_model = app.Application.new(move restored.library, move restored.sessions)
+    let .Some(restored_entry) = restored_model.selected() else { return 251 }
+    let .Some(resumed) = restored_model.play_music(restored_entry) else { return 251 }
+    let rc = app.LyricsCoordinator.new()
+    let .Some(rplan) = restored_model.plan_lyrics(mut rc, restored.resources.streams, [lrclib]) else { return 251 }
+    let .Fetch { request: rreq, provider: rallowed } = restored_model.authorize_lyrics(mut rc, restored.resources.streams, rplan) else { return 251 }
+    if rallowed != lrclib { return 251 }
+
+    let rln = Fixture.call(session, "lyrics", mut out)
+    if rln <= 0 || rln.to_u64() > out.len() { return 252 }
+    let rlyric_text = std.bytes.to_str(out[0..rln.to_u64()])?
+    let .Applied { load: rload, .. } = restored_model.receive_provider_lyrics(mut rc, rreq, lrclib, rlyric_text)? else { return 252 }
+    if rload != resumed.load { return 252 }
+    let .Some(rtimeline) = restored_model.lyrics() else { return 252 }
+    if rtimeline.lines().len() < 2 { return 252 }
+
+    // Restore YTM guest on the shared runtime so session ends clean with both guests active.
+    let reactivated = if persisted {
+        Fixture.reactivate(session, plugin_ytm)
+    } else {
+        Fixture.activate(session, plugin_ytm)
+    }
+    if reactivated != 0 { return 253 }
+
+    0
+}
