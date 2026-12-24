@@ -60,6 +60,19 @@ Five release runs on Apple M5 produced a 3,866,624-byte database. Measurements i
 | Reopen and verify | 11.648 | 11.222–14.430 | 36,585,472 |
 | Load, edit favorite and rewrite | 47.160 | 45.444–52.195 | 62,537,728 |
 
+### Blood 0.0.21 dense v5 verification (macOS Apple Silicon)
+
+Five release runs per mode on 2026-12-24 on an Apple M5, macOS 27.3 arm64, 16 GiB RAM, Blood `0.0.21 (#6a1e4800, store vintage #84dcf744)`, Apple clang 21.0.0 (`BLOOD_CC=/usr/bin/clang`), Node `v24.22.3`. Measurements include process launch and `/usr/bin/time -l` wrapper overhead.
+
+| Fixture | Operation | Median wall ms | Wall range ms | Maximum RSS bytes | File bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Dense v5 (`VEHICOULE_DENSE=1`) | Save | 49.881 | 43.786–67.434 | 51,003,392 | 3,866,624 |
+| Dense v5 (`VEHICOULE_DENSE=1`) | Reopen and verify | 19.764 | 19.041–20.657 | 37,486,592 | 3,866,624 |
+| Dense v5 (`VEHICOULE_DENSE=1`) | Load, edit favorite and rewrite | 71.878 | 69.977–73.415 | 63,438,848 | 3,866,624 |
+| Standard v5 (default `measure.mjs`) | Save | 30.527 | 27.139–38.112 | 16,842,752 | 806,912 |
+| Standard v5 (default `measure.mjs`) | Reopen and verify | 11.663 | 8.140–12.471 | 12,861,440 | 806,912 |
+| Standard v5 (default `measure.mjs`) | Load, edit favorite and rewrite | 35.315 | 30.625–51.483 | 20,594,688 | 806,912 |
+
 ## Dense v5 catalogue on Android 14 emulator, arm64
 
 Build with `sh probes/storage/android.sh`, install `probes/storage/.blood/device/storage.apk` and launch `org.vehicoule.storagecheck` in fresh processes. On 2026-12-23, the release-compiled Blood 0.0.20 `cdylib` and debug-signed APK (`5,620,343` bytes, 16 KiB LOAD segment alignment verified) wrote the same `3,866,624`-byte v5 database on Android 14 arm64. Each launch runs a cross-launch persisted v5 check in app-private storage (Launch 1 saves `persisted-dense-v5.db` and checks schema v5; Launches 2 and 3 reopen, verify all 10,000 items and bidirectional provider bindings, mutate favorite 0, verify restored search binding and grant refusal, and reset for the next launch), followed by five timed fresh-DB save/reopen/mutate/verify cycles.

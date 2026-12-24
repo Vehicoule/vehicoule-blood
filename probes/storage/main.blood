@@ -85,6 +85,18 @@ priv fn run(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bs
         "garbage" | "truncated" | "zero_bytes" => check_refusal(path, mode)?
         "zero_version" | "future_payload" | "foreign" | "empty" | "music" | "books" | "video" | "streams" | "settings" | "provider_refs" | "refs_null" | "refs_future" | "refs_conflict" | "future" | "history" | "metadata" | "damaged" | "session" | "multiple" | "null" | "text" | "real" | "blob" => reject_invalid(path, mode)?
         "before" | "after" => interrupt_write(path, mode == "after")?
+        "wal_seed" => wal_seed(path)?
+        "wal_kill_uncommitted" => interrupt_wal_uncommitted(path)?
+        "wal_uncommitted_recover" => wal_uncommitted_recover(path)?
+        "wal_uncommitted_verify" => wal_uncommitted_verify(path)?
+        "wal_commit_two_kill" => interrupt_wal_commit_two(path)?
+        "wal_torn_recover" => wal_torn_recover(path)?
+        "wal_torn_verify" => wal_torn_verify(path)?
+        "staging_mutate" => staging_mutate(path)?
+        "staging_verify" => staging_verify(path)?
+        "rich_save" => rich_save(path)?
+        "rich_restore_mutate" => rich_restore_mutate(path)?
+        "rich_verify_mutated" => rich_verify_mutated(path)?
         _ => fail bsqlite.Error.Corrupt
     }
 }

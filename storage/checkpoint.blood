@@ -108,8 +108,9 @@ pub fn load(path: str, session: u64) -> Restored needs { std.sys.Fs } fails { bs
     if !exists { fail bsqlite.Error.NotFound }
     let db = bsqlite.Database.open(path) catch { e => fail file_error(e) }
     defer bsqlite.Database.close(move db)
-    require_checkpoint(mut db)?
-    decode(db.query(READ)?, session)?
+    require_checkpoint(mut db) catch { e => fail file_error(e) }
+    let rows = db.query(READ) catch { e => fail file_error(e) }
+    decode(rows, session)?
 }
 
 /// Validate both versions before replacing a checkpoint in one transaction.
@@ -145,5 +146,5 @@ pub fn save(path: str, library: vehicoule.Library, sessions: vehicoule.Sessions,
         }
         let changed = tx.exec_params("INSERT INTO vehicoule_state (id, version, library, sessions, metadata, history, music, books, video, streams, settings, provider_refs) VALUES(1,5,?,?,?,?,?,?,?,?,?,?)", values.view_of())?
         if changed != 1 { fail bsqlite.Error.Corrupt }
-    })?
+    }) catch { e => fail file_error(e) }
 }
