@@ -66,6 +66,19 @@ const Set<String> _downloadCancelledTransition = <String>{'cancelled'};
 const Set<String> _downloadRevokedTransition = <String>{'revoked'};
 const Set<String> _downloadPublishedTransition = <String>{'published'};
 const Set<String> _downloadPumpTransitions = <String>{'published', 'failed'};
+const Set<String> _localFileBeginValueKeys = <String>{
+  'file_id',
+  'verification',
+};
+const Set<String> _localFileLinkedValueKeys = <String>{'file_id', 'linked'};
+const Set<String> _localFileIdValueKeys = <String>{'file_id'};
+const Set<String> _localFileListValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _localFileRowKeys = <String>{'file_id', 'item'};
 
 /// Base class for every failure reported by [BridgeClient].
 class BridgeException implements Exception {
@@ -1162,6 +1175,131 @@ class DownloadRestoreResult {
   @override
   String toString() =>
       'DownloadRestoreResult($job, source:$sourceId, $phase)';
+}
+
+/// A local file verification ticket minted by `local_file.begin` and
+/// consumed by `local_file.verified` (app/wire_local_files.blood). The
+/// ticket is single-use and bound to the fresh session scope and file
+/// identity (D34/D49); a retired, replayed or foreign ticket refuses
+/// `stale_verification`.
+class LocalFileVerification {
+  LocalFileVerification(this.session, this.serial) {
+    _validateU64(session, 'session');
+    _validateU64(serial, 'serial');
+  }
+
+  /// Canonical unsigned 64-bit decimal session scope of the ticket.
+  final String session;
+
+  /// Canonical unsigned 64-bit decimal ticket serial.
+  final String serial;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LocalFileVerification &&
+      session == other.session &&
+      serial == other.serial;
+
+  @override
+  int get hashCode => Object.hash(session, serial);
+
+  @override
+  String toString() => '$session:$serial';
+}
+
+/// Outcome of a `local_file.begin` request.
+class LocalFileBeginResult {
+  LocalFileBeginResult({required this.fileId, required this.verification}) {
+    _validateU64(fileId, 'fileId');
+  }
+
+  /// Canonical unsigned 64-bit decimal host-minted file identity.
+  final String fileId;
+
+  /// The fresh single-use verification ticket; pass it to
+  /// [BridgeClient.verifyLocalFile].
+  final LocalFileVerification verification;
+
+  @override
+  String toString() =>
+      'LocalFileBeginResult($fileId, verification:$verification)';
+}
+
+/// Outcome of a `local_file.verified` or `local_file.restore` request.
+class LocalFileLinkResult {
+  LocalFileLinkResult({required this.fileId, required this.linked}) {
+    _validateU64(fileId, 'fileId');
+  }
+
+  /// Canonical unsigned 64-bit decimal host-minted file identity.
+  final String fileId;
+
+  /// Whether the file source is linked to its item; always true on an
+  /// applied reply.
+  final bool linked;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LocalFileLinkResult &&
+      fileId == other.fileId &&
+      linked == other.linked;
+
+  @override
+  int get hashCode => Object.hash(fileId, linked);
+
+  @override
+  String toString() => 'LocalFileLinkResult($fileId, linked:$linked)';
+}
+
+/// One linked local file row returned by `local_file.list`.
+class LocalFileRow {
+  LocalFileRow({required this.fileId, required this.item}) {
+    _validateU64(fileId, 'fileId');
+  }
+
+  /// Canonical unsigned 64-bit decimal host-minted file identity.
+  final String fileId;
+
+  /// The linked track (local files are track-only).
+  final ItemRef item;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LocalFileRow &&
+      fileId == other.fileId &&
+      item.kind == other.item.kind &&
+      item.id == other.item.id;
+
+  @override
+  int get hashCode => Object.hash(fileId, item.kind, item.id);
+
+  @override
+  String toString() => 'LocalFileRow($fileId, $item)';
+}
+
+/// Outcome of a `local_file.list` request.
+class LocalFileListResult {
+  LocalFileListResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<LocalFileRow> rows,
+  }) : rows = List<LocalFileRow>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+  }
+
+  /// Stable local file revision for continuation fencing.
+  final String revision;
+
+  /// Total linked file count as a canonical unsigned 64-bit string.
+  final String total;
+
+  /// Whether additional rows follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in ascending file ID order.
+  final List<LocalFileRow> rows;
 }
 
 /// One host event decoded from a response line.
@@ -3079,6 +3217,202 @@ class BridgeClient {
       withClient: true,
       check: (reply, events) {
         result = _checkedDownloadRestoreResult(reply, events, job, sourceId, item);
+      },
+    );
+    return result!;
+  }
+
+  /// Begins a local file verification through API v1 `local_file.begin` for
+  /// the host-minted [fileId] and [item] (track-only; other kinds refuse
+  /// `invalid_item`). The reply mints a fresh single-use verification ticket
+  /// bound to the session scope and file identity (D34/D49); pass it to
+  /// [verifyLocalFile]. A repeat begin on the same file retires the previous
+  /// ticket. Requires a prior [attach]; an exhausted serial space refuses
+  /// `verification_exhausted` ([BridgeRefusedException]). Emits no wire
+  /// event.
+  Future<LocalFileBeginResult> beginLocalFile(
+    String fileId,
+    ItemRef item,
+  ) async {
+    _validateU64(fileId, 'fileId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    LocalFileBeginResult? result;
+    await _send(
+      'local_file.begin',
+      <String, Object?>{
+        'file_id': fileId,
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileBeginResult(reply, events, fileId);
+      },
+    );
+    return result!;
+  }
+
+  /// Verifies a pending local file through API v1 `local_file.verified`,
+  /// consuming the single-use [verification] ticket minted by
+  /// [beginLocalFile] and linking `Source.File(fileId)` to the begun item
+  /// (D31/D49). Requires a prior [attach]; a retired, replayed, foreign or
+  /// mismatched ticket refuses `stale_verification`, and a file source
+  /// already linked to a different item refuses `source_conflict` while
+  /// preserving the current owner ([BridgeRefusedException]). Emits no wire
+  /// event.
+  Future<LocalFileLinkResult> verifyLocalFile(
+    String fileId,
+    LocalFileVerification verification,
+  ) async {
+    _validateU64(fileId, 'fileId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    LocalFileLinkResult? result;
+    await _send(
+      'local_file.verified',
+      <String, Object?>{
+        'file_id': fileId,
+        'verification': <String, Object?>{
+          'session': verification.session,
+          'serial': verification.serial,
+        },
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileLinkResult(
+          reply,
+          events,
+          fileId,
+          'local_file.verified',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Revokes the local file [fileId] through API v1 `local_file.revoke`,
+  /// unlinking `Source.File(fileId)` and dropping any pending verification.
+  /// An unknown file ID is an idempotent noop that still replies the file
+  /// identity. Requires a prior [attach]. Emits no wire event. Returns the
+  /// host-confirmed canonical file identity.
+  Future<String> revokeLocalFile(String fileId) async {
+    _validateU64(fileId, 'fileId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    String? result;
+    await _send(
+      'local_file.revoke',
+      <String, Object?>{'file_id': fileId},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileIdResult(
+          reply,
+          events,
+          fileId,
+          'local_file.revoke',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Removes the local file [fileId] through API v1 `local_file.remove`, the
+  /// core alias of [revokeLocalFile]. Requires a prior [attach]. Emits no
+  /// wire event. Returns the host-confirmed canonical file identity.
+  Future<String> removeLocalFile(String fileId) async {
+    _validateU64(fileId, 'fileId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    String? result;
+    await _send(
+      'local_file.remove',
+      <String, Object?>{'file_id': fileId},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileIdResult(
+          reply,
+          events,
+          fileId,
+          'local_file.remove',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Re-registers a host-re-verified published copy through API v1
+  /// `local_file.restore` after a cold restart (D59), linking
+  /// `Source.File(fileId)` to [item] in one op (track-only; other kinds
+  /// refuse `invalid_item`). Idempotent when the file is already linked to
+  /// the same item. Requires a prior [attach]; a file source owned by a
+  /// different item refuses `source_conflict`
+  /// ([BridgeRefusedException]). Emits no wire event.
+  Future<LocalFileLinkResult> restoreLocalFile(
+    String fileId,
+    ItemRef item,
+  ) async {
+    _validateU64(fileId, 'fileId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    LocalFileLinkResult? result;
+    await _send(
+      'local_file.restore',
+      <String, Object?>{
+        'file_id': fileId,
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileLinkResult(
+          reply,
+          events,
+          fileId,
+          'local_file.restore',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Reads one bounded page of linked local files through API v1
+  /// `local_file.list`, rows sorted ascending by file ID. Requires a prior
+  /// [attach]. When [revision] is supplied and no longer matches the local
+  /// file revision, the host refuses `stale_revision`
+  /// ([BridgeRefusedException]). Read-only: the reply carries no change and
+  /// no events.
+  Future<LocalFileListResult> listLocalFiles({
+    required String start,
+    required String limit,
+    String? revision,
+  }) async {
+    _validateU64(start, 'start');
+    _validateU64(limit, 'limit');
+    if (revision != null) _validateU64(revision, 'revision');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    LocalFileListResult? result;
+    await _send(
+      'local_file.list',
+      <String, Object?>{
+        'start': start,
+        'limit': limit,
+        if (revision != null) 'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedLocalFileListResult(reply, events, revision);
       },
     );
     return result!;
@@ -5371,6 +5705,192 @@ class BridgeClient {
       sourceId: replySourceId,
       phase: DownloadPhase.published,
     );
+  }
+
+  /// Validates a `local_file.begin` reply. The value must carry exactly
+  /// `{file_id, verification:{session, serial}}` for the requested file with
+  /// a well-formed ticket; local_file.* ops never emit events.
+  LocalFileBeginResult _checkedLocalFileBeginResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String fileId,
+  ) {
+    const op = 'local_file.begin';
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _localFileBeginValueKeys,
+      _localFileBeginValueKeys,
+      '$op value',
+    );
+    final replyFileId = map['file_id'];
+    if (replyFileId is! String || replyFileId != fileId) {
+      throw BridgeProtocolException(
+        '$op file_id $replyFileId does not match $fileId',
+      );
+    }
+    final verification = _parseLocalFileVerification(
+      map['verification'],
+      '$op value.verification',
+    );
+    return LocalFileBeginResult(
+      fileId: replyFileId,
+      verification: verification,
+    );
+  }
+
+  /// Validates a `local_file.verified`/`local_file.restore` reply. The value
+  /// must carry exactly `{file_id, linked}` for the requested file with
+  /// linked the literal boolean true; these ops never emit events.
+  LocalFileLinkResult _checkedLocalFileLinkResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String fileId,
+    String op,
+  ) {
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _localFileLinkedValueKeys,
+      _localFileLinkedValueKeys,
+      '$op value',
+    );
+    final replyFileId = map['file_id'];
+    if (replyFileId is! String || replyFileId != fileId) {
+      throw BridgeProtocolException(
+        '$op file_id $replyFileId does not match $fileId',
+      );
+    }
+    final linked = map['linked'];
+    if (linked is! bool || !linked) {
+      throw BridgeProtocolException('$op linked is not the literal true');
+    }
+    return LocalFileLinkResult(fileId: replyFileId, linked: linked);
+  }
+
+  /// Validates a `local_file.revoke`/`local_file.remove` reply. The value
+  /// must carry exactly `{file_id}` for the requested file; these ops never
+  /// emit events. Returns the confirmed file identity.
+  String _checkedLocalFileIdResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String fileId,
+    String op,
+  ) {
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _localFileIdValueKeys,
+      _localFileIdValueKeys,
+      '$op value',
+    );
+    final replyFileId = map['file_id'];
+    if (replyFileId is! String || replyFileId != fileId) {
+      throw BridgeProtocolException(
+        '$op file_id $replyFileId does not match $fileId',
+      );
+    }
+    return replyFileId;
+  }
+
+  /// Validates a `local_file.list` reply. The value must carry exactly
+  /// `{revision, total, has_more, rows}` with well-formed track-only rows in
+  /// ascending file ID order; when [expectedRevision] was supplied the
+  /// returned revision must match it. local_file.list never emits events.
+  LocalFileListResult _checkedLocalFileListResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String? expectedRevision,
+  ) {
+    const op = 'local_file.list';
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _localFileListValueKeys,
+      _localFileListValueKeys,
+      '$op value',
+    );
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String ||
+        total is! String ||
+        hasMore is! bool ||
+        rawRows is! List) {
+      throw BridgeProtocolException('$op value has bad fields');
+    }
+    if (expectedRevision != null && revision != expectedRevision) {
+      throw BridgeProtocolException(
+        '$op revision $revision does not match $expectedRevision',
+      );
+    }
+    final rows = <LocalFileRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException('$op.rows[$i] is not an object');
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final rowPath = '$op.rows[$i]';
+      _expectValueKeys(rowMap, _localFileRowKeys, _localFileRowKeys, rowPath);
+      final fileId = rowMap['file_id'];
+      if (fileId is! String) {
+        throw BridgeProtocolException('$rowPath has bad fields');
+      }
+      final item = _parseItem(rowMap['item'], '$rowPath.item');
+      if (item.kind != 'track') {
+        throw BridgeProtocolException('$rowPath item $item is not a track');
+      }
+      rows.add(LocalFileRow(fileId: fileId, item: item));
+    }
+    return LocalFileListResult(
+      revision: revision,
+      total: total,
+      hasMore: hasMore,
+      rows: rows,
+    );
+  }
+
+  LocalFileVerification _parseLocalFileVerification(Object? value, String path) {
+    if (value is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    final session = map['session'];
+    final serial = map['serial'];
+    if (session is! String || serial is! String) {
+      throw BridgeProtocolException('$path fields are not strings');
+    }
+    return LocalFileVerification(session, serial);
   }
 
   LoadRef _parseLoad(Object? value, String path) {

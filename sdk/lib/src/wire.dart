@@ -336,6 +336,20 @@ const Set<String> _downloadErrors = <String>{
   'transfer',
   'unsupported',
 };
+const Set<String> _localFileVerificationKeys = <String>{'session', 'serial'};
+const Set<String> _localFileBeginValueKeys = <String>{
+  'file_id',
+  'verification',
+};
+const Set<String> _localFileLinkedValueKeys = <String>{'file_id', 'linked'};
+const Set<String> _localFileIdValueKeys = <String>{'file_id'};
+const Set<String> _localFileListValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _localFileRowKeys = <String>{'file_id', 'item'};
 
 /// Decodes one v1 host response, retaining canonical u64 wire strings.
 ///
@@ -597,6 +611,12 @@ void _value(Object? value, String path) {
     _downloadValue(object, path);
     return;
   }
+  if (object.containsKey('file_id')) {
+    // Every local_file.* result value except local_file.list carries a
+    // top-level file_id key; no pre-existing value shape does.
+    _localFileValue(object, path);
+    return;
+  }
   if (object.containsKey('lyrics_status')) {
     _lyricsProjectValue(object, path);
   } else if (object.containsKey('entries')) {
@@ -631,10 +651,11 @@ void _value(Object? value, String path) {
 /// Dispatches a revisioned page value whose top-level keys are exactly
 /// `{revision, total, has_more, rows}` to the validator matching its row
 /// shape: `download.list` rows carry `job`/`source_id`/`item`/`phase`/
-/// `bytes`, `library.saved_page` rows carry `item`/`favorite`,
+/// `bytes`, `local_file.list` rows carry `file_id`/`item`,
+/// `library.saved_page` rows carry `item`/`favorite`,
 /// `playlist.directory_page` rows carry `id`/`name`/`revision`/`count`, and
 /// `bookmark.page` rows carry `id`/`name`/`edition`/`kind`. An empty rows
-/// array satisfies all four shapes and is validated as a saved page.
+/// array satisfies all five shapes and is validated as a saved page.
 void _revisionedRowsValue(Map<String, Object?> value, String path) {
   final rows = value['rows'];
   if (rows is List && rows.isNotEmpty) {
@@ -642,6 +663,10 @@ void _revisionedRowsValue(Map<String, Object?> value, String path) {
     if (first is Map) {
       if (first.containsKey('job')) {
         _downloadListValue(value, path);
+        return;
+      }
+      if (first.containsKey('file_id')) {
+        _localFileListValue(value, path);
         return;
       }
       if (first.containsKey('item')) {
@@ -1006,6 +1031,87 @@ void _downloadListValue(Map<String, Object?> value, String path) {
     if (row.containsKey('error')) {
       _downloadError(row['error'], '$rowPath.error');
     }
+  }
+}
+
+/// Validates a local file verification ticket `{session, serial}`, both
+/// canonical unsigned 64-bit decimal strings, mirroring the ticket carried
+/// by local_file.begin replies and local_file.verified commands in
+/// app/wire_local_files.blood.
+void _localFileVerification(Object? value, String path) {
+  final verification = _object(value, path);
+  _keys(
+    verification,
+    _localFileVerificationKeys,
+    _localFileVerificationKeys,
+    path,
+  );
+  _u64(verification['session'], '$path.session');
+  _u64(verification['serial'], '$path.serial');
+}
+
+/// Validates an item inside a local_file value or list row. Local files are
+/// track-only in this milestone, so any other kind is refused, mirroring the
+/// invalid_item refusal in app/wire_local_files.blood.
+void _localFileItem(Object? value, String path) {
+  final item = _object(value, path);
+  _keys(item, _itemKeys, _itemKeys, path);
+  final kind = _string(item, 'kind', path);
+  if (kind != 'track') {
+    _invalid('$path.kind must be "track" for a local file');
+  }
+  _u64(item['id'], '$path.id');
+}
+
+/// Validates one local_file.* reply value carrying a top-level `file_id`
+/// key. The shapes are distinguished by their key sets, mirroring the
+/// encoders in app/wire_local_files.blood: local_file.begin carries
+/// `{file_id, verification:{session, serial}}`, local_file.verified and
+/// local_file.restore carry `{file_id, linked}` with linked the literal
+/// boolean true, and local_file.revoke/remove carry `{file_id}` alone.
+void _localFileValue(Map<String, Object?> value, String path) {
+  if (value.containsKey('verification')) {
+    _keys(value, _localFileBeginValueKeys, _localFileBeginValueKeys, path);
+    _u64(value['file_id'], '$path.file_id');
+    _localFileVerification(value['verification'], '$path.verification');
+    return;
+  }
+  if (value.containsKey('linked')) {
+    _keys(value, _localFileLinkedValueKeys, _localFileLinkedValueKeys, path);
+    _u64(value['file_id'], '$path.file_id');
+    if (value['linked'] != true) {
+      _invalid('$path.linked must be the literal boolean true');
+    }
+    return;
+  }
+  _keys(value, _localFileIdValueKeys, _localFileIdValueKeys, path);
+  _u64(value['file_id'], '$path.file_id');
+}
+
+/// Validates a `local_file.list` reply value: the stable local file
+/// revision, total, continuation flag and bounded rows sorted ascending by
+/// file ID. Rows carry track-only items, mirroring the encoder in
+/// app/wire_local_files.blood.
+void _localFileListValue(Map<String, Object?> value, String path) {
+  _keys(value, _localFileListValueKeys, _localFileListValueKeys, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  BigInt? previous;
+  for (var i = 0; i < rows.length; i++) {
+    final rowPath = '$path.rows[$i]';
+    final row = _object(rows[i], rowPath);
+    _keys(row, _localFileRowKeys, _localFileRowKeys, rowPath);
+    final fileId = _u64(row['file_id'], '$rowPath.file_id');
+    if (previous != null && fileId <= previous) {
+      _invalid('$rowPath.file_id is not sorted ascending');
+    }
+    previous = fileId;
+    _localFileItem(row['item'], '$rowPath.item');
   }
 }
 

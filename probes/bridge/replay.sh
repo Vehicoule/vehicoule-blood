@@ -8,4 +8,5 @@ trap 'rm -rf "$out"' EXIT
 "${DART:-dart}" client_test.dart
 "${DART:-dart}" lyrics_project_test.dart
 "${DART:-dart}" downloads_test.dart
+"${DART:-dart}" local_files_test.dart
 "${DART:-dart}" replay.dart "$out/compat"
