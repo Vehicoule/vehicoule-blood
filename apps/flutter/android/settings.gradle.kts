@@ -23,11 +23,4 @@ plugins {
     id("com.android.library") version "9.3.1" apply false
 }
 
-dependencyResolutionManagement {
-    versionCatalogs {
-        create("libs") { from(files("../../android/gradle/libs.versions.toml")) }
-    }
-}
-
-include(":app", ":playback")
-project(":playback").projectDir = file("../../android/playback")
+include(":app")

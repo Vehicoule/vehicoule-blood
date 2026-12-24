@@ -24,7 +24,6 @@ dart format --output=none --set-exit-if-changed lib test pigeons
 flutter analyze --no-pub
 flutter test --no-pub
 python3 test/localization_audit_test.py
-python3 test/android_session_test.py
 python3 -m unittest discover -s test/bench -p '*_test.py'
 ```
 
@@ -55,14 +54,16 @@ JVM unit tests from `apps/flutter/android`:
 ./gradlew -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon
 ```
 
-After changing the playback schema, regenerate both Pigeon bindings from `apps/flutter`:
+After changing the playback schema, regenerate the Dart Pigeon models from `apps/flutter`
+(the Blood host uses direct method/event channels; no Kotlin Pigeon binding is generated):
 
 ```sh
 flutter pub run pigeon --input pigeons/playback.dart
 dart format lib/playback.g.dart
-sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
 ```
 
 Local files, local folder imports, provider downloads and word-level lyrics are wired through the
 Blood host (`lib/blood/blood_host.dart`). Platform pickers, audio and file channels stay in the
-macOS/Android native targets and never expose paths, URIs, URLs or bookmarks to Dart.
+macOS/Android native targets and never expose paths, URIs, URLs or bookmarks to Dart. Android is
+Blood-only: the legacy Pigeon playback bridges and `org.vehicoule` Kotlin host module live only in
+the `vehicoule` reference repository; Pigeon generates the Dart UI model bindings only.

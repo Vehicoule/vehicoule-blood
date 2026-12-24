@@ -1,12 +1,6 @@
 import 'package:pigeon/pigeon.dart';
 
-@ConfigurePigeon(
-  PigeonOptions(
-    dartOut: 'lib/playback.g.dart',
-    kotlinOut: 'android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt',
-    kotlinOptions: KotlinOptions(package: 'org.vehicoule.flutter'),
-  ),
-)
+@ConfigurePigeon(PigeonOptions(dartOut: 'lib/playback.g.dart'))
 enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }

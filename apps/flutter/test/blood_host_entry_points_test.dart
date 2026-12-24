@@ -70,15 +70,9 @@ void main() {
       reason: 'cleanApp must not depend on _providerLiveMode anywhere in main.dart.',
     );
 
-    // Scope to the BloodHostApp wiring inside main().
-    final hostBlockStart = source.indexOf('if (useBloodHost) {');
-    expect(hostBlockStart, isNot(-1), reason: 'main() must gate the Blood host on useBloodHost.');
-    final appStart = source.indexOf('BloodHostApp(', hostBlockStart);
-    expect(
-      appStart,
-      isNot(-1),
-      reason: 'main() must construct BloodHostApp when useBloodHost is set.',
-    );
+    // main() is Blood-only: it always constructs BloodHostApp.
+    final appStart = source.indexOf('BloodHostApp(');
+    expect(appStart, isNot(-1), reason: 'main() must construct BloodHostApp.');
     final appArgs = extractParenthesized(source, appStart + 'BloodHostApp'.length);
 
     // Both platform entry points must still be wired.

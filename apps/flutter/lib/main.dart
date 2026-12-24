@@ -32,7 +32,6 @@ import 'shell/expanded_shell.dart';
 import 'strings.dart';
 import 'theme.dart';
 
-const _hostMode = String.fromEnvironment('VEHICOULE_HOST');
 const _providerLiveMode = bool.fromEnvironment('VEHICOULE_PROVIDER_LIVE');
 
 Future<void> main() async {
@@ -45,64 +44,26 @@ Future<void> main() async {
   final android = defaultTargetPlatform == .android;
   if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
 
-  // The consolidated client is Blood-first on every platform; `pigeon` is an
-  // explicit escape hatch for the legacy reference path.
-  final useBloodHost = _hostMode != 'pigeon';
-  if (useBloodHost) {
-    runApp(
-      BloodHostApp(
-        openHostAsync: android
-            ? () async {
-                final supportDir = await BloodAudioBridge.resolveAndroidSupportDirectory();
-                if (supportDir == null || supportDir.isEmpty) {
-                  throw const BloodHostUnavailableException(
-                    'Android application storage is unavailable.',
-                  );
-                }
-                return BloodCoreHost.openNative(
-                  supportDirectory: supportDir,
-                  providerLiveMode: _providerLiveMode,
-                  cleanApp: true,
+  runApp(
+    BloodHostApp(
+      openHostAsync: android
+          ? () async {
+              final supportDir = await BloodAudioBridge.resolveAndroidSupportDirectory();
+              if (supportDir == null || supportDir.isEmpty) {
+                throw const BloodHostUnavailableException(
+                  'Android application storage is unavailable.',
                 );
               }
-            : null,
-        openHost: android
-            ? null
-            : () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode, cleanApp: true),
-      ),
-    );
-    return;
-  }
-
-  final api = PlaybackApi();
-  AppSettings? initialSettings;
-  if (android) {
-    try {
-      final result = await api.appSettings().timeout(const Duration(milliseconds: 250));
-      if (result?.problem == null) initialSettings = result?.settings;
-    } catch (_) {
-      // Fall back to VehicouleApp's background load + retry path.
-    }
-  }
-  runApp(
-    VehicouleApp(
-      initialSettings: initialSettings,
-      settingsRead: android ? api.appSettings : null,
-      settingsWrite: android ? api.updateAppSettings : null,
-      pluginApi: android ? PluginApi() : null,
-      artworkApi: android ? ArtworkApi() : null,
-      searchApi: android ? SearchApi() : null,
-      home: android
-          ? PlaybackShell(
-              events: playbackEvents(),
-              send: api.send,
-              sendQueue: api.sendQueue,
-              readQueue: api.queueSnapshot,
-              readLyrics: api.fetchLyrics,
-              playbackApi: api,
-              catalogApi: CatalogApi(),
-            )
-          : const Scaffold(body: Center(child: Text('Vehicoule'))),
+              return BloodCoreHost.openNative(
+                supportDirectory: supportDir,
+                providerLiveMode: _providerLiveMode,
+                cleanApp: true,
+              );
+            }
+          : null,
+      openHost: android
+          ? null
+          : () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode, cleanApp: true),
     ),
   );
 }

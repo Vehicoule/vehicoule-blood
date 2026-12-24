@@ -20,7 +20,7 @@ ENTRY = "lib/" + LIBRARY.as_posix()
 NDK = "30.0.16248370"
 LOCKS = (
     "Cargo.lock", "flake.lock", "apps/flutter/pubspec.lock",
-    "apps/android/gradle/libs.versions.toml",
+    "apps/flutter/android/gradle/libs.versions.toml",
     "apps/flutter/android/gradle/wrapper/gradle-wrapper.properties",
 )
 VARIANTS = ("compose-debug", "flutter-debug", "flutter-profile", "flutter-release")

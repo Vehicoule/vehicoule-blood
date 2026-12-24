@@ -120,7 +120,7 @@ def stage(root, *, source, run=subprocess.run, offline=False):
     native = evidence.check_prebuilt(jni, source)
     app = root / "flutter"
     skip = shutil.ignore_patterns("build", ".gradle", ".dart_tool", ".kotlin")
-    for folder in ("lib", "fonts", "android", "../android/playback", "../android/gradle"):
+    for folder in ("lib", "fonts", "android"):
         shutil.copytree(APP / folder, app / folder, ignore=skip)
     for name in ("pubspec.yaml", "pubspec.lock"):
         shutil.copy2(APP / name, app / name)

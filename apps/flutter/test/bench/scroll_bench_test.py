@@ -670,9 +670,8 @@ class CliAndTemplateTests(unittest.TestCase):
                 "apps/flutter/lib",
                 "apps/flutter/fonts",
                 "apps/flutter/android/app/src/main",
+                "apps/flutter/android/gradle",
                 "apps/flutter/build/app/rust/jniLibs/arm64-v8a",
-                "apps/android/playback",
-                "apps/android/gradle",
             ):
                 (fake_repo / rel).mkdir(parents=True)
             (fake_app / "pubspec.yaml").write_text(

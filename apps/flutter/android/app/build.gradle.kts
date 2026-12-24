@@ -91,7 +91,6 @@ android {
     defaultConfig {
         applicationId = "org.vehicoule.flutter"
         manifestPlaceholders["appLabel"] = if (appIdSuffix != null) "Vehicoule Blood" else "Vehicoule"
-        manifestPlaceholders["vehicouleBloodMode"] = "true"
         if (appIdSuffix != null) {
             applicationIdSuffix = appIdSuffix
         }
@@ -135,8 +134,8 @@ android {
 dependencies {
     testImplementation(libs.junit)
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${libs.kotlinx.coroutines.android.get().version}")
-    implementation(project(":playback"))
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.datasource)
     implementation(libs.kotlinx.coroutines.android)
