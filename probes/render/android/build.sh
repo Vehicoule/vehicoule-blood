@@ -52,7 +52,7 @@ esac
 SO="$OUT/lib/arm64-v8a/libprobe.so"
 export OUT NDK_CC
 mkdir -p "$OUT/include/android/host" "$OUT/host" "$OUT/lib/arm64-v8a"
-for header in ui_clips.h ui_host_abi.h ui_host_abi_gen.h mac; do
+for header in ui_clips.h ui_icons.h ui_host_abi.h ui_host_abi_gen.h mac; do
     rm -f "$OUT/include/$header"
     ln -s "$UI_PKG/$header" "$OUT/include/$header"
 done

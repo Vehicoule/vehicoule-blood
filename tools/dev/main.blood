@@ -1,13 +1,13 @@
 namespace dev
 
-priv const TARGETS: [str; 7] = ["dev", "core", "app", "web", "wasm", "render", "storage"]
+priv const TARGETS: [str; 11] = ["dev", "core", "app", "web", "wasm", "render", "storage", "bridge", "compat", "media", "providers"]
 
 priv const USAGE: str = """
 Usage: ./dev <command> [target] [--json] [--verbose]
   doctor                            Check Blood, Node and Wasm tools
   setup                             Verify tools and fetch locked dependencies
-  check [dev|core|app|web|wasm|render|storage]  Check types and lint project sources
-  test  [dev|core|app|web|wasm|render|storage]  Run tests (select render for Metal on macOS)
+  check [dev|core|app|web|wasm|render|storage|bridge|compat|media|providers]  Check types and lint project sources
+  test  [dev|core|app|web|wasm|render|storage|bridge|compat|media|providers]  Run tests (select render for Metal on macOS)
   library [graphite-fr|graphite-en|zinc-fr|zinc-en]  Open the macOS Library window
   stats                             Count nonblank tracked source lines
   bench                             Run core and application benchmarks
@@ -144,6 +144,11 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
                 steps.push(step("storage.lint", "../..", "blood", ["lint", "storage", "probes/storage"]))
                 continue
             }
+            if target == "bridge" || target == "compat" || target == "media" || target == "providers" {
+                steps.push(step("$target.check", "../..", "blood", ["check", "probes/$target"]))
+                steps.push(step("$target.lint", "../..", "blood", ["lint", "probes/$target"]))
+                continue
+            }
             steps.push(step("$target.check", cwd, "blood", ["check"]))
             let files: Vec<str> = match target {
                 "web" => ["lint", "frame.blood"]
@@ -153,7 +158,20 @@ priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
             steps.push(step("$target.lint", cwd, "blood", move files))
         } else {
             if target == "storage" {
+                steps.push(step("storage.native", "../..", "blood", ["test", "probes/storage"]))
                 steps.push(step("storage.restart", cwd, "node", ["roundtrip.mjs"]))
+                continue
+            }
+            if target == "bridge" || target == "media" {
+                steps.push(step("$target.native", "../..", "blood", ["test", "probes/$target"]))
+                continue
+            }
+            if target == "compat" {
+                steps.push(step("compat.native", "../..", "blood", ["test", "probes/compat/main.blood", "app/wire_command_tests.blood", "app/wire_reply_tests.blood", "app/wire_session_tests.blood"]))
+                continue
+            }
+            if target == "providers" {
+                steps.push(step("providers.native", "../..", "blood", ["test", "probes/providers/main.blood", "probes/providers/journey.blood", "core/provider_refs_tests.blood", "core/provider_refs_snapshot_tests.blood", "app/provider_access_tests.blood", "app/provider_failures_tests.blood", "app/provider_lyrics_tests.blood", "app/provider_search_tests.blood"]))
                 continue
             }
             if target != "wasm" {

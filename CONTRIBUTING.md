@@ -9,12 +9,20 @@ Follow the [development setup](README.md#development). Automated tests run witho
 | Library, sources and sessions | [Scenarios](docs/archive/PLAN.md#m1-scenarios) | `./dev test core` |
 | Application actions | [Application](app/) | `./dev test app` |
 | Checkpoint and restart | [Storage](probes/storage/) | `./dev test storage` |
+| Blood bridge payloads and durable state | [Bridge probe](probes/bridge/) | `./dev test bridge` |
+| API v1 compatibility runner and wire boundary | [Compat probe](probes/compat/) and [wire tests](app/wire_session_tests.blood) | `./dev test compat` |
+| Offline media state and recovery | [Media probe](probes/media/) | `./dev test media` |
+| Provider domain and Blood probe sources | [Provider probe](probes/providers/) and [provider tests](app/provider_search_tests.blood) | `./dev test providers` |
 | CLI arguments and diagnostics | [Command runner](tools/dev/main.blood) | `./dev test dev` |
 | Dart interoperability on macOS | [Bridge trials](docs/migration/flutter-bridge.md) | `sh probes/bridge/check.sh`, `sh probes/bridge/async.sh` |
 | Native rendering and input | [macOS and Android](probes/render/README.md) | `./dev test render` |
 | H.264 and subtitles | [Nine-frame fixture](probes/render/README.md#h264-fixture) | `./dev test video`, `./dev build android-video` |
 | Web interaction | [Playback button](probes/web/frame.blood) | `./dev test web` |
 | Wasm plugin imports | [Guest](probes/wasm/lib.blood) and [host assertions](probes/wasm/check.mjs) | `./dev test wasm` |
+
+The bridge, compat, media, storage and providers targets pass explicit Blood paths so they do not widen to an unqualified workspace test run. Bridge, media and storage run their native probe tests; storage also retains its process-restart scenario. Compat includes `probes/compat/main.blood` with the existing wire command, reply and session suites because the runner has no standalone Blood tests. Providers includes the Blood probe and journey sources with the offline provider refs, access, failure, lyrics and search suites; the signed-guest host has no standalone workspace Blood tests.
+
+These focused targets use synthetic fixtures and temporary storage only. They do not use the network, a provider account, a device, real media playback or a new platform dependency. Dart/Flutter bridge scripts and signed provider replay remain separate explicit checks with their existing pinned dependencies. Flutter remains the product UI; the render and web probes and their target behavior stay frozen.
 
 Try `./dev test web --verbose`. It clicks the button and verifies that “Play” and “Lire” change to “Pause” in native and Wasm builds. Both runs are headless.
 
