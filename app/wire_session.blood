@@ -1,5 +1,9 @@
 namespace app
 
+/// Maximum items returned by one history.recent reply, matching the new
+/// app-checkpoint retention default so one read can drain a fresh history.
+pub const MAX_WIRE_HISTORY_RECENT: u64 = 200
+
 /// One command stream and one host-owned application per session.
 pub struct WireSession {
     pub model: Application
@@ -951,6 +955,51 @@ priv fn WireSession.dispatch_search_local(w: WireSession, id: u64, s: u64, args:
     let _ = w
     let hits = search_local(args.query, args.kind, args.items.view_of())
     [wire_ext_search_hits(id, s, hits.view_of())]
+}
+
+/// Dispatch one history.recent command against a host-supplied checkpoint
+/// history. The WireSession owns no history; the durable bridge passes its
+/// checkpoint copy so the read reflects persisted state. The full envelope
+/// validation chain (strict decode, session match, request-id dedupe, ready
+/// gate, attached client) runs exactly as in dispatch. Read-only: the reply
+/// carries a null change and no event is emitted, and no seq is consumed.
+pub fn WireSession.dispatch_history_recent(mut w: WireSession, data: str, history: vehicoule.History) -> Vec<str> {
+    let s = w.model.sessions.session_id()
+    let cmd = WireCommand.decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    let .HistoryRecent(args) = cmd.op else {
+        return [wire_protocol_error(.Some(id), s, .UnknownOp, .None)]
+    }
+    let all = history.items()
+    let total = all.len()
+    let cap = std.num.min(args.limit, MAX_WIRE_HISTORY_RECENT)
+    let count = std.num.min(cap, total)
+    let bounded: Vec<vehicoule.Item> = Vec.new()
+    for i in 0..count {
+        bounded.push(all[i])
+    }
+    [wire_history_recent(id, s, total, bounded.view_of())]
 }
 
 pub fn WireSession.confirm(mut w: WireSession, token: Seek, actual_ms: u64) -> Option<str> {

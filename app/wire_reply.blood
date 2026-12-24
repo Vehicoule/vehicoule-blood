@@ -1661,4 +1661,38 @@ pub fn wire_settings_event(session: u64, seq: u64, settings: vehicoule.DeviceSet
     })
 }
 
+@derive(std.Json)
+priv struct ReplyHistoryRecentValue {
+    total: str
+    items: Vec<ReplyItem>
+}
+
+@derive(std.Json)
+priv struct ReplyHistoryRecentResult {
+    v: u64
+    kind: str
+    id: str
+    session: str
+    status: str
+    change: Option<std.json.Value>
+    value: ReplyHistoryRecentValue
+}
+
+/// Encode a history.recent reply: the total retained count and the bounded
+/// most-recent-first item list. Read-only: null change and no event.
+pub fn wire_history_recent(id: u64, session: u64, total: u64, items: [vehicoule.Item]) -> str {
+    let wire_items: Vec<ReplyItem> = Vec.new()
+    for item in items {
+        wire_items.push(reply_item(item))
+    }
+    std.json.encode(ReplyHistoryRecentResult {
+        v: 1, kind: "result", id: reply_u64(id), session: reply_u64(session),
+        status: "applied", change: .None,
+        value: ReplyHistoryRecentValue {
+            total: reply_u64(total),
+            items: move wire_items
+        }
+    })
+}
+
 

@@ -255,6 +255,12 @@ pub struct WireSettingsSet {
     pub provider: Option<WireProviderOptOut>
 }
 
+/// The bounded window carried by history.recent.
+@derive(Copy, Eq)
+pub struct WireHistoryRecent {
+    pub limit: u64
+}
+
 /// A decoded API v1 operation and its typed arguments.
 @derive(Eq)
 pub enum WireOp {
@@ -292,6 +298,7 @@ pub enum WireOp {
     BookmarkRemove { args: WireBookmarkRemove }
     SettingsGet
     SettingsSet { args: WireSettingsSet }
+    HistoryRecent { args: WireHistoryRecent }
 }
 
 /// A strictly decoded API v1 command. The version is always 1.
@@ -698,6 +705,11 @@ priv fn wire_decode_bookmark_remove(c: std.json.Cursor) -> WireBookmarkRemove fa
     WireBookmarkRemove { id: wire_u64(wire_required(c, "id")?)? }
 }
 
+priv fn wire_decode_history_recent(c: std.json.Cursor) -> WireHistoryRecent fails { std.json.Bad, WireDecodeError } {
+    wire_validate_object(c, ["limit"])?
+    WireHistoryRecent { limit: wire_u64(wire_required(c, "limit")?)? }
+}
+
 priv fn wire_decode_settings_set(c: std.json.Cursor) -> WireSettingsSet fails { std.json.Bad, WireDecodeError } {
     wire_validate_object(c, ["language", "theme", "region", "provider_id", "disabled"])?
     let language: Option<str> = match c.get_field("language")? {
@@ -770,6 +782,7 @@ priv fn wire_known_op(op: str) -> bool {
         "bookmark.remove" => true
         "settings.get" => true
         "settings.set" => true
+        "history.recent" => true
         _ => false
     }
 }
@@ -844,6 +857,7 @@ priv fn wire_decode_cursor(c: std.json.Cursor) -> WireCommand fails { std.json.B
             .SettingsGet
         }
         "settings.set" => .SettingsSet { args: wire_decode_settings_set(args)? },
+        "history.recent" => .HistoryRecent { args: wire_decode_history_recent(args)? },
         _ => fail WireDecodeError.UnknownOp
     }
     WireCommand { v: version, id, session, client, op: move operation }

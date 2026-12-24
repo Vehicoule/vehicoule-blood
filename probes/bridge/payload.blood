@@ -99,7 +99,17 @@ priv fn dispatch_wire(handle: u64, input: [u8]) -> i32 needs { std.sys.Fs } {
             let rollback_last_seek = bridge.last_seek
             let prev_active = bridge.session.model.active()
             let prev_selected = bridge.session.model.selected()
-            let replies = bridge.session.dispatch(text)
+            // history.recent reads the checkpoint history, which the WireSession
+            // does not own. Intercept it here on durable handles; non-durable
+            // handles fall through to the core dispatch and get unknown_op.
+            let replies = if bridge.checkpoint.is_some() && is_history_recent_command(text) {
+                let .Some(cp) = std.mem.take(mut bridge.checkpoint) else { return -1 }
+                let r = bridge.session.dispatch_history_recent(text, cp.history)
+                bridge.checkpoint = .Some(move cp)
+                r
+            } else {
+                bridge.session.dispatch(text)
+            }
             let confirmed_seek: Option<app.Seek> = .None
             if bridge.session.model.pending_seek() is .Some(token) {
                 if bridge.session.confirm(token, token.target_ms) is .Some(event) {

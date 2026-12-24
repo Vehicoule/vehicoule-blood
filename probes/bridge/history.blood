@@ -17,6 +17,15 @@ namespace bridgeprobe
 // sessions-only UPDATE leaves the history column stale. When it returns
 // .Skip or .AlreadyRecorded the sessions-only fast path remains safe.
 
+/// True when the decoded command is a history.recent read. The durable bridge
+/// intercepts these on checkpoint-backed handles and routes them through
+/// WireSession.dispatch_history_recent with the checkpoint history; the core
+/// WireSession.dispatch does not handle the op and returns unknown_op.
+priv fn is_history_recent_command(text: str) -> bool {
+    let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
+    cmd.op is .HistoryRecent(_)
+}
+
 /// True when the decoded command is an untagged position sample.
 /// Tagged samples (seek_serial present), seek commands, play commands and
 /// all other ops never qualify as genuine playback samples.

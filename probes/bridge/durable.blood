@@ -117,6 +117,7 @@ priv fn is_mutating_command(text: str) -> bool {
         .BookmarkList(_) => false
         .BookmarkPage(_) => false
         .SettingsGet => false
+        .HistoryRecent(_) => false
         .PlaybackEnded(_) => true
         _ => true
     }
