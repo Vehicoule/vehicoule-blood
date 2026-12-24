@@ -19,6 +19,53 @@ final BigInt _maxU64 = BigInt.parse('18446744073709551615');
 const Set<String> _itemKinds = <String>{'track', 'album', 'video', 'book'};
 const Set<String> _repeatModes = <String>{'off', 'all', 'one'};
 const Set<String> _themes = <String>{'system', 'zinc', 'graphite'};
+const Set<String> _downloadStartValueKeys = <String>{
+  'job',
+  'source_id',
+  'attempt',
+  'phase',
+};
+const Set<String> _downloadPauseValueKeys = <String>{'job', 'phase', 'attempt'};
+const Set<String> _downloadJobPhaseValueKeys = <String>{'job', 'phase'};
+const Set<String> _downloadPumpValueKeys = <String>{
+  'job',
+  'phase',
+  'bytes',
+  'error',
+};
+const Set<String> _downloadPumpValueRequired = <String>{'job', 'phase', 'bytes'};
+const Set<String> _downloadRestoreValueKeys = <String>{
+  'job',
+  'source_id',
+  'phase',
+};
+const Set<String> _downloadListValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _downloadRowKeys = <String>{
+  'job',
+  'source_id',
+  'item',
+  'phase',
+  'bytes',
+  'attempt',
+  'error',
+};
+const Set<String> _downloadRowRequired = <String>{
+  'job',
+  'source_id',
+  'item',
+  'phase',
+  'bytes',
+};
+const Set<String> _downloadStartedTransition = <String>{'started'};
+const Set<String> _downloadCancelledTransition = <String>{'cancelled'};
+const Set<String> _downloadRevokedTransition = <String>{'revoked'};
+const Set<String> _downloadPublishedTransition = <String>{'published'};
+const Set<String> _downloadPumpTransitions = <String>{'published', 'failed'};
 
 /// Base class for every failure reported by [BridgeClient].
 class BridgeException implements Exception {
@@ -817,6 +864,304 @@ class SettingsSetResult {
 
   /// Effective settings snapshot after the change; null for a no-op.
   final SettingsSnapshot? settings;
+}
+
+/// The lifecycle phase of a download job as carried on the wire by the
+/// `download.*` ops (app/wire_downloads.blood).
+abstract final class DownloadPhase {
+  static const String idle = 'idle';
+  static const String active = 'active';
+  static const String paused = 'paused';
+  static const String verifying = 'verifying';
+  static const String published = 'published';
+  static const String cancelled = 'cancelled';
+  static const String failed = 'failed';
+  static const String revoked = 'revoked';
+
+  /// Every phase name a download result value or list row may carry.
+  static const Set<String> values = <String>{
+    idle,
+    active,
+    paused,
+    verifying,
+    published,
+    cancelled,
+    failed,
+    revoked,
+  };
+}
+
+/// The failure names a download job can carry on the wire.
+abstract final class DownloadErrors {
+  static const String cancelled = 'cancelled';
+  static const String revoked = 'revoked';
+  static const String identityMismatch = 'identity_mismatch';
+  static const String corrupted = 'corrupted';
+  static const String transfer = 'transfer';
+  static const String unsupported = 'unsupported';
+
+  /// Every error name a download list row or pump reply may carry.
+  static const Set<String> values = <String>{
+    cancelled,
+    revoked,
+    identityMismatch,
+    corrupted,
+    transfer,
+    unsupported,
+  };
+}
+
+/// A download attempt identity: the job and its attempt serial. Every host
+/// callback is fenced on this ticket (D34); resume and retry mint a fresh
+/// serial, so callbacks tagged with a retired serial are refused or ignored.
+class DownloadAttemptRef {
+  DownloadAttemptRef(this.job, this.serial) {
+    _validateU64(job, 'job');
+    _validateU64(serial, 'serial');
+  }
+
+  /// Canonical unsigned 64-bit decimal job identity.
+  final String job;
+
+  /// Canonical unsigned 64-bit decimal attempt serial.
+  final String serial;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DownloadAttemptRef && job == other.job && serial == other.serial;
+
+  @override
+  int get hashCode => Object.hash(job, serial);
+
+  @override
+  String toString() => '$job:$serial';
+}
+
+/// Outcome of a `download.start` or `download.retry` request.
+class DownloadStartResult {
+  DownloadStartResult({
+    required this.job,
+    required this.sourceId,
+    required this.attempt,
+    required this.phase,
+  }) {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    if (!DownloadPhase.values.contains(phase)) {
+      throw ArgumentError.value(phase, 'phase', 'unsupported download phase');
+    }
+  }
+
+  /// Canonical unsigned 64-bit decimal job identity.
+  final String job;
+
+  /// Canonical unsigned 64-bit decimal source identity of the published copy.
+  final String sourceId;
+
+  /// The current attempt identity; tag every host callback with it.
+  final DownloadAttemptRef attempt;
+
+  /// The job phase after the request (`active` on a fresh start).
+  final String phase;
+
+  @override
+  String toString() =>
+      'DownloadStartResult($job, source:$sourceId, attempt:$attempt, $phase)';
+}
+
+/// One download job row returned by `download.list`.
+class DownloadJobRow {
+  DownloadJobRow({
+    required this.job,
+    required this.sourceId,
+    required this.item,
+    required this.phase,
+    required this.bytes,
+    this.attempt,
+    this.error,
+  }) {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _validateU64(bytes, 'bytes');
+    if (!DownloadPhase.values.contains(phase)) {
+      throw ArgumentError.value(phase, 'phase', 'unsupported download phase');
+    }
+    if (error != null && !DownloadErrors.values.contains(error)) {
+      throw ArgumentError.value(error, 'error', 'unsupported download error');
+    }
+  }
+
+  /// Canonical unsigned 64-bit decimal job identity.
+  final String job;
+
+  /// Canonical unsigned 64-bit decimal source identity.
+  final String sourceId;
+
+  /// The downloaded track (provider downloads are track-only).
+  final ItemRef item;
+
+  /// The job phase.
+  final String phase;
+
+  /// Bytes transferred so far, as a canonical unsigned 64-bit decimal string.
+  final String bytes;
+
+  /// The current attempt identity; null when the row carries none.
+  final DownloadAttemptRef? attempt;
+
+  /// The failure name for a failed or revoked job; null otherwise.
+  final String? error;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DownloadJobRow &&
+      job == other.job &&
+      sourceId == other.sourceId &&
+      item.kind == other.item.kind &&
+      item.id == other.item.id &&
+      phase == other.phase &&
+      bytes == other.bytes &&
+      attempt == other.attempt &&
+      error == other.error;
+
+  @override
+  int get hashCode => Object.hash(
+    job,
+    sourceId,
+    item.kind,
+    item.id,
+    phase,
+    bytes,
+    attempt,
+    error,
+  );
+
+  @override
+  String toString() =>
+      'DownloadJobRow($job, source:$sourceId, $item, $phase, bytes:$bytes'
+      '${attempt == null ? '' : ', attempt:$attempt'}'
+      '${error == null ? '' : ', error:$error'})';
+}
+
+/// Outcome of a `download.list` request.
+class DownloadListResult {
+  DownloadListResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<DownloadJobRow> rows,
+  }) : rows = List<DownloadJobRow>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+  }
+
+  /// Stable download revision for continuation fencing.
+  final String revision;
+
+  /// Total registered job count as a canonical unsigned 64-bit string.
+  final String total;
+
+  /// Whether additional jobs follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in registration order.
+  final List<DownloadJobRow> rows;
+}
+
+/// Outcome of a `download.pause`, `download.resume`, `download.cancel` or
+/// `download.remove` request.
+class DownloadJobState {
+  const DownloadJobState({
+    required this.changed,
+    this.job,
+    this.phase,
+    this.attempt,
+  });
+
+  /// Whether the host returned a value; false only for a bare noop reply
+  /// (an unknown or retired job on cancel/remove).
+  final bool changed;
+
+  /// Canonical unsigned 64-bit decimal job identity; null on a noop.
+  final String? job;
+
+  /// The job phase after the request; null on a noop.
+  final String? phase;
+
+  /// The current attempt after the transition. Present on pause/resume
+  /// replies (resume mints a fresh serial); absent on cancel/remove replies
+  /// and on noops.
+  final DownloadAttemptRef? attempt;
+
+  @override
+  String toString() =>
+      'DownloadJobState(changed:$changed, job:$job, phase:$phase, attempt:$attempt)';
+}
+
+/// Outcome of a `download.event` host-pump request.
+class DownloadEventResult {
+  const DownloadEventResult({
+    required this.changed,
+    this.job,
+    this.phase,
+    this.bytes,
+    this.error,
+  });
+
+  /// Whether the host applied the pump event and returned a value; false for
+  /// a silent noop (stale or foreign attempt, duplicate, regressing or
+  /// out-of-phase event).
+  final bool changed;
+
+  /// Canonical unsigned 64-bit decimal job identity; null on a noop.
+  final String? job;
+
+  /// The job phase after the event; null on a noop.
+  final String? phase;
+
+  /// Bytes transferred so far as a canonical unsigned 64-bit decimal string;
+  /// null on a noop.
+  final String? bytes;
+
+  /// The failure name when the event failed the job; null otherwise.
+  final String? error;
+
+  @override
+  String toString() =>
+      'DownloadEventResult(changed:$changed, job:$job, phase:$phase, '
+      'bytes:$bytes, error:$error)';
+}
+
+/// Outcome of a `download.restore` request; the phase is always `published`.
+class DownloadRestoreResult {
+  DownloadRestoreResult({
+    required this.job,
+    required this.sourceId,
+    required this.phase,
+  }) {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    if (phase != DownloadPhase.published) {
+      throw ArgumentError.value(
+        phase,
+        'phase',
+        'a download restore always answers published',
+      );
+    }
+  }
+
+  /// Canonical unsigned 64-bit decimal job identity.
+  final String job;
+
+  /// Canonical unsigned 64-bit decimal source identity of the restored copy.
+  final String sourceId;
+
+  /// Always `published`.
+  final String phase;
+
+  @override
+  String toString() =>
+      'DownloadRestoreResult($job, source:$sourceId, $phase)';
 }
 
 /// One host event decoded from a response line.
@@ -2407,6 +2752,333 @@ class BridgeClient {
           providerId: providerId,
           disabled: disabled,
         );
+      },
+    );
+    return result!;
+  }
+
+  /// Registers a provider download through API v1 `download.start`. [job] and
+  /// [sourceId] are host-minted canonical u64 identities, [item] is the
+  /// downloaded track (any other kind is refused `invalid_item`), and
+  /// [pluginId] and [providerId] are the provider identities the host
+  /// persists for re-resolution. Requires a prior [attach].
+  ///
+  /// A fresh registration answers `active` with attempt serial 1 and emits a
+  /// `started` download event; repeating the same identities is an idempotent
+  /// no-op that reads back the current phase and attempt with no event.
+  /// Identity collisions refuse `download_conflict`, and registering more
+  /// than three unfinished jobs refuses `download_bound`
+  /// ([BridgeRefusedException]).
+  Future<DownloadStartResult> startDownload(
+    String job,
+    String sourceId,
+    ItemRef item,
+    String pluginId,
+    String providerId,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _validateU64(pluginId, 'pluginId');
+    _validateU64(providerId, 'providerId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadStartResult? result;
+    await _send(
+      'download.start',
+      <String, Object?>{
+        'job': job,
+        'source_id': sourceId,
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+        'plugin_id': pluginId,
+        'provider_id': providerId,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadStartResult(
+          reply,
+          events,
+          job,
+          sourceId,
+          item: item,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Reads one bounded page of download jobs through API v1 `download.list`.
+  /// Requires a prior [attach]. When [revision] is supplied and no longer
+  /// matches the download revision, the host refuses `stale_revision`
+  /// ([BridgeRefusedException]). Read-only: the reply carries no change and
+  /// no events.
+  Future<DownloadListResult> listDownloads(
+    String start,
+    String limit, {
+    String? revision,
+  }) async {
+    _validateU64(start, 'start');
+    _validateU64(limit, 'limit');
+    if (revision != null) _validateU64(revision, 'revision');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadListResult? result;
+    await _send(
+      'download.list',
+      <String, Object?>{
+        'start': start,
+        'limit': limit,
+        if (revision != null) 'revision': revision,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadListResult(reply, events, revision);
+      },
+    );
+    return result!;
+  }
+
+  /// Pauses the download job [job] through API v1 `download.pause`, fenced on
+  /// [sourceId] and the [attempt] ticket. Requires a prior [attach]; a
+  /// mismatched ticket refuses `stale_attempt` and an unknown job refuses
+  /// `missing_download` ([BridgeRefusedException]). Pause emits no wire
+  /// event.
+  Future<DownloadJobState> pauseDownload(
+    String job,
+    String sourceId,
+    DownloadAttemptRef attempt,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadJobState? result;
+    await _send(
+      'download.pause',
+      _downloadTicketArgs(job, sourceId, attempt),
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadPauseResult(reply, events, job, 'download.pause');
+      },
+    );
+    return result!;
+  }
+
+  /// Resumes the download job [job] through API v1 `download.resume`, fenced
+  /// on [sourceId] and the [attempt] ticket. The reply carries a fresh
+  /// attempt serial (D34); retag every later host callback with it. Requires
+  /// a prior [attach]; refusals match [pauseDownload]. Resume emits no wire
+  /// event.
+  Future<DownloadJobState> resumeDownload(
+    String job,
+    String sourceId,
+    DownloadAttemptRef attempt,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadJobState? result;
+    await _send(
+      'download.resume',
+      _downloadTicketArgs(job, sourceId, attempt),
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadPauseResult(
+          reply,
+          events,
+          job,
+          'download.resume',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Cancels the download job [job] through API v1 `download.cancel`, fenced
+  /// on [sourceId] and the [attempt] ticket. A transitioned cancel answers
+  /// `cancelled` and emits a `cancelled` download event; a terminal repeat
+  /// reads back the current phase, and an unknown job is an idempotent noop
+  /// ([DownloadJobState.changed] is false). Requires a prior [attach]; a
+  /// mismatched ticket refuses `stale_attempt`.
+  Future<DownloadJobState> cancelDownload(
+    String job,
+    String sourceId,
+    DownloadAttemptRef attempt,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadJobState? result;
+    await _send(
+      'download.cancel',
+      _downloadTicketArgs(job, sourceId, attempt),
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadJobPhaseResult(
+          reply,
+          events,
+          job,
+          'download.cancel',
+          _downloadCancelledTransition,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Restarts a dead download registration through API v1 `download.retry`
+  /// with a fresh attempt on the same [job] and [sourceId] identities (D34).
+  /// Requires a prior [attach]; an unknown job refuses `missing_download`, a
+  /// mismatched source refuses `stale_attempt`, and identity collisions
+  /// refuse `download_bound` or `download_conflict`
+  /// ([BridgeRefusedException]). A restarted job emits a `started` download
+  /// event; retrying a live registration is an idempotent no-op.
+  Future<DownloadStartResult> retryDownload(String job, String sourceId) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadStartResult? result;
+    await _send(
+      'download.retry',
+      <String, Object?>{'job': job, 'source_id': sourceId},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadStartResult(
+          reply,
+          events,
+          job,
+          sourceId,
+          op: 'download.retry',
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Removes the download job [job] through API v1 `download.remove`, fenced
+  /// on [sourceId] and the [attempt] ticket. A published copy is revoked
+  /// (unlinking its source) before the registration retires, answering
+  /// `revoked` with a `revoked` download event; an unknown or retired job is
+  /// an idempotent noop ([DownloadJobState.changed] is false). Requires a
+  /// prior [attach]; a mismatched ticket refuses `stale_attempt`.
+  Future<DownloadJobState> removeDownload(
+    String job,
+    String sourceId,
+    DownloadAttemptRef attempt,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadJobState? result;
+    await _send(
+      'download.remove',
+      _downloadTicketArgs(job, sourceId, attempt),
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadJobPhaseResult(
+          reply,
+          events,
+          job,
+          'download.remove',
+          _downloadRevokedTransition,
+        );
+      },
+    );
+    return result!;
+  }
+
+  /// Pumps one native transfer callback into the download job [job] through
+  /// API v1 `download.event`, fenced on [sourceId] and the [attempt] ticket.
+  /// [event] is one of `progress` (requires [bytes]), `complete`, `verified`,
+  /// `verification_failed` or `failed` (requires [error]); any other name or
+  /// field combination is refused `invalid_event`
+  /// ([BridgeRefusedException]). Stale, foreign, duplicate or out-of-phase
+  /// events are silent noops ([DownloadEventResult.changed] is false).
+  /// `verified` and `failed` transitions emit a download event. Requires a
+  /// prior [attach].
+  Future<DownloadEventResult> pumpDownloadEvent(
+    String job,
+    String sourceId,
+    DownloadAttemptRef attempt,
+    String event, {
+    String? bytes,
+    String? error,
+  }) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    if (bytes != null) _validateU64(bytes, 'bytes');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadEventResult? result;
+    await _send(
+      'download.event',
+      <String, Object?>{
+        'job': job,
+        'source_id': sourceId,
+        'attempt': <String, Object?>{
+          'job': attempt.job,
+          'serial': attempt.serial,
+        },
+        'event': event,
+        if (bytes != null) 'bytes': bytes,
+        if (error != null) 'error': error,
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadPumpResult(reply, events, job);
+      },
+    );
+    return result!;
+  }
+
+  /// Re-registers a host-re-verified published copy through API v1
+  /// `download.restore` after a cold restart (D59), relinking the download
+  /// source for [item] (track-only; other kinds refuse `invalid_item`).
+  /// Requires a prior [attach]; a copy owned by another item or an in-flight
+  /// registration refuses `download_conflict` ([BridgeRefusedException]).
+  /// The reply phase is always `published` and a fresh registration emits a
+  /// `published` download event.
+  Future<DownloadRestoreResult> restoreDownload(
+    String job,
+    String sourceId,
+    ItemRef item,
+  ) async {
+    _validateU64(job, 'job');
+    _validateU64(sourceId, 'sourceId');
+    _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    DownloadRestoreResult? result;
+    await _send(
+      'download.restore',
+      <String, Object?>{
+        'job': job,
+        'source_id': sourceId,
+        'item': <String, Object?>{'kind': item.kind, 'id': item.id},
+      },
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedDownloadRestoreResult(reply, events, job, sourceId, item);
       },
     );
     return result!;
@@ -4275,6 +4947,432 @@ class BridgeClient {
     );
   }
 
+  /// Throw when [applied] carries a non-null change: every download.* result
+  /// carries `change: null`; transitions ride on the event envelopes instead.
+  static void _expectNullChange(Map<String, Object?> applied, String op) {
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        '$op returned unexpected change ${applied['change']}',
+      );
+    }
+  }
+
+  /// Throw when [map] carries a key outside [allowed] or misses a [required]
+  /// key. The wire decoder validates each download shape family, so the
+  /// per-op key set is enforced here to reject a well-formed shape of the
+  /// wrong op.
+  static void _expectValueKeys(
+    Map<String, Object?> map,
+    Set<String> allowed,
+    Set<String> required,
+    String path,
+  ) {
+    for (final key in map.keys) {
+      if (!allowed.contains(key)) {
+        throw BridgeProtocolException('$path has unexpected field "$key"');
+      }
+    }
+    for (final key in required) {
+      if (!map.containsKey(key)) {
+        throw BridgeProtocolException('$path is missing "$key"');
+      }
+    }
+  }
+
+  static String _expectDownloadPhase(Object? value, String path) {
+    if (value is! String || !DownloadPhase.values.contains(value)) {
+      throw BridgeProtocolException('$path has an unsupported download phase');
+    }
+    return value;
+  }
+
+  static String? _expectDownloadError(Object? value, String path) {
+    if (value == null) return null;
+    if (value is! String || !DownloadErrors.values.contains(value)) {
+      throw BridgeProtocolException('$path has an unsupported download error');
+    }
+    return value;
+  }
+
+  static void _expectNoEvents(List<Map<String, Object?>> events, String op) {
+    if (events.isNotEmpty) {
+      throw BridgeProtocolException(
+        '$op returned ${events.length} unexpected events',
+      );
+    }
+  }
+
+  DownloadAttemptRef _parseDownloadAttempt(Object? value, String path) {
+    if (value is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    final job = map['job'];
+    final serial = map['serial'];
+    if (job is! String || serial is! String) {
+      throw BridgeProtocolException('$path fields are not strings');
+    }
+    return DownloadAttemptRef(job, serial);
+  }
+
+  /// Validates the download events arriving with a download.* reply. Every
+  /// event must be a `download` change for [job] carrying one of the
+  /// [transitions] this op emits; when [item] is supplied the event item must
+  /// match it. Anything else fails the request before any event is emitted.
+  void _checkDownloadEvents(
+    List<Map<String, Object?>> events,
+    String job,
+    String op,
+    Set<String> transitions, {
+    ItemRef? item,
+  }) {
+    for (final event in events) {
+      final change = (event['change'] as Map).cast<String, Object?>();
+      final kind = change['kind'];
+      if (kind != 'download') {
+        throw BridgeProtocolException(
+          '$op returned unexpected event kind $kind',
+        );
+      }
+      if (change['job'] != job) {
+        throw BridgeProtocolException(
+          'download event job ${change['job']} does not match $job',
+        );
+      }
+      final phase = change['phase'];
+      if (phase is! String || !transitions.contains(phase)) {
+        throw BridgeProtocolException(
+          '$op returned unexpected download transition $phase',
+        );
+      }
+      if (item != null) {
+        final eventItem = _parseItem(change['item'], '$op event item');
+        if (eventItem.kind != item.kind || eventItem.id != item.id) {
+          throw BridgeProtocolException(
+            'download event item $eventItem does not match $item',
+          );
+        }
+      }
+    }
+  }
+
+  /// Validates a `download.start`/`download.retry` reply and any download
+  /// event arriving with it. The value must carry exactly the requested
+  /// identities, a well-formed attempt on the same job and a known phase; an
+  /// arriving event must carry the `started` transition for the same job (and
+  /// the requested item for start).
+  DownloadStartResult _checkedDownloadStartResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String job,
+    String sourceId, {
+    ItemRef? item,
+    String op = 'download.start',
+  }) {
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadStartValueKeys,
+      _downloadStartValueKeys,
+      '$op value',
+    );
+    final replyJob = map['job'];
+    final replySourceId = map['source_id'];
+    if (replyJob is! String || replySourceId is! String) {
+      throw BridgeProtocolException('$op value has bad fields');
+    }
+    if (replyJob != job || replySourceId != sourceId) {
+      throw BridgeProtocolException(
+        '$op identities $replyJob/$replySourceId do not match $job/$sourceId',
+      );
+    }
+    final phase = _expectDownloadPhase(map['phase'], '$op value.phase');
+    final attempt = _parseDownloadAttempt(map['attempt'], '$op value.attempt');
+    if (attempt.job != job) {
+      throw BridgeProtocolException(
+        '$op attempt job ${attempt.job} does not match $job',
+      );
+    }
+    _checkDownloadEvents(
+      events,
+      job,
+      op,
+      _downloadStartedTransition,
+      item: item,
+    );
+    return DownloadStartResult(
+      job: replyJob,
+      sourceId: replySourceId,
+      attempt: attempt,
+      phase: phase,
+    );
+  }
+
+  /// Validates a `download.list` reply. The value must carry exactly
+  /// `{revision, total, has_more, rows}` with well-formed track-only rows;
+  /// when [expectedRevision] was supplied the returned revision must match
+  /// it. download.list never emits events.
+  DownloadListResult _checkedDownloadListResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String? expectedRevision,
+  ) {
+    const op = 'download.list';
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadListValueKeys,
+      _downloadListValueKeys,
+      '$op value',
+    );
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String ||
+        total is! String ||
+        hasMore is! bool ||
+        rawRows is! List) {
+      throw BridgeProtocolException('$op value has bad fields');
+    }
+    if (expectedRevision != null && revision != expectedRevision) {
+      throw BridgeProtocolException(
+        '$op revision $revision does not match $expectedRevision',
+      );
+    }
+    final rows = <DownloadJobRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException('$op.rows[$i] is not an object');
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final rowPath = '$op.rows[$i]';
+      _expectValueKeys(rowMap, _downloadRowKeys, _downloadRowRequired, rowPath);
+      final rowJob = rowMap['job'];
+      final sourceId = rowMap['source_id'];
+      final bytes = rowMap['bytes'];
+      if (rowJob is! String || sourceId is! String || bytes is! String) {
+        throw BridgeProtocolException('$rowPath has bad fields');
+      }
+      final phase = _expectDownloadPhase(rowMap['phase'], '$rowPath.phase');
+      final item = _parseItem(rowMap['item'], '$rowPath.item');
+      if (item.kind != 'track') {
+        throw BridgeProtocolException('$rowPath item $item is not a track');
+      }
+      DownloadAttemptRef? attempt;
+      if (rowMap.containsKey('attempt')) {
+        attempt = _parseDownloadAttempt(rowMap['attempt'], '$rowPath.attempt');
+      }
+      final error = _expectDownloadError(rowMap['error'], '$rowPath.error');
+      rows.add(
+        DownloadJobRow(
+          job: rowJob,
+          sourceId: sourceId,
+          item: item,
+          phase: phase,
+          bytes: bytes,
+          attempt: attempt,
+          error: error,
+        ),
+      );
+    }
+    return DownloadListResult(
+      revision: revision,
+      total: total,
+      hasMore: hasMore,
+      rows: rows,
+    );
+  }
+
+  /// Validates a `download.pause`/`download.resume` reply. The value must
+  /// carry exactly `{job, phase, attempt}` for the requested job, with the
+  /// attempt on the same job; these ops never emit events.
+  DownloadJobState _checkedDownloadPauseResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String job,
+    String op,
+  ) {
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _expectNoEvents(events, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadPauseValueKeys,
+      _downloadPauseValueKeys,
+      '$op value',
+    );
+    final replyJob = map['job'];
+    if (replyJob is! String || replyJob != job) {
+      throw BridgeProtocolException('$op job $replyJob does not match $job');
+    }
+    final phase = _expectDownloadPhase(map['phase'], '$op value.phase');
+    final attempt = _parseDownloadAttempt(map['attempt'], '$op value.attempt');
+    if (attempt.job != job) {
+      throw BridgeProtocolException(
+        '$op attempt job ${attempt.job} does not match $job',
+      );
+    }
+    return DownloadJobState(
+      changed: true,
+      job: replyJob,
+      phase: phase,
+      attempt: attempt,
+    );
+  }
+
+  /// Validates a `download.cancel`/`download.remove` reply. A value carries
+  /// exactly `{job, phase}` for the requested job; a bare noop reply (no
+  /// value) answers an unknown or retired job. An arriving event must carry
+  /// one of the [transitions] this op emits for the same job.
+  DownloadJobState _checkedDownloadJobPhaseResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String job,
+    String op,
+    Set<String> transitions,
+  ) {
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _checkDownloadEvents(events, job, op, transitions);
+    final value = applied['value'];
+    if (value == null) {
+      return const DownloadJobState(changed: false);
+    }
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply value is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadJobPhaseValueKeys,
+      _downloadJobPhaseValueKeys,
+      '$op value',
+    );
+    final replyJob = map['job'];
+    if (replyJob is! String || replyJob != job) {
+      throw BridgeProtocolException('$op job $replyJob does not match $job');
+    }
+    final phase = _expectDownloadPhase(map['phase'], '$op value.phase');
+    return DownloadJobState(changed: true, job: replyJob, phase: phase);
+  }
+
+  /// Validates a `download.event` pump reply. A value carries exactly
+  /// `{job, phase, bytes}` plus an optional `error` for the requested job; a
+  /// bare noop reply (no value) answers a stale, foreign, duplicate or
+  /// out-of-phase pump event. An arriving event must carry a `published` or
+  /// `failed` transition for the same job.
+  DownloadEventResult _checkedDownloadPumpResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String job,
+  ) {
+    const op = 'download.event';
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    _checkDownloadEvents(events, job, op, _downloadPumpTransitions);
+    final value = applied['value'];
+    if (value == null) {
+      return const DownloadEventResult(changed: false);
+    }
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply value is not an object');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadPumpValueKeys,
+      _downloadPumpValueRequired,
+      '$op value',
+    );
+    final replyJob = map['job'];
+    final bytes = map['bytes'];
+    if (replyJob is! String || replyJob != job || bytes is! String) {
+      throw BridgeProtocolException('$op value has bad fields');
+    }
+    final phase = _expectDownloadPhase(map['phase'], '$op value.phase');
+    final error = _expectDownloadError(map['error'], '$op value.error');
+    return DownloadEventResult(
+      changed: true,
+      job: replyJob,
+      phase: phase,
+      bytes: bytes,
+      error: error,
+    );
+  }
+
+  /// Validates a `download.restore` reply. The value must carry exactly
+  /// `{job, source_id, phase}` for the requested identities with the phase
+  /// always `published`; an arriving event must carry the `published`
+  /// transition for the same job and item.
+  DownloadRestoreResult _checkedDownloadRestoreResult(
+    Map<String, Object?> reply,
+    List<Map<String, Object?>> events,
+    String job,
+    String sourceId,
+    ItemRef item,
+  ) {
+    const op = 'download.restore';
+    final applied = _expectApplied(reply);
+    _expectNullChange(applied, op);
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('$op reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    _expectValueKeys(
+      map,
+      _downloadRestoreValueKeys,
+      _downloadRestoreValueKeys,
+      '$op value',
+    );
+    final replyJob = map['job'];
+    final replySourceId = map['source_id'];
+    if (replyJob is! String || replySourceId is! String) {
+      throw BridgeProtocolException('$op value has bad fields');
+    }
+    if (replyJob != job || replySourceId != sourceId) {
+      throw BridgeProtocolException(
+        '$op identities $replyJob/$replySourceId do not match $job/$sourceId',
+      );
+    }
+    final phase = map['phase'];
+    if (phase != DownloadPhase.published) {
+      throw BridgeProtocolException('$op phase $phase is not published');
+    }
+    _checkDownloadEvents(
+      events,
+      job,
+      op,
+      _downloadPublishedTransition,
+      item: item,
+    );
+    return DownloadRestoreResult(
+      job: replyJob,
+      sourceId: replySourceId,
+      phase: DownloadPhase.published,
+    );
+  }
+
   LoadRef _parseLoad(Object? value, String path) {
     if (value is! Map) {
       throw BridgeProtocolException('$path is not an object');
@@ -4301,6 +5399,21 @@ class BridgeClient {
     return ItemRef(kind, id);
   }
 }
+
+/// Builds the `{job, source_id, attempt}` args shared by the ticket-fenced
+/// download ops (pause, resume, cancel, remove).
+Map<String, Object?> _downloadTicketArgs(
+  String job,
+  String sourceId,
+  DownloadAttemptRef attempt,
+) => <String, Object?>{
+  'job': job,
+  'source_id': sourceId,
+  'attempt': <String, Object?>{
+    'job': attempt.job,
+    'serial': attempt.serial,
+  },
+};
 
 void _validateU64(String value, String name) {
   if (value.isEmpty ||

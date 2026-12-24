@@ -264,6 +264,78 @@ const Set<String> _positionRequired = <String>{'kind', 'load'};
 const Set<String> _itemKinds = <String>{'track', 'album', 'video', 'book'};
 const Set<String> _repeatModes = <String>{'off', 'all', 'one'};
 const Set<String> _themes = <String>{'system', 'zinc', 'graphite'};
+const Set<String> _downloadAttemptKeys = <String>{'job', 'serial'};
+const Set<String> _downloadStartValueKeys = <String>{
+  'job',
+  'source_id',
+  'attempt',
+  'phase',
+};
+const Set<String> _downloadRestoreValueKeys = <String>{
+  'job',
+  'source_id',
+  'phase',
+};
+const Set<String> _downloadPauseValueKeys = <String>{'job', 'phase', 'attempt'};
+const Set<String> _downloadJobPhaseValueKeys = <String>{'job', 'phase'};
+const Set<String> _downloadPumpValueKeys = <String>{
+  'job',
+  'phase',
+  'bytes',
+  'error',
+};
+const Set<String> _downloadPumpValueRequired = <String>{'job', 'phase', 'bytes'};
+const Set<String> _downloadListValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _downloadRowKeys = <String>{
+  'job',
+  'source_id',
+  'item',
+  'phase',
+  'bytes',
+  'attempt',
+  'error',
+};
+const Set<String> _downloadRowRequired = <String>{
+  'job',
+  'source_id',
+  'item',
+  'phase',
+  'bytes',
+};
+const Set<String> _downloadChangeKeys = <String>{'kind', 'job', 'phase', 'item'};
+/// The DownloadPhase names carried by download result values and list rows.
+const Set<String> _downloadPhases = <String>{
+  'idle',
+  'active',
+  'paused',
+  'verifying',
+  'published',
+  'cancelled',
+  'failed',
+  'revoked',
+};
+/// The transition names carried by the kind:"download" wire event, emitted
+/// only on the started, published, failed, cancelled and revoked transitions.
+const Set<String> _downloadTransitionPhases = <String>{
+  'started',
+  'published',
+  'failed',
+  'cancelled',
+  'revoked',
+};
+const Set<String> _downloadErrors = <String>{
+  'cancelled',
+  'revoked',
+  'identity_mismatch',
+  'corrupted',
+  'transfer',
+  'unsupported',
+};
 
 /// Decodes one v1 host response, retaining canonical u64 wire strings.
 ///
@@ -457,6 +529,19 @@ void _change(Object? value, String path, {required bool allowSeekSerial}) {
         _u64(change['seek_serial'], '$path.seek_serial');
       }
       break;
+    case 'download':
+      // The download.* transition event: {kind, job, phase, item} where the
+      // phase is a transition name (started, published, failed, cancelled or
+      // revoked) and the item is track-only, mirroring the encoder in
+      // app/wire_downloads.blood.
+      _keys(change, _downloadChangeKeys, _downloadChangeKeys, path);
+      _u64(change['job'], '$path.job');
+      final transition = _string(change, 'phase', path);
+      if (!_downloadTransitionPhases.contains(transition)) {
+        _invalid('unsupported download transition "$transition"');
+      }
+      _downloadItem(change['item'], '$path.item');
+      break;
     default:
       _invalid('unsupported change kind "$kind"');
   }
@@ -506,6 +591,12 @@ void _value(Object? value, String path) {
     }
     return;
   }
+  if (object.containsKey('job')) {
+    // Every download.* result value except download.list carries a top-level
+    // job key; no pre-existing value shape does.
+    _downloadValue(object, path);
+    return;
+  }
   if (object.containsKey('lyrics_status')) {
     _lyricsProjectValue(object, path);
   } else if (object.containsKey('entries')) {
@@ -539,15 +630,20 @@ void _value(Object? value, String path) {
 
 /// Dispatches a revisioned page value whose top-level keys are exactly
 /// `{revision, total, has_more, rows}` to the validator matching its row
-/// shape: `library.saved_page` rows carry `item`/`favorite`,
+/// shape: `download.list` rows carry `job`/`source_id`/`item`/`phase`/
+/// `bytes`, `library.saved_page` rows carry `item`/`favorite`,
 /// `playlist.directory_page` rows carry `id`/`name`/`revision`/`count`, and
 /// `bookmark.page` rows carry `id`/`name`/`edition`/`kind`. An empty rows
-/// array satisfies all three shapes and is validated as a saved page.
+/// array satisfies all four shapes and is validated as a saved page.
 void _revisionedRowsValue(Map<String, Object?> value, String path) {
   final rows = value['rows'];
   if (rows is List && rows.isNotEmpty) {
     final first = rows[0];
     if (first is Map) {
+      if (first.containsKey('job')) {
+        _downloadListValue(value, path);
+        return;
+      }
       if (first.containsKey('item')) {
         _savedPageValue(value, path);
         return;
@@ -793,6 +889,124 @@ void _lyricsProjectValue(Map<String, Object?> value, String path) {
     _invalid('unsupported lyrics_status "$status"');
   }
   _u64(value['received_bytes'], '$path.received_bytes');
+}
+
+/// Validates a download phase name carried by a download result value or
+/// list row: one of the lowercase DownloadPhase names.
+void _downloadPhase(Object? value, String path) {
+  if (value is! String || !_downloadPhases.contains(value)) {
+    _invalid('$path has an unsupported download phase');
+  }
+}
+
+/// Validates a download error name: cancelled, revoked, identity_mismatch,
+/// corrupted, transfer or unsupported.
+void _downloadError(Object? value, String path) {
+  if (value is! String || !_downloadErrors.contains(value)) {
+    _invalid('$path has an unsupported download error');
+  }
+}
+
+/// Validates a download attempt identity `{job, serial}`, both canonical
+/// unsigned 64-bit decimal strings.
+void _downloadAttempt(Object? value, String path) {
+  final attempt = _object(value, path);
+  _keys(attempt, _downloadAttemptKeys, _downloadAttemptKeys, path);
+  _u64(attempt['job'], '$path.job');
+  _u64(attempt['serial'], '$path.serial');
+}
+
+/// Validates an item inside a download value or event. Provider downloads
+/// are track-only in this milestone, so any other kind is refused, mirroring
+/// the invalid_item refusal in app/wire_downloads.blood.
+void _downloadItem(Object? value, String path) {
+  final item = _object(value, path);
+  _keys(item, _itemKeys, _itemKeys, path);
+  final kind = _string(item, 'kind', path);
+  if (kind != 'track') {
+    _invalid('$path.kind must be "track" for a download');
+  }
+  _u64(item['id'], '$path.id');
+}
+
+/// Validates one download.* reply value carrying a top-level `job` key.
+/// The shapes are distinguished by their key sets, mirroring the encoders
+/// in app/wire_downloads.blood: download.start/retry carry
+/// `{job, source_id, attempt, phase}`, download.restore carries
+/// `{job, source_id, phase}` with the phase always "published",
+/// download.pause/resume carry `{job, phase, attempt}`, download.cancel/
+/// remove carry `{job, phase}` and the download.event pump carries
+/// `{job, phase, bytes}` plus an optional `error`.
+void _downloadValue(Map<String, Object?> value, String path) {
+  if (value.containsKey('source_id')) {
+    if (value.containsKey('attempt')) {
+      _keys(value, _downloadStartValueKeys, _downloadStartValueKeys, path);
+      _u64(value['job'], '$path.job');
+      _u64(value['source_id'], '$path.source_id');
+      _downloadAttempt(value['attempt'], '$path.attempt');
+      _downloadPhase(value['phase'], '$path.phase');
+    } else {
+      _keys(value, _downloadRestoreValueKeys, _downloadRestoreValueKeys, path);
+      _u64(value['job'], '$path.job');
+      _u64(value['source_id'], '$path.source_id');
+      final phase = _string(value, 'phase', path);
+      if (phase != 'published') {
+        _invalid('$path.phase must be "published" for a download restore');
+      }
+    }
+    return;
+  }
+  if (value.containsKey('attempt')) {
+    _keys(value, _downloadPauseValueKeys, _downloadPauseValueKeys, path);
+    _u64(value['job'], '$path.job');
+    _downloadPhase(value['phase'], '$path.phase');
+    _downloadAttempt(value['attempt'], '$path.attempt');
+    return;
+  }
+  if (value.containsKey('bytes')) {
+    _keys(value, _downloadPumpValueKeys, _downloadPumpValueRequired, path);
+    _u64(value['job'], '$path.job');
+    _downloadPhase(value['phase'], '$path.phase');
+    _u64(value['bytes'], '$path.bytes');
+    if (value.containsKey('error')) {
+      _downloadError(value['error'], '$path.error');
+    }
+    return;
+  }
+  _keys(value, _downloadJobPhaseValueKeys, _downloadJobPhaseValueKeys, path);
+  _u64(value['job'], '$path.job');
+  _downloadPhase(value['phase'], '$path.phase');
+}
+
+/// Validates a `download.list` reply value: the stable download revision,
+/// total, continuation flag and bounded job rows in registration order.
+/// Rows carry track-only items; `attempt` and `error` are optional,
+/// mirroring the omit-empty options in the Blood encoder.
+void _downloadListValue(Map<String, Object?> value, String path) {
+  _keys(value, _downloadListValueKeys, _downloadListValueKeys, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    final rowPath = '$path.rows[$i]';
+    final row = _object(rows[i], rowPath);
+    _keys(row, _downloadRowKeys, _downloadRowRequired, rowPath);
+    _u64(row['job'], '$rowPath.job');
+    _u64(row['source_id'], '$rowPath.source_id');
+    _downloadItem(row['item'], '$rowPath.item');
+    _downloadPhase(row['phase'], '$rowPath.phase');
+    _u64(row['bytes'], '$rowPath.bytes');
+    if (row.containsKey('attempt')) {
+      _downloadAttempt(row['attempt'], '$rowPath.attempt');
+    }
+    if (row.containsKey('error')) {
+      _downloadError(row['error'], '$rowPath.error');
+    }
+  }
 }
 
 void _attachValue(Map<String, Object?> value, String path) {
