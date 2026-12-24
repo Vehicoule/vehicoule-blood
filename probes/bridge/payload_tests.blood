@@ -671,4 +671,75 @@ test "durable wire persists API v1 settings.get/set synced with device probes an
     }
 }
 
+test "app_open starts empty and paused, persists mutations, and restores paused on cold restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-app-open-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "app.db")
 
+        // Path validation matches vc_persistent_open.
+        assert app_open(60, std.bytes.of_str("relative.db")) == 0
+        assert app_open(60, std.bytes.of_str("/tmp/bad\0.db")) == 0
+        let bad_utf8 = std.bytes.Bytes.new()
+        bad_utf8.push_byte(255)
+        assert app_open(60, bad_utf8.view_of()) == 0
+
+        // Phase 1 (session 60): fresh DB starts with empty library/queue and paused playback.
+        let h1 = app_open(60, std.bytes.of_str(db))
+        assert h1 != 0
+        let empty_paused = std.hot.try_with_box_mut<WireBridge, bool>(h1) { bridge =>
+            bridge.session.model.active().is_none() && bridge.session.model.queue().is_empty()
+        } ?? false
+        assert empty_paused
+        let _ = bridge_send_ok(h1, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"60\",\"op\":\"hello\",\"args\":{}}")?
+        let att1 = bridge_send_ok(h1, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"60\",\"op\":\"attach\",\"args\":{}}")?
+        assert att1.contains("\"active\":null,\"playing\":null,\"favorite\":false")
+        let q0 = bridge_send_ok(h1, bridge_cmd(3, 60, 1, "queue.list", "{}"))?
+        assert q0.contains("\"entries\":[]")
+
+        // Enqueue, play, save, favorite, and update settings; every mutation persists to SQLite v5.
+        let enq1 = bridge_send_ok(h1, bridge_cmd(4, 60, 1, "queue.enqueue", "{\"track_id\":\"101\"}"))?
+        assert enq1.contains("\"kind\":\"enqueued\"") && enq1.contains("\"track_id\":\"101\"") && enq1.contains("\"serial\":\"1\"")
+        let enq2 = bridge_send_ok(h1, bridge_cmd(5, 60, 1, "queue.enqueue", "{\"track_id\":\"102\"}"))?
+        assert enq2.contains("\"kind\":\"enqueued\"") && enq2.contains("\"track_id\":\"102\"") && enq2.contains("\"serial\":\"2\"")
+        let play1 = bridge_send_ok(h1, bridge_cmd(6, 60, 1, "playback.play", "{\"entry\":{\"session\":\"60\",\"serial\":\"1\"}}"))?
+        assert play1.contains("\"kind\":\"playback\"") && play1.contains("\"id\":\"101\"") && play1.contains("\"serial\":\"1\"")
+        let playing_now = std.hot.try_with_box_mut<WireBridge, bool>(h1) { bridge =>
+            bridge.session.model.active().is_some()
+        } ?? false
+        assert playing_now
+        let sv = bridge_send_ok(h1, bridge_cmd(7, 60, 1, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"101\"},\"value\":true}"))?
+        assert sv.contains("\"kind\":\"saved\"") && sv.contains("\"id\":\"101\"")
+        let fv = bridge_send_ok(h1, bridge_cmd(8, 60, 1, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"101\"},\"value\":true}"))?
+        assert fv.contains("\"kind\":\"favorite\"") && fv.contains("\"id\":\"101\"")
+        let st = bridge_send_ok(h1, bridge_cmd(9, 60, 1, "settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"2\",\"disabled\":true}"))?
+        assert st.contains("\"kind\":\"settings\"") && st.contains("\"language\":\"fr\"") && st.contains("\"theme\":\"graphite\"") && st.contains("\"region\":\"FR\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 61): cold restart restores queue/saved/favorites/settings cleanly PAUSED.
+        let h2 = app_open(61, std.bytes.of_str(db))
+        assert h2 != 0
+        let restored_paused = std.hot.try_with_box_mut<WireBridge, bool>(h2) { bridge =>
+            bridge.session.model.active().is_none() && bridge.session.model.queue().len() == 2
+        } ?? false
+        assert restored_paused
+        let _ = bridge_send_ok(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"61\",\"op\":\"hello\",\"args\":{}}")?
+        let att2 = bridge_send_ok(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"61\",\"op\":\"attach\",\"args\":{}}")?
+        assert att2.contains("\"active\":null,\"playing\":null")
+        let q2 = bridge_send_ok(h2, bridge_cmd(3, 61, 1, "queue.list", "{}"))?
+        assert q2.contains("\"track_id\":\"101\"") && q2.contains("\"track_id\":\"102\"")
+        assert !q2.contains("\"track_id\":\"42\"") && !q2.contains("\"track_id\":\"43\"")
+        let saved2 = bridge_send_ok(h2, bridge_cmd(4, 61, 1, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\"}"))?
+        assert saved2.contains("\"total\":\"1\"") && saved2.contains("\"id\":\"101\"") && saved2.contains("\"favorite\":true")
+        let settings2 = bridge_send_ok(h2, bridge_cmd(5, 61, 1, "settings.get", "{}"))?
+        assert settings2.contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\"]}")
+        // Explicit playback.play resumes the restored selection on demand.
+        let play2 = bridge_send_ok(h2, bridge_cmd(6, 61, 1, "playback.play", "{}"))?
+        assert play2.contains("\"kind\":\"playback\"") && play2.contains("\"id\":\"101\"") && play2.contains("\"serial\":\"1\"")
+        assert wire_close(h2)
+
+        // Corrupt checkpoint file is refused on app_open.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert app_open(62, std.bytes.of_str(db)) == 0
+    }
+}

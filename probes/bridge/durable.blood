@@ -53,6 +53,40 @@ pub fn persistent_open(session: u64, input: [u8]) -> u64 {
     provide { std.sys.FsSys, std.sys.SystemFs } { open_checkpoint(session, path) }
 }
 
+priv fn open_app_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
+    let state = storage.load(path, session) catch {
+        bsqlite.Error.NotFound => {
+            storage.Restored {
+                library: vehicoule.Library.new(),
+                sessions: vehicoule.Sessions.new(session),
+                metadata: vehicoule.Metadata.new(),
+                history: vehicoule.History.new(0),
+                resources: storage.Resources.new()
+            }
+        }
+        e => return open_failed(e)
+    }
+    let settings_copy = state.resources.settings.clone()
+    let model = app.Application.restore_with_settings(
+        move state.library, move state.sessions, move state.metadata, move settings_copy
+    )
+    let checkpoint = Checkpoint { path: path.clone(), history: move state.history, resources: move state.resources }
+    let bridge = WireBridge {
+        session: app.WireSession.new(move model), pending: .None, checkpoint: .Some(move checkpoint)
+    }
+    match std.hot.try_box_new<WireBridge>(move bridge) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_app_open")
+pub fn app_open(session: u64, input: [u8]) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { open_app_checkpoint(session, path) }
+}
+
 priv fn persist(mut checkpoint: Checkpoint, model: app.Application) -> bool needs { std.sys.Fs } {
     let prior = checkpoint.resources.settings.clone()
     checkpoint.resources.settings = model.settings_view().to_owned()

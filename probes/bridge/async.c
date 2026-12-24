@@ -86,6 +86,7 @@ static struct {
   bool started;
   bool simulate_open_failure;
   bool shell;
+  bool clean_app;
   size_t path_len;
   uint8_t path[4096];
   bool stop_requested;
@@ -251,9 +252,15 @@ static void *vca_owner_main(void *unused) {
     start_error = VCA_ERR_ENTER;
   } else {
     if (!g.simulate_open_failure) {
-      if (g.path_len) handle = vc_persistent_open(g.session, g.path, g.path_len);
-      else if (g.shell) handle = vc_shell_open(g.session);
-      else handle = g.wire ? vc_wire_open(g.session) : vc_open(g.session);
+      if (g.path_len) {
+        handle = g.clean_app
+                     ? vc_app_open(g.session, g.path, g.path_len)
+                     : vc_persistent_open(g.session, g.path, g.path_len);
+      } else if (g.shell) {
+        handle = vc_shell_open(g.session);
+      } else {
+        handle = g.wire ? vc_wire_open(g.session) : vc_open(g.session);
+      }
     }
     if (handle == 0) {
       start_error = VCA_ERR_OPEN;
@@ -285,7 +292,8 @@ static void *vca_owner_main(void *unused) {
 }
 
 static int32_t start_owner(uint64_t session, vca_listener listener,
-                           wire_listener wire, bool simulate_open_failure, bool shell,
+                           wire_listener wire, bool simulate_open_failure,
+                           bool shell, bool clean_app,
                            const uint8_t *path, size_t path_len) {
   if (!listener && !wire) return VCA_ERR_ARG;
 
@@ -296,6 +304,7 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
   }
   g.session = session;
   g.shell = shell;
+  g.clean_app = clean_app;
   g.path_len = path_len;
   if (path_len) memcpy(g.path, path, path_len);
   g.simulate_open_failure = simulate_open_failure;
@@ -335,21 +344,27 @@ static int32_t start_owner(uint64_t session, vca_listener listener,
 }
 
 int32_t vca_start(uint64_t session, vca_listener listener, bool simulate_open_failure) {
-  return start_owner(session, listener, NULL, simulate_open_failure, false, NULL, 0);
+  return start_owner(session, listener, NULL, simulate_open_failure, false, false, NULL, 0);
 }
 
 int32_t vca_wire_start(uint64_t session, wire_listener listener) {
-  return start_owner(session, NULL, listener, false, false, NULL, 0);
+  return start_owner(session, NULL, listener, false, false, false, NULL, 0);
 }
 
 int32_t vca_shell_start(uint64_t session, wire_listener listener) {
-  return start_owner(session, NULL, listener, false, true, NULL, 0);
+  return start_owner(session, NULL, listener, false, true, false, NULL, 0);
 }
 
 int32_t vca_persistent_start(uint64_t session, wire_listener listener,
                             const uint8_t *path, size_t len) {
   if (!path || !len || len > sizeof(g.path)) return VCA_ERR_ARG;
-  return start_owner(session, NULL, listener, false, true, path, len);
+  return start_owner(session, NULL, listener, false, true, false, path, len);
+}
+
+int32_t vca_app_start(uint64_t session, wire_listener listener,
+                      const uint8_t *path, size_t path_len) {
+  if (!path || !path_len || path_len > sizeof(g.path)) return VCA_ERR_ARG;
+  return start_owner(session, NULL, listener, false, false, true, path, path_len);
 }
 
 static int64_t enqueue(int32_t kind, uint64_t recording, bool value,

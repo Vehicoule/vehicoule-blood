@@ -25,6 +25,7 @@ class WireOwner {
     int session, {
     bool shell = false,
     String? checkpoint,
+    bool cleanApp = false,
   }) {
     final start = lib
         .lookupFunction<
@@ -81,7 +82,7 @@ class WireOwner {
                 Pointer<Uint8>,
                 int,
               )
-            >('vca_persistent_start');
+            >(cleanApp ? 'vca_app_start' : 'vca_persistent_start');
         final path = utf8.encode(checkpoint);
         if (path.isEmpty || path.length > 4096)
           throw ArgumentError('Checkpoint path');

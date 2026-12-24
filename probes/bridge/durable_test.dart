@@ -807,6 +807,123 @@ Future<void> main(List<String> args) async {
     if (w6.readAsStringSync() != 'damaged') {
       throw StateError('Overwrote damaged M6 W6 file');
     }
+
+    // Production cleanApp entry point (vca_app_start -> vc_app_open):
+    // starts empty and paused, persists mutations, and restores cleanly paused
+    // on cold restart without fixture tracks or auto-play.
+    final appPath = selectShellPath(dir.path, 'probe-clean-app');
+    final appFile = File(appPath);
+    final appFirst = WireOwner(lib, 71, checkpoint: appPath, cleanApp: true);
+    try {
+      final client = BridgeClient(appFirst.exchange);
+      try {
+        await client.connect('71');
+        final initial = await client.attach();
+        if (initial.active != null || initial.playing != null) {
+          throw StateError(
+            'cleanApp fresh launch was not paused: active=${initial.active} playing=${initial.playing}',
+          );
+        }
+        final q0 = await client.queueList();
+        if (q0.entries.isNotEmpty) {
+          throw StateError('cleanApp fresh launch had non-empty queue: ${q0.entries}');
+        }
+        final saved0 = await client.savedPage(start: '0', limit: '10');
+        if (saved0.total != '0' || saved0.rows.isNotEmpty) {
+          throw StateError('cleanApp fresh launch had non-empty library: $saved0');
+        }
+        final enq1 = await client.enqueueTrack('101');
+        final enq2 = await client.enqueueTrack('102');
+        final played = await client.play(enq1.entry);
+        if (!played.changed ||
+            played.playing?.id != '101' ||
+            played.active == null) {
+          throw StateError('cleanApp playback.play failed: $played');
+        }
+        final saved = await client.setSaved(ItemRef('track', '101'), true);
+        if (!saved.changed || saved.saved != true) {
+          throw StateError('cleanApp save.set failed: $saved');
+        }
+        final fav = await client.setFavorite(ItemRef('track', '101'), true);
+        if (!fav.changed || fav.item?.id != '101') {
+          throw StateError('cleanApp favorite.set failed: $fav');
+        }
+        final st = await client.setSettings(
+          language: 'fr',
+          theme: 'graphite',
+          region: 'FR',
+          providerId: '2',
+          disabled: true,
+        );
+        if (!st.changed || st.settings?.region != 'FR') {
+          throw StateError('cleanApp settings.set failed: $st');
+        }
+        if (enq2.trackId != '102' || !appFile.existsSync()) {
+          throw StateError('cleanApp mutations did not persist');
+        }
+      } finally {
+        await client.close();
+        client.detach();
+      }
+    } finally {
+      await appFirst.close();
+    }
+
+    // Cold restart with cleanApp: true restores queue, library, favorites and
+    // settings while keeping playback cleanly paused (active == null).
+    final appSecond = WireOwner(lib, 72, checkpoint: appPath, cleanApp: true);
+    try {
+      final client = BridgeClient(appSecond.exchange);
+      try {
+        await client.connect('72');
+        final restored = await client.attach();
+        if (restored.active != null || restored.playing != null) {
+          throw StateError(
+            'cleanApp cold restart auto-played: active=${restored.active} playing=${restored.playing}',
+          );
+        }
+        final q = await client.queueList();
+        if (q.entries.map((e) => e.trackId).join(',') != '101,102') {
+          throw StateError('cleanApp restart queue mismatch: ${q.entries}');
+        }
+        final page = await client.savedPage(start: '0', limit: '10');
+        if (page.total != '1' ||
+            page.rows.single.item.id != '101' ||
+            !page.rows.single.favorite) {
+          throw StateError('cleanApp restart saved_page mismatch: $page');
+        }
+        final settings = await client.getSettings();
+        if (settings.language != 'fr' ||
+            settings.theme != 'graphite' ||
+            settings.region != 'FR' ||
+            settings.disabledProviders.join(',') != '2') {
+          throw StateError('cleanApp restart settings mismatch: $settings');
+        }
+        final resumedPlay = await client.play(q.entries.first.entry);
+        if (!resumedPlay.changed ||
+            resumedPlay.playing?.id != '101' ||
+            resumedPlay.active == null) {
+          throw StateError('cleanApp explicit play after restart failed: $resumedPlay');
+        }
+      } finally {
+        await client.close();
+        client.detach();
+      }
+    } finally {
+      await appSecond.close();
+    }
+
+    appFile.writeAsStringSync('damaged');
+    try {
+      final unexpected = WireOwner(lib, 73, checkpoint: appPath, cleanApp: true);
+      await unexpected.close();
+      throw Exception('Opened corrupt cleanApp checkpoint');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (appFile.readAsStringSync() != 'damaged') {
+      throw StateError('Overwrote damaged cleanApp file');
+    }
   } finally {
     dir.deleteSync(recursive: true);
   }
@@ -824,5 +941,8 @@ Future<void> main(List<String> args) async {
   );
   print(
     'PASS durable owner M6 Wave 6: queue.move/mode, playlists, bookmarks, cold restart and rollback',
+  );
+  print(
+    'PASS durable owner cleanApp: empty paused launch, persistence, paused cold restart and corruption refusal',
   );
 }
