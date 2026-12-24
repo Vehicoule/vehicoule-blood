@@ -43,10 +43,11 @@ Future<void> main() async {
     ], await rootBundle.loadString('fonts/OFL.txt'));
   });
   final android = defaultTargetPlatform == .android;
-  final macos = defaultTargetPlatform == .macOS;
   if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
 
-  final useBloodHost = (macos && _hostMode != 'pigeon') || (android && _hostMode == 'blood');
+  // The consolidated client is Blood-first on every platform; `pigeon` is an
+  // explicit escape hatch for the legacy reference path.
+  final useBloodHost = _hostMode != 'pigeon';
   if (useBloodHost) {
     runApp(
       BloodHostApp(
