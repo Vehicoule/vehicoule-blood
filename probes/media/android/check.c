@@ -363,3 +363,40 @@ JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_DownloadFallbackCheck_down
     blood_thread_leave();
     return trap ? -1 : (jlong)code;
 }
+
+// Async streaming decoder cancellation deadline + late-frame rejection runs the
+// whole two-session scenario synchronously on the media-check worker thread.
+// Returns 0 on full pass, the Blood step code on failure, -1 on trap or bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_DecoderDeadlineCheck_runDeadlineCheck(
+        JNIEnv *env, jclass type, jbyteArray path, jlong fastPosMs, jlong latePosMs) {
+    (void)type;
+    char db[4096];
+    if (fastPosMs <= 0 || latePosMs <= 0 || latePosMs >= fastPosMs
+            || !copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) {
+        return -1;
+    }
+    int64_t code = vc_decoder_deadline_check((const uint8_t *)db, strlen(db),
+            (uint64_t)fastPosMs, (uint64_t)latePosMs);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}
+
+// Restored duplicate-occurrence queue wired into real MediaSession skip controls
+// runs the whole three-session scenario synchronously on the media-check worker
+// thread. Returns 0 on full pass, the Blood step code on failure, -1 on trap or
+// bad input.
+JNIEXPORT jlong JNICALL Java_org_vehicoule_mediacheck_QueueMediaSessionCheck_runQueueMediaSessionCheck(
+        JNIEnv *env, jclass type, jbyteArray path, jlong skipNextPosMs, jlong skipPrevPosMs) {
+    (void)type;
+    char db[4096];
+    if (skipNextPosMs <= 0 || skipPrevPosMs <= 0
+            || !copy_path(env, path, db, sizeof(db)) || blood_thread_enter() != 0) {
+        return -1;
+    }
+    int64_t code = vc_queue_mediasession_check((const uint8_t *)db, strlen(db),
+            (uint64_t)skipNextPosMs, (uint64_t)skipPrevPosMs);
+    int trap = blood_last_trap_code();
+    blood_thread_leave();
+    return trap ? -1 : (jlong)code;
+}

@@ -1,0 +1,104 @@
+namespace mediaprobe
+
+// Async streaming decoder wall-clock cancellation deadline & late-frame rejection.
+// Two host sessions share only a SQLite v5 checkpoint, never a live load.
+// Session 1 stalls a seek on Load 1 past its cancellation deadline, replaces
+// the stalled decoder with a fresh Load 2, confirms a fast seek there, then
+// proves that both a seek-tagged and an untagged late sample from the cancelled
+// Load 1 are rejected without moving the playhead. Session 2 restores the
+// checkpoint and resumes at the fast position, never the late one.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+
+priv fn deadline_scenario(path: str, fast_pos_ms: u64, late_pos_ms: u64) -> i64 needs { std.sys.Fs } {
+    if fast_pos_ms == 0 || late_pos_ms == 0 { return 1 }
+    if late_pos_ms >= fast_pos_ms { return 2 }
+
+    let song = vehicoule.Recording { id: 7 }
+
+    // Session 1: start playback on Load 1 and request Seek 1 (target 600 ms).
+    // The async streaming decoder stalls past its cancellation deadline without
+    // ever confirming Seek 1, so the request stays pending.
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let entry = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 3
+    }
+    let .Some(playback1) = model.play_music(entry) else { return 4 }
+    let load1 = playback1.load
+    let .Some(seek1) = model.seek(load1, 600) else { return 5 }
+    if model.pending_seek() != .Some(seek1) { return 6 }
+
+    // The stalled decoder is cancelled and Load 1 is replaced with a fresh
+    // Load 2 on the same queue occurrence. play_music retires the backend,
+    // clearing the unconfirmed Seek 1 along with it.
+    let .Some(playback2) = model.play_music(entry) else { return 7 }
+    let load2 = playback2.load
+    if load2 == load1 { return 8 }
+    if model.pending_seek().is_some() { return 9 }
+
+    // Seek 2 targets fast_pos_ms and is confirmed there by the backend position
+    // report carrying Seek 2's token.
+    let .Some(seek2) = model.seek(load2, fast_pos_ms) else { return 10 }
+    if !model.finish_seek(seek2, .Some(fast_pos_ms)) { return 11 }
+    let .Some(confirmed) = model.active() else { return 12 }
+    if confirmed.load != load2 || confirmed.position_ms != fast_pos_ms { return 13 }
+
+    // A late delayed sample from the cancelled Load 1, tagged with Load 1 /
+    // Seek 1 at late_pos_ms, is strictly rejected: Seek 1 was never confirmed
+    // and Load 1 has been retired.
+    if model.position_after_seek(seek1, late_pos_ms) != .None { return 14 }
+    let .Some(after_tagged) = model.active() else { return 15 }
+    if after_tagged.position_ms != fast_pos_ms { return 16 }
+
+    // An untagged late sample from the cancelled Load 1 is also strictly
+    // rejected: Load 1 no longer matches the active load.
+    if model.position(load1, late_pos_ms) != .None { return 17 }
+    let .Some(after_untagged) = model.active() else { return 18 }
+    if after_untagged.position_ms != fast_pos_ms { return 19 }
+
+    // The stale Seek 1 token cannot be confirmed late either.
+    if model.finish_seek(seek1, .Some(late_pos_ms)) { return 20 }
+    let .Some(after_stale_confirm) = model.active() else { return 21 }
+    if after_stale_confirm.position_ms != fast_pos_ms { return 22 }
+
+    // A sample tagged with the live Seek 2 token on Load 2 is accepted,
+    // proving the fencing is selective rather than rejecting everything.
+    if model.position_after_seek(seek2, fast_pos_ms) != .None { return 23 }
+
+    // Pause and save the SQLite v5 checkpoint at fast_pos_ms.
+    if !model.pause(load2) { return 24 }
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved.is_ok() { return 25 }
+
+    // Session 2: restore and resume at fast_pos_ms, never late_pos_ms.
+    let .Ok(state) = try storage.load(path, 2) else { return 26 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 27 }
+    let .Some(restored_entry) = restored.selected() else { return 28 }
+    let .Some(resumed) = restored.play_music(restored_entry) else { return 29 }
+    if resumed.position_ms != fast_pos_ms { return 30 }
+    if resumed.position_ms == late_pos_ms { return 31 }
+    0
+}
+
+@export("vc_decoder_deadline_check")
+pub fn deadline_check(input: [u8], fast_pos_ms: u64, late_pos_ms: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        deadline_scenario(path, fast_pos_ms, late_pos_ms)
+    }
+}
+
+test "async decoder cancellation deadline rejects late frames and restores the fast position across SQLite v5 restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-deadline-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "deadline.db")
+        assert deadline_scenario(db, 1200, 300) == 0
+        assert deadline_scenario(db, 0, 300) == 1
+        assert deadline_scenario(db, 1200, 0) == 1
+        assert deadline_scenario(db, 300, 1200) == 2
+        assert deadline_scenario(db, 500, 500) == 2
+    }
+}

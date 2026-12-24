@@ -1,0 +1,149 @@
+namespace mediaprobe
+
+// Restored duplicate-occurrence queue wired into real OS MediaSession skip
+// controls. Three host sessions share only SQLite v5 checkpoints, never live
+// loads. Session 1 builds a queue with two distinct occurrences of the same
+// Recording plus one other Recording, selects the first occurrence and saves.
+// Session 2 restores, verifies every occurrence survived with its own Entry
+// serial, then walks A -> B -> C (the second duplicate, distinguished by
+// Entry serial, not Recording ID) -> B via manual skip commands while
+// rejecting replayed stale Session 1 commands. Session 3 cold-restarts on
+// item B at the skip-previous position with both duplicates still intact.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+
+priv fn queue_mediasession_scenario(path: str, skip_next_pos_ms: u64, skip_prev_pos_ms: u64) -> i64
+    needs { std.sys.Fs }
+{
+    if skip_next_pos_ms == 0 || skip_prev_pos_ms == 0 { return 1 }
+
+    let song7 = vehicoule.Recording { id: 7 }
+    let song8 = vehicoule.Recording { id: 8 }
+
+    // Session 1: enqueue Recording 7 (item A), Recording 8 (item B) and
+    // Recording 7 again (item C, a distinct occurrence with its own serial).
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let entry_a = model.enqueue(song7) catch {
+        vehicoule.QueueExhausted { .. } => return 2
+    }
+    let entry_b = model.enqueue(song8) catch {
+        vehicoule.QueueExhausted { .. } => return 3
+    }
+    let entry_c = model.enqueue(song7) catch {
+        vehicoule.QueueExhausted { .. } => return 4
+    }
+    if entry_a == entry_c { return 5 }
+
+    // Select item A, seek to 400 ms and confirm, then save the checkpoint.
+    let .Some(playback1) = model.play_music(entry_a) else { return 6 }
+    let load1 = playback1.load
+    let .Some(seek1) = model.seek(load1, 400) else { return 7 }
+    if !model.finish_seek(seek1, .Some(400)) { return 8 }
+    if !model.pause(load1) { return 9 }
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved.is_ok() { return 10 }
+
+    // Session 2: restore into a fresh host session ID.
+    let .Ok(state) = try storage.load(path, 2) else { return 11 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 12 }
+
+    // All three queue entries survive, each with its own distinct Entry serial.
+    let entries: Vec<vehicoule.Entry> = []
+    for entry in restored.queue() { entries.push(entry) }
+    if entries.len() != 3 { return 13 }
+    let item_a = entries[0]
+    let item_b = entries[1]
+    let item_c = entries[2]
+    if item_a == item_c { return 14 }
+    if restored.queued_track(item_a) != .Some(song7) { return 15 }
+    if restored.queued_track(item_b) != .Some(song8) { return 16 }
+    if restored.queued_track(item_c) != .Some(song7) { return 17 }
+
+    // The restored selection is item A, resuming at 400 ms.
+    let .Some(selected) = restored.selected() else { return 18 }
+    if selected != item_a { return 19 }
+    let .Some(playback_a) = restored.play_music(selected) else { return 20 }
+    if playback_a.position_ms != 400 { return 21 }
+    let load_a = playback_a.load
+
+    // Replayed stale Session 1 commands are rejected by the restored Session 2.
+    if !restored.play_music(entry_a).is_none() { return 22 }
+    if !restored.play_music(entry_b).is_none() { return 23 }
+    if !restored.play_music(entry_c).is_none() { return 24 }
+    if restored.position(load1, 999) != .None { return 25 }
+    if restored.next(load1).is_some() { return 26 }
+    if restored.previous(load1).is_some() { return 27 }
+
+    // OS skip_next: A -> B (Recording 8). The skip delegates to play_music,
+    // minting a fresh load and resetting the position to zero.
+    let .Some(playback_b) = restored.next(load_a) else { return 28 }
+    if playback_b.playing != .Music(item_b) { return 29 }
+    if playback_b.load == load_a { return 30 }
+    let load_b = playback_b.load
+    if restored.position(load_b, skip_next_pos_ms) != .Position(load_b) { return 31 }
+
+    // OS skip_next again: B -> C, the SECOND duplicate occurrence of
+    // Recording 7, distinguished by Entry serial, not by Recording ID.
+    let .Some(playback_c) = restored.next(load_b) else { return 32 }
+    if playback_c.playing != .Music(item_c) { return 33 }
+    if playback_c.playing == .Music(item_a) { return 34 }
+    let load_c = playback_c.load
+
+    // OS skip_previous: C -> B, back to the Recording 8 occurrence.
+    let .Some(playback_b2) = restored.previous(load_c) else { return 35 }
+    if playback_b2.playing != .Music(item_b) { return 36 }
+    let load_b2 = playback_b2.load
+    if restored.position(load_b2, skip_prev_pos_ms) != .Position(load_b2) { return 37 }
+
+    // Stale Session 1 commands stay rejected while Session 2 plays item B.
+    if restored.position(load1, 100) != .None { return 38 }
+    if restored.next(load1).is_some() { return 39 }
+    if restored.previous(load1).is_some() { return 40 }
+    let .Some(current) = restored.active() else { return 41 }
+    if current.load != load_b2 || current.position_ms != skip_prev_pos_ms { return 42 }
+
+    // Save the checkpoint with item B selected at skip_prev_pos_ms.
+    if !restored.pause(load_b2) { return 43 }
+    let saved2 = try storage.save(path, restored.library_view(), restored.sessions_view(),
+        restored.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved2.is_ok() { return 44 }
+
+    // Session 3: cold restart on item B at skip_prev_pos_ms with both
+    // duplicate occurrences of Recording 7 still intact in order.
+    let .Ok(state3) = try storage.load(path, 3) else { return 45 }
+    let third = app.Application.restore(move state3.library, move state3.sessions, move state3.metadata)
+    if !third.active().is_none() { return 46 }
+    let final_entries: Vec<vehicoule.Entry> = []
+    for entry in third.queue() { final_entries.push(entry) }
+    if final_entries.len() != 3 { return 47 }
+    if final_entries[0] == final_entries[2] { return 48 }
+    if third.queued_track(final_entries[0]) != .Some(song7) { return 49 }
+    if third.queued_track(final_entries[1]) != .Some(song8) { return 50 }
+    if third.queued_track(final_entries[2]) != .Some(song7) { return 51 }
+    let .Some(final_selected) = third.selected() else { return 52 }
+    if third.queued_track(final_selected) != .Some(song8) { return 53 }
+    let .Some(resumed) = third.play_music(final_selected) else { return 54 }
+    if resumed.position_ms != skip_prev_pos_ms { return 55 }
+    0
+}
+
+@export("vc_queue_mediasession_check")
+pub fn queue_mediasession_check(input: [u8], skip_next_pos_ms: u64, skip_prev_pos_ms: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        queue_mediasession_scenario(path, skip_next_pos_ms, skip_prev_pos_ms)
+    }
+}
+
+test "restored duplicate-occurrence queue walks A -> B -> C -> B via skip commands and cold-restarts on B across SQLite v5" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-queue-session-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "queue-session.db")
+        assert queue_mediasession_scenario(db, 1200, 800) == 0
+        assert queue_mediasession_scenario(db, 0, 800) == 1
+        assert queue_mediasession_scenario(db, 1200, 0) == 1
+    }
+}
