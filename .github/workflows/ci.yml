@@ -264,12 +264,27 @@ jobs:
           # Xcode's clang is the verified Wasm C compiler for the frozen probes.
           echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
           echo "WASM_CC=/usr/bin/clang" >> "$GITHUB_ENV"
-          if command -v wasm-ld >/dev/null 2>&1; then
-            wasm_ld=$(command -v wasm-ld)
-          else
-            # wasm-ld ships with LLVM; Homebrew is preinstalled on macOS runners.
-            brew install llvm
-            wasm_ld="$(brew --prefix llvm)/bin/wasm-ld"
+          wasm_ld=""
+          for candidate in "$(command -v wasm-ld 2>/dev/null || true)" /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/lld/bin/wasm-ld; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              wasm_ld="$candidate"
+              break
+            fi
+          done
+          if [ -z "$wasm_ld" ]; then
+            # Homebrew's llvm/lld bottles provide wasm-ld; the macOS runner image
+            # ships an llvm prefix without it, so install lld explicitly.
+            brew install llvm lld
+            for candidate in /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/lld/bin/wasm-ld; do
+              if [ -x "$candidate" ]; then
+                wasm_ld="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$wasm_ld" ] || [ ! -x "$wasm_ld" ]; then
+            echo "wasm-ld not found after installing llvm and lld" >&2
+            exit 1
           fi
           echo "WASM_LD=$wasm_ld" >> "$GITHUB_ENV"
           /usr/bin/clang --version
