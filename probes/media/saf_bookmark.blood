@@ -1,0 +1,322 @@
+namespace mediaprobe
+
+// Platform external file permission grant & revocation session backed by
+// app.LocalFiles, app.Application and SQLite v5. Mirrors the Android
+// ContentProvider URI grant lifecycle (SafUriGrantCheck) and the macOS
+// URL.bookmarkData lifecycle (bookmark.swift): initial handles are verified,
+// the platform revokes access while files stay on disk, Blood removes the
+// revoked handles and rejects stale verification callbacks, the platform
+// re-grants fresh handles at moved URIs, Blood relinks and persists, and a
+// cold restart confirms favorites, audio position and the named book passage
+// bookmark survived while expired handles stay absent until re-verified.
+
+priv const SAF_AUDIO_POSITION_MS: u64 = 650
+priv const SAF_BOOKMARK_NAME: str = "SAF bookmark"
+
+priv struct SafSession {
+    priv model: app.Application
+    priv catalog: vehicoule.Catalog
+    priv files: app.LocalFiles
+    priv song: vehicoule.Recording
+    priv edition: vehicoule.Edition
+    priv bookmark_id: vehicoule.BookmarkId
+}
+
+priv fn saf_item(s: SafSession, kind: u64) -> Option<vehicoule.Item> {
+    match kind {
+        1 => .Some(.Track(s.song))
+        2 => .Some(.Book(s.edition))
+        _ => .None
+    }
+}
+
+priv fn saf_open_inner(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let song = vehicoule.Recording { id: 51 }
+    let edition = vehicoule.Edition { id: 61 }
+    let track_item: vehicoule.Item = .Track(song)
+    let book_item: vehicoule.Item = .Book(edition)
+    let entry = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 0
+    }
+    if model.play_music(entry).is_none() { return 0 }
+    let _ = model.save(track_item)
+    let _ = model.set_favorite(track_item, true)
+    let _ = model.save(book_item)
+    let _ = model.set_favorite(book_item, true)
+    let state = SafSession {
+        model: move model,
+        catalog: vehicoule.Catalog.for_host(),
+        files: app.LocalFiles.new(session),
+        song,
+        edition,
+        bookmark_id: vehicoule.BookmarkId { id: 61 }
+    }
+    match std.hot.try_box_new<SafSession>(move state) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_saf_open")
+pub fn saf_open(session: u64) -> u64 {
+    saf_open_inner(session)
+}
+
+priv fn saf_verify_inner(handle: u64, file_id: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let .Some(item) = saf_item(state, kind) else { return false }
+        let .Ok(receipt) = try state.files.begin(file_id, item) else { return false }
+        state.files.verified(mut state.catalog, receipt) catch {
+            app.StaleVerification {} => return false
+            vehicoule.SourceConflict { .. } => return false
+        }
+        state.catalog.resolve(item) == .Some(.File(file_id))
+    }
+    result ?? false
+}
+
+@export("vc_saf_verify")
+pub fn saf_verify(handle: u64, file_id: u64, kind: u64) -> bool {
+    saf_verify_inner(handle, file_id, kind)
+}
+
+priv fn saf_revoke_inner(handle: u64, file_id: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let .Some(item) = saf_item(state, kind) else { return false }
+        let .Ok(stale) = try state.files.begin(file_id, item) else { return false }
+        state.files.remove(mut state.catalog, file_id)
+        let refused = false
+        state.files.verified(mut state.catalog, stale) catch {
+            app.StaleVerification {} => { refused = true }
+            vehicoule.SourceConflict { .. } => return false
+        }
+        refused && state.catalog.resolve(item).is_none() && state.model.is_favorite(item)
+    }
+    result ?? false
+}
+
+@export("vc_saf_revoke")
+pub fn saf_revoke(handle: u64, file_id: u64, kind: u64) -> bool {
+    saf_revoke_inner(handle, file_id, kind)
+}
+
+priv fn saf_resolved_inner(handle: u64, kind: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<SafSession, u64>(handle) { state =>
+        let .Some(item) = saf_item(state, kind) else { return 0 }
+        match state.catalog.resolve(item) {
+            .Some(.File(id)) => id
+            _ => 0
+        }
+    }
+    result ?? 0
+}
+
+@export("vc_saf_resolved")
+pub fn saf_resolved(handle: u64, kind: u64) -> u64 {
+    saf_resolved_inner(handle, kind)
+}
+
+priv fn saf_is_favorite_inner(handle: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let .Some(item) = saf_item(state, kind) else { return false }
+        state.model.is_favorite(item)
+    }
+    result ?? false
+}
+
+@export("vc_saf_is_favorite")
+pub fn saf_is_favorite(handle: u64, kind: u64) -> bool {
+    saf_is_favorite_inner(handle, kind)
+}
+
+priv fn saf_set_position_inner(handle: u64, ms: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let .Some(current) = state.model.active() else { return false }
+        if current.playing is .Music(_) {
+            state.model.position(current.load, ms) == .Position(current.load)
+        } else { false }
+    }
+    result ?? false
+}
+
+@export("vc_saf_set_position")
+pub fn saf_set_position(handle: u64, ms: u64) -> bool {
+    saf_set_position_inner(handle, ms)
+}
+
+priv fn saf_set_bookmark_inner(handle: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let passage = vehicoule.Passage { section: 0, offset: 42 }
+        let location: vehicoule.BookmarkLocation = .Passage { edition: state.edition, passage }
+        let _ = state.model.mark_passage(state.edition, passage)
+        state.model.add_bookmark(state.bookmark_id, move SAF_BOOKMARK_NAME, location) == .BookmarkChanged(state.bookmark_id)
+    }
+    result ?? false
+}
+
+@export("vc_saf_set_bookmark")
+pub fn saf_set_bookmark(handle: u64) -> bool {
+    saf_set_bookmark_inner(handle)
+}
+
+priv fn saf_check_bookmark_inner(handle: u64) -> bool {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let .Some(saved) = state.model.bookmarks().get(state.bookmark_id) else { return false }
+        if saved.name != SAF_BOOKMARK_NAME { return false }
+        let .Some(anchor) = state.model.passage(state.edition) else { return false }
+        let expected: vehicoule.BookmarkLocation = .Passage { edition: state.edition, passage: anchor }
+        saved.location == expected
+    }
+    result ?? false
+}
+
+@export("vc_saf_check_bookmark")
+pub fn saf_check_bookmark(handle: u64) -> bool {
+    saf_check_bookmark_inner(handle)
+}
+
+priv fn saf_position_inner(handle: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<SafSession, u64>(handle) { state =>
+        state.model.sessions_view().music_ms()
+    }
+    result ?? 0
+}
+
+@export("vc_saf_position")
+pub fn saf_position(handle: u64) -> u64 {
+    saf_position_inner(handle)
+}
+
+priv fn saf_save_inner(handle: u64, path: str) -> bool needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<SafSession, bool>(handle) { state =>
+        let saved = try storage.save(path, state.model.library_view(), state.model.sessions_view(),
+            state.model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+        saved.is_ok()
+    }
+    result ?? false
+}
+
+@export("vc_saf_save")
+pub fn saf_save(handle: u64, input: [u8]) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } { saf_save_inner(handle, path) }
+}
+
+priv fn saf_restore_check_inner(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(state) = try storage.load(path, 2) else { return false }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    let track_item: vehicoule.Item = .Track(vehicoule.Recording { id: 51 })
+    let book_item: vehicoule.Item = .Book(vehicoule.Edition { id: 61 })
+    if !restored.is_favorite(track_item) || !restored.is_favorite(book_item) { return false }
+    if restored.items().len() != 2 { return false }
+    // Audio position survived at 650 ms.
+    if restored.sessions_view().music_ms() != SAF_AUDIO_POSITION_MS { return false }
+    // Named book passage bookmark survived.
+    let bookmark_id = vehicoule.BookmarkId { id: 61 }
+    let .Some(saved) = restored.bookmarks().get(bookmark_id) else { return false }
+    if saved.name != SAF_BOOKMARK_NAME { return false }
+    let edition = vehicoule.Edition { id: 61 }
+    let .Some(anchor) = restored.passage(edition) else { return false }
+    let expected: vehicoule.BookmarkLocation = .Passage { edition, passage: anchor }
+    if saved.location != expected { return false }
+    // Expired external handles stay absent until re-verified.
+    let catalog = vehicoule.Catalog.for_host()
+    if catalog.resolve(track_item).is_some() || catalog.resolve(book_item).is_some() { return false }
+    let files = app.LocalFiles.new(2)
+    let .Ok(t_receipt) = try files.begin(20, track_item) else { return false }
+    files.verified(mut catalog, t_receipt) catch {
+        app.StaleVerification {} => return false
+        vehicoule.SourceConflict { .. } => return false
+    }
+    let .Ok(b_receipt) = try files.begin(21, book_item) else { return false }
+    files.verified(mut catalog, b_receipt) catch {
+        app.StaleVerification {} => return false
+        vehicoule.SourceConflict { .. } => return false
+    }
+    catalog.resolve(track_item) == .Some(.File(20)) && catalog.resolve(book_item) == .Some(.File(21))
+}
+
+@export("vc_saf_restore_check")
+pub fn saf_restore_check(input: [u8]) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } { saf_restore_check_inner(path) }
+}
+
+@export("vc_saf_close")
+pub fn saf_close(handle: u64) -> bool {
+    std.hot.try_box_drop<SafSession>(handle)
+}
+
+// Single-entry-point scenario for the native Blood test. Runs the same
+// grant/revoke/re-grant/cold-restart lifecycle entirely inside Blood.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+priv fn saf_bookmark_scenario(path: str) -> i64 needs { std.sys.Fs } {
+    // Phase 1: save & favorite both items, register initial handles (file IDs
+    // 10 and 11), record 650 ms audio position and the named bookmark, persist.
+    let handle = saf_open_inner(1)
+    if handle == 0 { return 1 }
+    if !saf_verify_inner(handle, 10, 1) { return 2 }
+    if !saf_verify_inner(handle, 11, 2) { return 3 }
+    if saf_resolved_inner(handle, 1) != 10 { return 4 }
+    if saf_resolved_inner(handle, 2) != 11 { return 5 }
+    if !saf_is_favorite_inner(handle, 1) || !saf_is_favorite_inner(handle, 2) { return 6 }
+    if !saf_set_position_inner(handle, SAF_AUDIO_POSITION_MS) { return 7 }
+    if saf_position_inner(handle) != SAF_AUDIO_POSITION_MS { return 8 }
+    if !saf_set_bookmark_inner(handle) { return 9 }
+    if !saf_check_bookmark_inner(handle) { return 10 }
+    if !saf_save_inner(handle, path) { return 11 }
+    if !std.hot.try_box_drop<SafSession>(handle) { return 12 }
+
+    // Phase 2: platform revokes access. Blood removes the revoked handles,
+    // rejects a stale verification callback, and confirms source resolution
+    // is cleared while favorites and the bookmark remain intact.
+    let handle2 = saf_open_inner(1)
+    if handle2 == 0 { return 13 }
+    // Re-verify the same handles in the new session to set up revocation.
+    if !saf_verify_inner(handle2, 10, 1) { return 14 }
+    if !saf_verify_inner(handle2, 11, 2) { return 15 }
+    if !saf_revoke_inner(handle2, 10, 1) { return 16 }
+    if !saf_revoke_inner(handle2, 11, 2) { return 17 }
+    if saf_resolved_inner(handle2, 1) != 0 { return 18 }
+    if saf_resolved_inner(handle2, 2) != 0 { return 19 }
+    if !saf_is_favorite_inner(handle2, 1) || !saf_is_favorite_inner(handle2, 2) { return 20 }
+    if !std.hot.try_box_drop<SafSession>(handle2) { return 21 }
+
+    // Phase 3: platform re-grants fresh handles at moved URIs (file IDs 20
+    // and 21). Blood verifies and relinks, then persists.
+    let handle3 = saf_open_inner(1)
+    if handle3 == 0 { return 22 }
+    if !saf_verify_inner(handle3, 20, 1) { return 23 }
+    if !saf_verify_inner(handle3, 21, 2) { return 24 }
+    if saf_resolved_inner(handle3, 1) != 20 { return 25 }
+    if saf_resolved_inner(handle3, 2) != 21 { return 26 }
+    if !saf_is_favorite_inner(handle3, 1) || !saf_is_favorite_inner(handle3, 2) { return 27 }
+    if !saf_set_position_inner(handle3, SAF_AUDIO_POSITION_MS) { return 28 }
+    if !saf_set_bookmark_inner(handle3) { return 29 }
+    if !saf_save_inner(handle3, path) { return 30 }
+    if !std.hot.try_box_drop<SafSession>(handle3) { return 31 }
+
+    // Phase 4: cold restart confirms favorites, 650 ms position and the
+    // named bookmark survived; expired handles stay absent until re-verified.
+    if !saf_restore_check_inner(path) { return 32 }
+    0
+}
+
+@export("vc_saf_bookmark_check")
+pub fn android_saf_bookmark_check(input: [u8]) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { saf_bookmark_scenario(path) }
+}
+
+test "SAF bookmark grant, revocation, relink and cold restart preserve favorites, position and named bookmark across SQLite v5" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-saf-bookmark-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "saf-bookmark.db")
+        assert saf_bookmark_scenario(db) == 0
+    }
+}

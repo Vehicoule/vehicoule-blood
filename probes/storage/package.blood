@@ -1,0 +1,12 @@
+Package {
+    name: "storageprobe"
+    entry: "storageprobe.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+    ffi: Ffi { symbols: ["vc_storage_dense_step", "vc_storage_android_migration_check", "vc_storage_sync_check", "vc_storage_crash_check"] }
+    deps: [
+        Dep { name: "vehicoule" }
+        Dep { name: "app" }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

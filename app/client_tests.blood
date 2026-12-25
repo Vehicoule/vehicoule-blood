@@ -1,0 +1,78 @@
+namespace app
+
+test "attach reads the initial snapshot for the single active client" {
+    let sessions = vehicoule.Sessions.new(1)
+    let track = vehicoule.Recording { id: 3 }
+    let queued = sessions.enqueue(track)?
+    let .Some(playback) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(vehicoule.Library.new(), move sessions)
+    let first = app.attach()?
+    assert first.snapshot.active == .Some(playback)
+    assert first.snapshot.playing == .Some(.Track(track))
+    assert app.attached(first.client)
+    let second = app.attach()?
+    assert !app.attached(first.client)
+    assert app.attached(second.client)
+    assert second.snapshot == first.snapshot
+}
+
+test "a stale client is refused with a typed refusal that leaves state untouched" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let retired = app.attach()?
+    assert retired.snapshot.active == .None && retired.snapshot.playing == .None
+    let current = app.attach()?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 7 })
+    assert app.client_favorite(retired.client, item, true) == .Refused(.Stale)
+    assert !app.is_favorite(item)
+    assert app.client_favorite(current.client, item, true) == .Applied(.Favorite(item))
+    assert app.is_favorite(item)
+    assert app.client_favorite(current.client, item, true) == .Applied(.None)
+    assert app.client_favorite(current.client, item, false) == .Applied(.Favorite(item))
+    assert !app.is_favorite(item)
+    assert app.client_favorite(retired.client, item, true) == .Refused(.Stale)
+    assert !app.is_favorite(item)
+}
+
+test "reattaching after missed events reconverges from a fresh snapshot" {
+    let sessions = vehicoule.Sessions.new(1)
+    let track = vehicoule.Recording { id: 5 }
+    let queued = sessions.enqueue(track)?
+    let .Some(playback) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(vehicoule.Library.new(), move sessions)
+    let stale = app.attach()?
+    assert app.position(playback.load, 150) == .Position(playback.load)
+    let fresh = app.attach()?
+    assert !app.attached(stale.client)
+    let .Some(before) = stale.snapshot.active else { fail NotFound {} }
+    let .Some(now) = fresh.snapshot.active else { fail NotFound {} }
+    assert before.position_ms == 0 && now.position_ms == 150
+    assert now.load == before.load && now.playing == before.playing
+    assert fresh.snapshot.playing == .Some(.Track(track))
+    assert app.snapshot(stale.client) == .None
+    let .Some(read) = app.snapshot(fresh.client) else { fail NotFound {} }
+    assert read == fresh.snapshot
+    let item: vehicoule.Item = .Track(track)
+    assert app.client_favorite(stale.client, item, true) == .Refused(.Stale)
+    assert !app.is_favorite(item)
+}
+
+test "exhaustion cannot wrap or invalidate the current attachment" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    app.client_generation = std.u64.MAX - 1
+    let last = app.attach()?
+    assert (try app.attach()).is_err()
+    assert app.attached(last.client)
+}
+
+test "restart and explicit detach retire commands even when the generation matches" {
+    let old = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let retired = old.attach()?
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let live = app.attach()?
+    assert !app.detach(retired.client)
+    assert app.client_favorite(retired.client, .Album(1), true) == .Refused(.Stale)
+    assert app.detach(live.client)
+    assert app.snapshot(live.client).is_none()
+    assert app.client_favorite(live.client, .Album(1), true) == .Refused(.Stale)
+    assert !app.is_favorite(.Album(1))
+}

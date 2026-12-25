@@ -1,0 +1,27 @@
+namespace app
+
+test "merging a duplicate preserves the surviving local entry and rejects stale bindings" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(41))
+    let p = vehicoule.Playlist { id: 7 }
+    let song = vehicoule.Recording { id: 8 }
+    let _ = model.create_playlist(p, "Mix")
+    let _ = model.append_many(p, [song, song])
+    let .Some(revision) = model.playlist_revision(p) else { fail NotFound {} }
+    let a = vehicoule.Occurrence { id: vehicoule.OccurrenceId { replica: 1, serial: 1 }, recording: song }
+    let b = vehicoule.Occurrence { id: vehicoule.OccurrenceId { replica: 1, serial: 2 }, recording: song }
+    let c = vehicoule.Occurrence { id: vehicoule.OccurrenceId { replica: 2, serial: 1 }, recording: song }
+    let old = edit_entry(model, p, 0)?
+    let retained = edit_entry(model, p, 1)?
+    let bindings: Map<vehicoule.PlaylistEntry, vehicoule.OccurrenceId> = Map.new()
+    bindings.insert(old, a.id)
+    bindings.insert(retained, b.id)
+    let .Resolved { occurrences } = model.sync_playlist(p, revision, [a, b], bindings, [b, c]) else { fail NotFound {} }
+    assert occurrences.len() == 2 && occurrences[0] == b && occurrences[1] == c
+    assert edit_entry(model, p, 0)? == retained && edit_entry(model, p, 1)? != old
+    let .Some(fresh) = model.playlist_revision(p) else { fail NotFound {} }
+    assert fresh != revision
+    let before = model.library_view().encode()
+    assert model.sync_playlist(p, revision, [a, b], bindings, []) == .Conflict
+    assert model.sync_playlist(p, fresh, [a, b], bindings, []) == .Conflict
+    assert model.library_view().encode() == before
+}

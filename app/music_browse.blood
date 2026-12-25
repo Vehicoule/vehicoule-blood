@@ -1,0 +1,144 @@
+namespace app
+
+// Bounded paged browsing over the music catalogue. Artist and album pages walk
+// host-supplied identity slices in their stable order; disc and track pages
+// read the album's borrowed occurrences. Rows carry typed identities, never
+// matched by name, and display strings resolve through point lookups
+// (Music.artist, Music.album, Application.track_info). A page allocates only
+// its own rows, capped by MAX_BROWSE_PAGE; the full list is never copied.
+
+/// Caps the rows one page returns, bounding per-page allocation.
+pub const MAX_BROWSE_PAGE: u64 = 128
+
+/// Availability of an album's occurrence list. Unknown keeps an unregistered
+/// album identity distinct from a known album whose list is still pending or
+/// legitimately empty.
+@derive(Copy, Eq)
+pub enum BrowseStatus {
+    Unknown
+    Pending
+    Ready
+}
+
+/// One artist row in the supplied order. known is false when Music holds no
+/// info for the identity; the display name resolves through Music.artist.
+@derive(Copy, Eq)
+pub struct ArtistRow {
+    pub artist: vehicoule.Artist
+    pub known: bool
+}
+
+/// One album row. artist is None only when Music does not know the album.
+@derive(Copy, Eq)
+pub struct AlbumRow {
+    pub album: u64
+    pub artist: Option<vehicoule.Artist>
+}
+
+/// One occurrence row on a disc. A repeated recording stays distinct through
+/// its own disc and track numbers; known reports Metadata coverage.
+@derive(Copy, Eq)
+pub struct TrackRow {
+    pub occurrence: vehicoule.TrackOccurrence
+    pub known: bool
+}
+
+@derive(Eq)
+pub struct ArtistPage {
+    pub rows: Vec<ArtistRow>
+    pub total: u64
+    pub has_more: bool
+}
+
+@derive(Eq)
+pub struct AlbumPage {
+    pub rows: Vec<AlbumRow>
+    pub total: u64
+    pub has_more: bool
+}
+
+@derive(Eq)
+pub struct DiscPage {
+    pub status: BrowseStatus
+    pub discs: Vec<Option<u32>>
+    pub total: u64
+    pub has_more: bool
+}
+
+@derive(Eq)
+pub struct TrackPage {
+    pub status: BrowseStatus
+    pub rows: Vec<TrackRow>
+    pub total: u64
+    pub has_more: bool
+}
+
+/// Page through host-supplied artist identities in their stable order.
+/// Identities Music does not know stay in place with known = false.
+pub fn artist_page(music: vehicoule.Music, artists: [vehicoule.Artist], start: u64, limit: u64) -> ArtistPage {
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let rows: Vec<ArtistRow> = Vec.new()
+    let i = start
+    while i < artists.len() && rows.len() < cap {
+        let artist = artists[i]
+        rows.push(ArtistRow { artist, known: music.artist(artist).is_some() })
+        i += 1
+    }
+    ArtistPage { rows, total: artists.len(), has_more: i < artists.len() }
+}
+
+/// Page through host-supplied album identities in their stable order.
+pub fn album_page(music: vehicoule.Music, albums: [u64], start: u64, limit: u64) -> AlbumPage {
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let rows: Vec<AlbumRow> = Vec.new()
+    let i = start
+    while i < albums.len() && rows.len() < cap {
+        let id = albums[i]
+        let artist: Option<vehicoule.Artist> = .None
+        if music.album(id) is .Some(info) { artist = .Some(info.artist) }
+        rows.push(AlbumRow { album: id, artist })
+        i += 1
+    }
+    AlbumPage { rows, total: albums.len(), has_more: i < albums.len() }
+}
+
+/// Page directly through the sorted disc index built at tracklist refresh.
+pub fn disc_page(music: vehicoule.Music, album: u64, start: u64, limit: u64) -> DiscPage {
+    if music.album(album).is_none() {
+        return DiscPage { status: .Unknown, discs: Vec.new(), total: 0, has_more: false }
+    }
+    let .Some(index) = music.discs(album) else {
+        return DiscPage { status: .Pending, discs: Vec.new(), total: 0, has_more: false }
+    }
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let discs: Vec<Option<u32>> = Vec.new()
+    let i = start
+    while i < index.len() && discs.len() < cap {
+        discs.push(index[i])
+        i += 1
+    }
+    DiscPage { status: .Ready, discs, total: index.len(), has_more: i < index.len() }
+}
+
+/// Page through one disc's occurrences in tracklist order. Repeated recordings
+/// keep their own rows. A disc without occurrences is Ready and empty, distinct
+/// from an unknown album or a pending list.
+pub fn disc_track_page(app: Application, music: vehicoule.Music, album: u64, disc: Option<u32>, start: u64, limit: u64) -> TrackPage {
+    if music.album(album).is_none() {
+        return TrackPage { status: .Unknown, rows: Vec.new(), total: 0, has_more: false }
+    }
+    let .Some(occurrences) = music.occurrences(album) else {
+        return TrackPage { status: .Pending, rows: Vec.new(), total: 0, has_more: false }
+    }
+    let cap = std.num.min(limit, MAX_BROWSE_PAGE)
+    let rows: Vec<TrackRow> = Vec.new()
+    let total = 0u64
+    for occurrence in occurrences {
+        if occurrence.disc_number != disc { continue }
+        if total >= start && rows.len() < cap {
+            rows.push(TrackRow { occurrence, known: app.track_info(occurrence.recording).is_some() })
+        }
+        total += 1
+    }
+    TrackPage { status: .Ready, rows, total, has_more: total > start + rows.len() }
+}

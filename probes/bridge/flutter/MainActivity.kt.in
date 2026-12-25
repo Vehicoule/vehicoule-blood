@@ -1,0 +1,599 @@
+package org.vehicoule.bloodprobe
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.Looper
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import kotlin.math.PI
+import kotlin.math.sin
+
+class MainActivity : FlutterActivity() {
+    private var audioBridge: AudioBridge? = null
+
+    override fun configureFlutterEngine(engine: FlutterEngine) {
+        super.configureFlutterEngine(engine)
+        MethodChannel(engine.dartExecutor.binaryMessenger, "bloodprobe/support")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "directory") result.success(noBackupFilesDir.absolutePath)
+                else result.notImplemented()
+            }
+        val bridge = AudioBridge(this)
+        audioBridge = bridge
+        MethodChannel(engine.dartExecutor.binaryMessenger, "bloodprobe/audio")
+            .setMethodCallHandler(bridge)
+        EventChannel(engine.dartExecutor.binaryMessenger, "bloodprobe/audio_events")
+            .setStreamHandler(bridge)
+    }
+
+    override fun cleanUpFlutterEngine(engine: FlutterEngine) {
+        audioBridge?.release()
+        audioBridge = null
+        super.cleanUpFlutterEngine(engine)
+    }
+
+    override fun onDestroy() {
+        audioBridge?.release()
+        audioBridge = null
+        super.onDestroy()
+    }
+}
+
+/// Real Android audio bridge: AudioTrack streaming a quiet sine wave, AudioManager
+/// focus, and a MediaSession whose controller callbacks round-trip to Dart over
+/// the bloodprobe/audio_events EventChannel. Pure Android SDK; no dependencies.
+class AudioBridge(
+    private val appContext: Context,
+) : MethodChannel.MethodCallHandler,
+    EventChannel.StreamHandler,
+    AudioManager.OnAudioFocusChangeListener {
+
+    companion object {
+        private const val SAMPLE_RATE = 44100
+        private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_STEREO
+        private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        private const val SINE_FREQ = 440.0
+        private const val SINE_AMPLITUDE = 0.08
+        private const val CHUNK_FRAMES = 2048
+        private const val SESSION_TAG = "vehicoule-bloodprobe"
+
+        // PlaybackState states (android.media.session.PlaybackState).
+        private const val STATE_PLAYING = 3
+        private const val STATE_PAUSED = 2
+
+        // AudioTrack play states (android.media.AudioTrack).
+        private const val PLAYSTATE_STOPPED = 1
+    }
+
+    private val audioManager =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
+
+    @Volatile private var eventSink: EventChannel.EventSink? = null
+
+    // AudioTrack state (guarded by stateLock).
+    private var audioTrack: AudioTrack? = null
+    private var streamThread: Thread? = null
+    @Volatile private var streamRunning = false
+    private var playing = false
+    private var framesWritten = 0L
+    private var positionMs = 0L
+    private var seekBaseMs = 0L
+    private var seekBaseFrames = 0L
+    private var durationMs = 0L
+    private var title = ""
+    private var artist = ""
+    @Volatile private var gain = 1.0f
+
+    // MediaSession state (guarded by stateLock).
+    private var mediaSession: MediaSession? = null
+    private var sessionActive = false
+
+    // Audio focus state (guarded by stateLock).
+    private var focusRequest: AudioFocusRequest? = null
+
+    // −− EventChannel.StreamHandler −−
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        eventSink = events
+    }
+
+    override fun onCancel(arguments: Any?) {
+        eventSink = null
+    }
+
+    // −− MethodChannel.MethodCallHandler −−
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            when (call.method) {
+                "start" -> result.success(doStart(call.arguments as? Map<*, *>))
+                "pause" -> result.success(doPause(call.arguments as? Map<*, *>))
+                "seek" -> result.success(doSeek(call.arguments as? Map<*, *>))
+                "updateTrack" -> result.success(doUpdateTrack(call.arguments as? Map<*, *>))
+                "status" -> result.success(doStatus())
+                "dispatchSessionEvent" ->
+                    result.success(doDispatchSessionEvent(call.arguments as? Map<*, *>))
+                else -> result.notImplemented()
+            }
+        } catch (error: Throwable) {
+            result.error("audio_bridge", error.message, null)
+        }
+    }
+
+    // −− Audio focus −−
+
+    override fun onAudioFocusChange(focusChange: Int) {
+        mainHandler.post {
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    synchronized(stateLock) { gain = 0.0f }
+                    applyGain()
+                    sendEvent(mapOf("action" to "focus_loss"))
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    synchronized(stateLock) { gain = 0.0f }
+                    applyGain()
+                    doPauseInternal()
+                    sendEvent(mapOf("action" to "focus_transient"))
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    synchronized(stateLock) { gain = 0.2f }
+                    applyGain()
+                    sendEvent(mapOf("action" to "focus_duck", "gain" to 0.2))
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    synchronized(stateLock) { gain = 1.0f }
+                    applyGain()
+                    sendEvent(mapOf("action" to "focus_gain", "gain" to 1.0))
+                }
+            }
+        }
+    }
+
+    private fun requestFocus(): Boolean {
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attributes)
+            .setOnAudioFocusChangeListener(this, mainHandler)
+            .build()
+        val granted = audioManager.requestAudioFocus(request) ==
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        synchronized(stateLock) {
+            focusRequest = request
+        }
+        return granted
+    }
+
+    private fun abandonFocus() {
+        synchronized(stateLock) {
+            val request = focusRequest
+            focusRequest = null
+            if (request != null) audioManager.abandonAudioFocusRequest(request)
+        }
+    }
+
+    // −− Foreground service −−
+
+    /// Promotes the playback to a mediaPlayback foreground service so frame
+    /// streaming survives activity backgrounding. Called whenever audible
+    /// playback starts; refuses cleanly when the system denies the start.
+    private fun startForegroundService() {
+        val session = synchronized(stateLock) { mediaSession } ?: return
+        val intent = Intent(appContext, BloodAudioService::class.java).apply {
+            putExtra(BloodAudioService.EXTRA_SESSION_TOKEN, session.sessionToken)
+            putExtra(BloodAudioService.EXTRA_TITLE, synchronized(stateLock) { title })
+            putExtra(BloodAudioService.EXTRA_ARTIST, synchronized(stateLock) { artist })
+        }
+        try {
+            appContext.startForegroundService(intent)
+        } catch (_: Throwable) {
+            // Background start restrictions: playback continues in-process and
+            // status() keeps reporting foregroundActive false.
+        }
+    }
+
+    private fun stopForegroundService() {
+        try {
+            appContext.stopService(Intent(appContext, BloodAudioService::class.java))
+        } catch (_: Throwable) {
+        }
+    }
+
+    // −− AudioTrack −−
+
+    private fun ensureAudioTrackLocked() {
+        if (audioTrack != null) return
+        val bufferSize = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT
+        ).coerceAtLeast(CHUNK_FRAMES * 4)
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(CHANNEL_CONFIG)
+            .setEncoding(AUDIO_FORMAT)
+            .build()
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(attributes)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    private fun startStreamThreadLocked() {
+        if (streamRunning) return
+        val track = audioTrack ?: return
+        streamRunning = true
+        streamThread = Thread({
+            val chunk = ShortArray(CHUNK_FRAMES * 2)
+            var phase = 0.0
+            val amplitude = (Short.MAX_VALUE * SINE_AMPLITUDE).toInt()
+            val step = 2.0 * PI * SINE_FREQ / SAMPLE_RATE
+            while (streamRunning) {
+                val isPlaying = synchronized(stateLock) { playing }
+                if (!isPlaying) {
+                    try { Thread.sleep(5) } catch (_: InterruptedException) {}
+                    continue
+                }
+                val currentGain = gain
+                for (i in 0 until CHUNK_FRAMES) {
+                    val sample = (sin(phase) * amplitude * currentGain).toInt().toShort()
+                    chunk[i * 2] = sample
+                    chunk[i * 2 + 1] = sample
+                    phase += step
+                    if (phase > 2.0 * PI) phase -= 2.0 * PI
+                }
+                val written = track.write(chunk, 0, chunk.size)
+                if (written > 0) {
+                    synchronized(stateLock) {
+                        framesWritten += written / 2
+                        positionMs = seekBaseMs +
+                            (framesWritten - seekBaseFrames) * 1000 / SAMPLE_RATE
+                    }
+                }
+            }
+        }, "bloodprobe-audio")
+        streamThread?.start()
+    }
+
+    private fun stopStreamThreadLocked() {
+        streamRunning = false
+        streamThread?.let { thread ->
+            try { thread.join(500) } catch (_: InterruptedException) {}
+        }
+        streamThread = null
+    }
+
+    private fun applyGain() {
+        val track = synchronized(stateLock) { audioTrack }
+        track?.setStereoVolume(gain, gain)
+    }
+
+    // −− MediaSession −−
+
+    private fun ensureMediaSessionLocked() {
+        if (mediaSession != null) return
+        val session = MediaSession(appContext, SESSION_TAG)
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() {
+                mainHandler.post {
+                    doPlayInternal()
+                    sendEvent(mapOf("action" to "play"))
+                }
+            }
+
+            override fun onPause() {
+                mainHandler.post {
+                    doPauseInternal()
+                    sendEvent(mapOf("action" to "pause"))
+                }
+            }
+
+            override fun onSeekTo(pos: Long) {
+                mainHandler.post {
+                    doSeekInternal(pos)
+                    sendEvent(mapOf("action" to "seek", "positionMs" to pos))
+                }
+            }
+
+            override fun onSkipToNext() {
+                mainHandler.post {
+                    sendEvent(mapOf("action" to "skip_next"))
+                }
+            }
+
+            override fun onSkipToPrevious() {
+                mainHandler.post {
+                    sendEvent(mapOf("action" to "skip_previous"))
+                }
+            }
+        }, mainHandler)
+        session.setFlags(
+            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+        )
+        mediaSession = session
+    }
+
+    private fun updateMetadataLocked() {
+        val session = mediaSession ?: return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+            .build()
+        session.setMetadata(metadata)
+    }
+
+    private fun updatePlaybackStateLocked() {
+        val session = mediaSession ?: return
+        val state = if (playing) STATE_PLAYING else STATE_PAUSED
+        val actions = PlaybackState.ACTION_PLAY or
+            PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or
+            PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS
+        val playbackState = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(state, positionMs, 1.0f)
+            .build()
+        session.setPlaybackState(playbackState)
+    }
+
+    // −− Internal transport controls (called on the main thread) −−
+
+    private fun doPlayInternal() {
+        synchronized(stateLock) {
+            if (playing) return
+            ensureAudioTrackLocked()
+            ensureMediaSessionLocked()
+            playing = true
+            audioTrack?.play()
+            startStreamThreadLocked()
+            sessionActive = true
+            mediaSession?.isActive = true
+            updatePlaybackStateLocked()
+        }
+        startForegroundService()
+    }
+
+    private fun doPauseInternal() {
+        synchronized(stateLock) {
+            if (!playing) return
+            playing = false
+            audioTrack?.pause()
+            updatePlaybackStateLocked()
+        }
+    }
+
+    private fun doSeekInternal(pos: Long) {
+        synchronized(stateLock) {
+            positionMs = pos.coerceIn(0, if (durationMs > 0) durationMs else pos)
+            seekBaseMs = positionMs
+            seekBaseFrames = framesWritten
+            updatePlaybackStateLocked()
+        }
+    }
+
+    // −− Method implementations −−
+
+    private fun doStart(args: Map<*, *>?): Map<String, Any?> {
+        synchronized(stateLock) {
+            title = args?.get("title") as? String ?: ""
+            artist = args?.get("artist") as? String ?: ""
+            durationMs = (args?.get("durationMs") as? Number)?.toLong() ?: 0L
+            positionMs = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
+            seekBaseMs = positionMs
+            seekBaseFrames = framesWritten
+        }
+        val granted = requestFocus()
+        synchronized(stateLock) {
+            ensureAudioTrackLocked()
+            ensureMediaSessionLocked()
+            updateMetadataLocked()
+            playing = true
+            sessionActive = true
+            mediaSession?.isActive = true
+            audioTrack?.play()
+            startStreamThreadLocked()
+            updatePlaybackStateLocked()
+        }
+        startForegroundService()
+        synchronized(stateLock) {
+            return mapOf(
+                "playing" to true,
+                "focusGranted" to granted,
+                "sessionActive" to sessionActive,
+                "playState" to (audioTrack?.playState ?: PLAYSTATE_STOPPED),
+                "framesWritten" to framesWritten,
+            )
+        }
+    }
+
+    private fun doPause(args: Map<*, *>?): Map<String, Any?> {
+        val pos = (args?.get("positionMs") as? Number)?.toLong()
+        synchronized(stateLock) {
+            if (pos != null) {
+                positionMs = pos
+                seekBaseMs = pos
+                seekBaseFrames = framesWritten
+            }
+            playing = false
+            audioTrack?.pause()
+            updatePlaybackStateLocked()
+            return mapOf(
+                "playing" to false,
+                "framesWritten" to framesWritten,
+                "positionMs" to positionMs,
+            )
+        }
+    }
+
+    private fun doSeek(args: Map<*, *>?): Map<String, Any?> {
+        val pos = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
+        synchronized(stateLock) {
+            positionMs = pos.coerceIn(0, if (durationMs > 0) durationMs else pos)
+            seekBaseMs = positionMs
+            seekBaseFrames = framesWritten
+            updatePlaybackStateLocked()
+            return mapOf("positionMs" to positionMs)
+        }
+    }
+
+    /// Applies a queue transition pushed from Dart: swaps the track metadata,
+    /// restarts the position base and republishes the MediaSession metadata,
+    /// playback state and foreground-service notification so the OS reflects
+    /// the new track title. Before the first start this only records state;
+    /// the metadata and playback-state helpers no-op without a session.
+    private fun doUpdateTrack(args: Map<*, *>?): Map<String, Any?> {
+        val active: Boolean
+        synchronized(stateLock) {
+            title = args?.get("title") as? String ?: title
+            artist = args?.get("artist") as? String ?: artist
+            durationMs = (args?.get("durationMs") as? Number)?.toLong() ?: durationMs
+            positionMs = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
+            seekBaseMs = positionMs
+            seekBaseFrames = framesWritten
+            updateMetadataLocked()
+            updatePlaybackStateLocked()
+            active = sessionActive
+        }
+        // Re-starting the foreground service reposts the notification with
+        // the new title and artist once a playback session is live.
+        if (active) startForegroundService()
+        synchronized(stateLock) {
+            return mapOf(
+                "title" to title,
+                "artist" to artist,
+                "positionMs" to positionMs,
+            )
+        }
+    }
+
+    private fun doStatus(): Map<String, Any?> {
+        synchronized(stateLock) {
+            val track = audioTrack
+            val playbackState = if (playing) STATE_PLAYING else STATE_PAUSED
+            // Read the title back from the real MediaSession metadata so
+            // acceptance verifies what the OS actually publishes.
+            val nowPlayingTitle = mediaSession?.controller?.metadata
+                ?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+            return mapOf(
+                "playing" to playing,
+                "sessionActive" to sessionActive,
+                "playbackState" to playbackState,
+                "playState" to (track?.playState ?: PLAYSTATE_STOPPED),
+                "framesWritten" to framesWritten,
+                "positionMs" to positionMs,
+                "gain" to gain.toDouble(),
+                "foregroundActive" to BloodAudioService.foregroundActive,
+                "nowPlayingTitle" to nowPlayingTitle,
+            )
+        }
+    }
+
+    private fun doDispatchSessionEvent(args: Map<*, *>?): Map<String, Any?> {
+        val action = args?.get("action") as? String ?: return mapOf("ok" to false)
+        val session = synchronized(stateLock) { mediaSession }
+        when (action) {
+            "pause" -> {
+                session?.controller?.transportControls?.pause()
+            }
+            "play" -> {
+                if (session == null) {
+                    mainHandler.post {
+                        doPlayInternal()
+                        sendEvent(mapOf("action" to "play"))
+                    }
+                } else {
+                    session.controller.transportControls.play()
+                }
+            }
+            "seek" -> {
+                val pos = (args["positionMs"] as? Number)?.toLong() ?: 0L
+                session?.controller?.transportControls?.seekTo(pos)
+            }
+            "skip_next" -> {
+                session?.controller?.transportControls?.skipToNext()
+            }
+            "skip_previous" -> {
+                session?.controller?.transportControls?.skipToPrevious()
+            }
+            "focus_duck" -> {
+                mainHandler.post {
+                    synchronized(stateLock) { gain = 0.2f }
+                    applyGain()
+                    sendEvent(mapOf("action" to "focus_duck", "gain" to 0.2))
+                }
+            }
+            "focus_transient" -> {
+                mainHandler.post {
+                    synchronized(stateLock) { gain = 0.0f }
+                    applyGain()
+                    doPauseInternal()
+                    sendEvent(mapOf("action" to "focus_transient"))
+                }
+            }
+            "focus_gain" -> {
+                mainHandler.post {
+                    synchronized(stateLock) { gain = 1.0f }
+                    applyGain()
+                    sendEvent(mapOf("action" to "focus_gain", "gain" to 1.0))
+                }
+            }
+            else -> return mapOf("ok" to false)
+        }
+        return mapOf("ok" to true)
+    }
+
+    // −− Event delivery −−
+
+    private fun sendEvent(event: Map<String, Any?>) {
+        val sink = eventSink ?: return
+        mainHandler.post { sink.success(event) }
+    }
+
+    // −− Lifecycle −−
+
+    fun release() {
+        synchronized(stateLock) {
+            playing = false
+            stopStreamThreadLocked()
+            audioTrack?.let { track ->
+                try { track.stop() } catch (_: Throwable) {}
+                try { track.release() } catch (_: Throwable) {}
+            }
+            audioTrack = null
+            mediaSession?.let { session ->
+                try { session.isActive = false } catch (_: Throwable) {}
+                try { session.release() } catch (_: Throwable) {}
+            }
+            mediaSession = null
+            sessionActive = false
+        }
+        stopForegroundService()
+        abandonFocus()
+        eventSink = null
+    }
+}

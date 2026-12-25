@@ -1,0 +1,102 @@
+namespace ffiprobe
+
+extern service Probe {
+    fn echo(input: [u8], mut out: [u8]) -> i64 = "probe_echo"
+}
+
+// Failure codes matching probe.c.
+const ERR_INPUT_TOO_LONG: i64 = -2
+const ERR_OUTPUT_SHORT: i64 = -3
+
+const INPUT_CAP: u64 = 256
+
+/// Calls probe_echo once and verifies the return code and echoed bytes.
+/// Returns an error description on mismatch, or "" on success.
+priv fn check_echo(input: [u8], out_cap: u64, want: i64) -> str needs { Probe } {
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(out_cap, 0xCD)
+        let got = Probe.echo(input, mut out)
+        if got != want {
+            return "return code: got $got, want $want"
+        }
+        // Neither a refusal nor a successful short write may touch the tail.
+        let written = if got > 0 { got.to_u64() } else { 0u64 }
+        for i in written..out_cap {
+            if out[i] != 0xCD { return "unexpected write at byte $i" }
+        }
+        if got > 0 {
+            let n = got.to_u64()
+            for i in 0..n {
+                if out[i] != input[i] {
+                    return "byte $i: got ${out[i]}, want ${input[i]}"
+                }
+            }
+        }
+        ""
+    }
+}
+
+test "echo round-trips a short string" {
+    provide { Probe } {
+        let input = std.bytes.of_str("hello").view_of()
+        assert check_echo(input, 8, 5) == ""
+    }
+}
+
+test "echo accepts empty input" {
+    provide { Probe } {
+        let input = std.bytes.of_str("").view_of()
+        assert check_echo(input, 0, 0) == ""
+    }
+}
+
+test "echo accepts exact-fit output" {
+    provide { Probe } {
+        let input = std.bytes.of_str("hello").view_of()
+        assert check_echo(input, 5, 5) == ""
+    }
+}
+
+test "echo rejects a short output buffer" {
+    provide { Probe } {
+        let input = std.bytes.of_str("hello").view_of()
+        assert check_echo(input, 3, ERR_OUTPUT_SHORT) == ""
+    }
+}
+
+test "echo rejects zero-cap output with non-empty input" {
+    provide { Probe } {
+        let input = std.bytes.of_str("x").view_of()
+        assert check_echo(input, 0, ERR_OUTPUT_SHORT) == ""
+    }
+}
+
+test "echo accepts input at the cap" {
+    provide { Probe, std.mem.Arena } {
+        let input: [u8] = std.slice.new<u8>(INPUT_CAP, 0xAB)
+        assert check_echo(input, INPUT_CAP, INPUT_CAP.to_i64()) == ""
+    }
+}
+
+test "echo rejects input over the cap" {
+    provide { Probe, std.mem.Arena } {
+        let input: [u8] = std.slice.new<u8>(INPUT_CAP + 1, 0xAB)
+        assert check_echo(input, INPUT_CAP + 1, ERR_INPUT_TOO_LONG) == ""
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Probe, std.mem.Arena } {
+        let hello = std.bytes.of_str("hello").view_of()
+        if check_echo(hello, 8, 5) != "" { return 1 }
+        if check_echo(hello, 5, 5) != "" { return 2 }
+        if check_echo(hello, 3, ERR_OUTPUT_SHORT) != "" { return 3 }
+        let empty = std.bytes.of_str("").view_of()
+        if check_echo(empty, 0, 0) != "" { return 4 }
+        let at_cap: [u8] = std.slice.new<u8>(INPUT_CAP, 0xAB)
+        if check_echo(at_cap, INPUT_CAP, INPUT_CAP.to_i64()) != "" { return 5 }
+        let over_cap: [u8] = std.slice.new<u8>(INPUT_CAP + 1, 0xAB)
+        if check_echo(over_cap, INPUT_CAP + 1, ERR_INPUT_TOO_LONG) != "" { return 6 }
+    }
+    0
+}

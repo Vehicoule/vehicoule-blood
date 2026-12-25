@@ -1,0 +1,52 @@
+namespace rendercheck
+
+priv struct LibraryHost {
+    surface: ui.android.Surface<MusicAction>
+    app: MusicLibrary
+}
+
+/// Stock Vulkan skips images and system symbols. Use the shared missing-art fallback.
+priv fn open_library_host(light: bool, french: bool) -> Option<LibraryHost> {
+    let fixture = music_fixture(light, french, ui.ImageId { raw: 0 }, ui.ImageId { raw: 0 }) catch { vehicoule.SourceConflict { .. } => return .None, vehicoule.QueueExhausted {} => return .None }
+    fixture.android = true
+    .Some(LibraryHost {
+        surface: ui.android.Surface.new<MusicAction>(128, if light { .Light } else { .Dark }),
+        app: fixture,
+    })
+}
+
+/// Replay the diagnostic viewport before the first Library frame.
+priv fn enter_library(mut state: Activity) -> bool {
+    let .Some(host) = open_library_host(state.sample.light, state.sample.french) else { return false }
+    let resize = ui.engine.HostEvent {
+        kind: ui.engine.EV_RESIZE, mods: 0u32,
+        a: (state.surface.inner.window.slab.v.vw * 16.0).to_i32(),
+        b: (state.surface.inner.window.slab.v.vh * 16.0).to_i32(),
+        t_ns: 0u64,
+    }
+    ui.android.route(mut host.surface.inner.window, mut host.app, resize)
+    state.library = .Some(host)
+    true
+}
+
+/// Do not forward the opening tap into the newly created scene.
+priv fn route_library_event(mut state: Activity, event: Option<ui.engine.HostEvent>, handle: u64) -> u32 needs { ui.WindowHost } {
+    let .Some(host) = std.mem.take(mut state.library) else { return 0 }
+    if event is .Some(ev) {
+        if ev.kind == ui.engine.EV_RESIZE {
+            ui.android.route(mut state.surface.inner.window, mut state.sample, ev)
+        }
+        ui.android.route(mut host.surface.inner.window, mut host.app, ev)
+    }
+    if host.app.diagnostics {
+        let width = ui.nonneg_f32(state.surface.inner.window.slab.v.vw - 48.0)
+        wrap_chapter(mut state.sample, handle, width)
+        state.surface.inner.window.invalidate()
+        state.surface.frame(state.sample, handle)
+        return state.surface.requests(0, false)
+    }
+    host.surface.frame(host.app, handle)
+    let bits = host.surface.requests(0, false)
+    state.library = .Some(host)
+    bits
+}

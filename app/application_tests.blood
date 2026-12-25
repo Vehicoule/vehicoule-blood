@@ -1,0 +1,172 @@
+namespace app
+
+@derive(Copy)
+priv struct Row {
+    entry: vehicoule.PlaylistEntry
+    item: vehicoule.Item
+}
+
+priv fn row(app: Application, playlist: vehicoule.Playlist, slot: u64) -> Row fails { NotFound } {
+    let .Some(tracks) = app.tracks(playlist) else { fail NotFound {} }
+    if slot >= tracks.len() { fail NotFound {} }
+    Row { entry: tracks[slot].entry, item: .Track(tracks[slot].track) }
+}
+
+test "a favorite survives view replacement while a duplicate keeps playing" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 8 }
+    let track = vehicoule.Recording { id: 3 }
+    library.append(playlist, track)
+    library.append(playlist, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let first = sessions.enqueue(track)?
+    let second = sessions.enqueue(track)?
+    let .Some(old) = sessions.play_music(first) else { fail NotFound {} }
+    let .Some(current) = sessions.play_music(second) else { fail NotFound {} }
+    let app = Application.new(move library, move sessions)
+    let result: vehicoule.Item = .Track(track)
+    {
+        let visible = row(app, playlist, 0)?
+        assert !app.is_favorite(visible.item)
+        assert app.set_favorite(visible.item, true) == .Favorite(result)
+    }
+    assert app.active() == .Some(current)
+    let .Some(playing) = app.playing_item() else { fail NotFound {} }
+    assert playing == result && app.is_favorite(playing)
+    assert app.position(old.load, 900) == .None
+    assert app.position(current.load, 150) == .Position(current.load)
+    assert app.position(current.load, 150) == .None
+    assert app.set_favorite(result, true) == .None
+    let a = row(app, playlist, 0)?
+    let b = row(app, playlist, 1)?
+    assert a.entry != b.entry && app.is_favorite(a.item) && app.is_favorite(b.item)
+    assert app.is_favorite(result) && !app.is_favorite(.Album(track.id))
+    let .Some(restored) = app.active() else { fail NotFound {} }
+    assert restored.playing == .Music(second) && restored.load == current.load && restored.position_ms == 150
+    assert app.set_favorite(b.item, false) == .Favorite(result)
+    assert !app.is_favorite(a.item) && !app.is_favorite(result)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn favorite_count(app: Application, playlist: vehicoule.Playlist) -> u64 {
+    let .Some(tracks) = app.tracks(playlist) else { return 0 }
+    let count = 0u64
+    for row in tracks {
+        if app.is_favorite(.Track(row.track)) { count += 1 }
+    }
+    count
+}
+
+test "reading application rows borrows the playlist" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    for i in 0..1_000 { library.append(playlist, vehicoule.Recording { id: i % 2 }) }
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let _ = app.set_favorite(.Track(vehicoule.Recording { id: 1 }), true)
+    assert favorite_count(app, playlist) == 500
+}
+
+pub fn bench_favorites_10k(mut b: std.perf.Bencher) -> u64 {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    for i in 0..10_000 {
+        let track = vehicoule.Recording { id: i }
+        library.append(playlist, track)
+        if i % 2 == 0 { library.set_favorite(.Track(track), true) }
+    }
+    let app = Application.new(move library, vehicoule.Sessions.new(1))
+    let total = 0u64
+    while b.step() {
+        let count = favorite_count(app, playlist)
+        assert count == 5_000
+        total += count
+    }
+    total
+}
+
+test "paused and replaced loads cannot refresh time controls" {
+    let cut = vehicoule.Cut { id: 2 }
+    let old = vehicoule.Sessions.new(10)
+    let .Some(retired) = old.play_video(cut) else { fail NotFound {} }
+    old.pause()
+    let paused = Application.new(vehicoule.Library.new(), move old)
+    assert paused.playing_item().is_none()
+    assert paused.position(retired.load, 12) == .None
+    let fresh = vehicoule.Sessions.new(11)
+    let .Some(current) = fresh.play_video(cut) else { fail NotFound {} }
+    let app = Application.new(vehicoule.Library.new(), move fresh)
+    assert app.playing_item() == .Some(.Video(cut))
+    assert app.position(retired.load, 12) == .None
+    assert app.active() == .Some(current)
+    assert app.position(current.load, 12) == .Position(current.load)
+}
+
+test "deleting one playlist row preserves its playing duplicate and shared state" {
+    let library = vehicoule.Library.new()
+    let playlist = vehicoule.Playlist { id: 1 }
+    let track = vehicoule.Recording { id: 3 }
+    library.append(playlist, track)
+    library.append(playlist, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(track)?
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(move library, move sessions)
+    let first = row(app, playlist, 0)?
+    let second = row(app, playlist, 1)?
+    let _ = app.save(first.item)
+    let _ = app.set_favorite(first.item, true)
+    assert app.remove_entry(playlist, first.entry) == .PlaylistEdited(playlist)
+    assert app.remove_entry(playlist, first.entry) == .None
+    let remaining = row(app, playlist, 0)?
+    assert remaining.entry == second.entry && remaining.item == first.item
+    assert app.is_favorite(remaining.item) && app.items().len() == 1
+    assert app.active() == .Some(active)
+}
+
+test "reordering preserves row keys, shared metadata and playback" {
+    let lib = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 1 }
+    let track = vehicoule.Recording { id: 5 }
+    lib.append(p, track)
+    lib.append(p, track)
+    let sessions = vehicoule.Sessions.new(1)
+    let queued = sessions.enqueue(track)?
+    let .Some(active) = sessions.play_music(queued) else { fail NotFound {} }
+    let app = Application.new(move lib, move sessions)
+    assert app.track_info(track).is_none()
+    let info = vehicoule.TrackInfo { title: "Lumière", artist: "A", artwork: .None }
+    assert app.set_track_info(track, info.clone()) == .TrackInfoChanged(track)
+    assert app.set_track_info(track, move info) == .None
+    let a = row(app, p, 0)?
+    let b = row(app, p, 1)?
+    assert app.move_entry(p, b.entry, .Some(a.entry)) == .PlaylistEdited(p)
+    assert app.move_entry(p, b.entry, .Some(a.entry)) == .None
+    let .Some(rows) = app.tracks(p) else { fail NotFound {} }
+    assert rows[0].entry == b.entry && rows[1].entry == a.entry
+    for r in rows {
+        let .Some(details) = app.track_info(r.track) else { fail NotFound {} }
+        assert details.title == "Lumière"
+    }
+    assert app.items().len() == 0 && app.active() == .Some(active)
+}
+
+test "structured credits retain provider spelling and unknown artist identity" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let song = vehicoule.Recording { id: 3 }
+    let artist = vehicoule.Artist { id: 1 }
+    let info = vehicoule.TrackInfo {
+        title: "Echo", artist: "A feat. B", artwork: .None,
+        credits: [
+            vehicoule.ArtistCredit { name: "A", artist: .Some(artist) },
+            vehicoule.ArtistCredit { name: "B" }
+        ],
+        duration_ms: .Some(123000), isrc: .Some("USABC2600001"), explicit: .Some(false)
+    }
+    assert model.set_track_info(song, move info) == .TrackInfoChanged(song)
+    let .Some(row) = model.track_info(song) else { fail NotFound {} }
+    assert row.artist == "A feat. B" && row.credits.len() == 2
+    assert row.credits[0].artist == .Some(artist)
+    assert row.credits[1].artist.is_none() && row.credits[1].name == "B"
+    assert row.duration_ms == .Some(123000) && row.explicit == .Some(false)
+    assert model.items().is_empty()
+}

@@ -1,0 +1,200 @@
+namespace mediaprobe
+
+// Local file permission revocation, move and relink session backed by app.LocalFiles.
+
+priv struct RelinkSession {
+    priv model: app.Application
+    priv catalog: vehicoule.Catalog
+    priv files: app.LocalFiles
+    priv song: vehicoule.Recording
+    priv edition: vehicoule.Edition
+}
+
+priv fn relink_item(s: RelinkSession, kind: u64) -> Option<vehicoule.Item> {
+    match kind {
+        1 => .Some(.Track(s.song))
+        2 => .Some(.Book(s.edition))
+        _ => .None
+    }
+}
+
+priv fn relink_open_inner(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let song = vehicoule.Recording { id: 3 }
+    let edition = vehicoule.Edition { id: 8 }
+    let entry = model.enqueue(song) catch {
+        vehicoule.QueueExhausted { .. } => return 0
+    }
+    if model.play_music(entry).is_none() { return 0 }
+    let _ = model.save(.Track(song))
+    let _ = model.set_favorite(.Track(song), true)
+    let _ = model.save(.Book(edition))
+    let _ = model.set_favorite(.Book(edition), true)
+    let state = RelinkSession {
+        model: move model,
+        catalog: vehicoule.Catalog.for_host(),
+        files: app.LocalFiles.new(session),
+        song,
+        edition
+    }
+    match std.hot.try_box_new<RelinkSession>(move state) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_relink_open")
+pub fn relink_open(session: u64) -> u64 {
+    relink_open_inner(session)
+}
+
+priv fn relink_verify_inner(handle: u64, file_id: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<RelinkSession, bool>(handle) { state =>
+        let .Some(item) = relink_item(state, kind) else { return false }
+        let .Ok(receipt) = try state.files.begin(file_id, item) else { return false }
+        state.files.verified(mut state.catalog, receipt) catch {
+            app.StaleVerification {} => return false
+            vehicoule.SourceConflict { .. } => return false
+        }
+        state.catalog.resolve(item) == .Some(.File(file_id))
+    }
+    result ?? false
+}
+
+@export("vc_relink_verify")
+pub fn relink_verify(handle: u64, file_id: u64, kind: u64) -> bool {
+    relink_verify_inner(handle, file_id, kind)
+}
+
+priv fn relink_revoke_inner(handle: u64, file_id: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<RelinkSession, bool>(handle) { state =>
+        let .Some(item) = relink_item(state, kind) else { return false }
+        let .Ok(stale) = try state.files.begin(file_id, item) else { return false }
+        state.files.remove(mut state.catalog, file_id)
+        let refused = false
+        state.files.verified(mut state.catalog, stale) catch {
+            app.StaleVerification {} => { refused = true }
+            vehicoule.SourceConflict { .. } => return false
+        }
+        refused && state.catalog.resolve(item).is_none() && state.model.is_favorite(item)
+    }
+    result ?? false
+}
+
+@export("vc_relink_revoke")
+pub fn relink_revoke(handle: u64, file_id: u64, kind: u64) -> bool {
+    relink_revoke_inner(handle, file_id, kind)
+}
+
+priv fn relink_resolved_inner(handle: u64, kind: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<RelinkSession, u64>(handle) { state =>
+        let .Some(item) = relink_item(state, kind) else { return 0 }
+        match state.catalog.resolve(item) {
+            .Some(.File(id)) => id
+            _ => 0
+        }
+    }
+    result ?? 0
+}
+
+@export("vc_relink_resolved")
+pub fn relink_resolved(handle: u64, kind: u64) -> u64 {
+    relink_resolved_inner(handle, kind)
+}
+
+priv fn relink_is_favorite_inner(handle: u64, kind: u64) -> bool {
+    let result = std.hot.try_with_box_mut<RelinkSession, bool>(handle) { state =>
+        let .Some(item) = relink_item(state, kind) else { return false }
+        state.model.is_favorite(item)
+    }
+    result ?? false
+}
+
+@export("vc_relink_is_favorite")
+pub fn relink_is_favorite(handle: u64, kind: u64) -> bool {
+    relink_is_favorite_inner(handle, kind)
+}
+
+priv fn relink_save_inner(handle: u64, path: str) -> bool needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<RelinkSession, bool>(handle) { state =>
+        let saved = try storage.save(path, state.model.library_view(), state.model.sessions_view(),
+            state.model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+        saved.is_ok()
+    }
+    result ?? false
+}
+
+@export("vc_relink_save")
+pub fn relink_save(handle: u64, input: [u8]) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } { relink_save_inner(handle, path) }
+}
+
+priv fn relink_restore_check_inner(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(state) = try storage.load(path, 2) else { return false }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    let track_item: vehicoule.Item = .Track(vehicoule.Recording { id: 3 })
+    let book_item: vehicoule.Item = .Book(vehicoule.Edition { id: 8 })
+    if !restored.is_favorite(track_item) || !restored.is_favorite(book_item) { return false }
+    if restored.items().len() != 2 { return false }
+    let catalog = vehicoule.Catalog.for_host()
+    if catalog.resolve(track_item).is_some() || catalog.resolve(book_item).is_some() { return false }
+    let files = app.LocalFiles.new(2)
+    let .Ok(t_receipt) = try files.begin(10, track_item) else { return false }
+    files.verified(mut catalog, t_receipt) catch {
+        app.StaleVerification {} => return false
+        vehicoule.SourceConflict { .. } => return false
+    }
+    let .Ok(b_receipt) = try files.begin(11, book_item) else { return false }
+    files.verified(mut catalog, b_receipt) catch {
+        app.StaleVerification {} => return false
+        vehicoule.SourceConflict { .. } => return false
+    }
+    catalog.resolve(track_item) == .Some(.File(10)) && catalog.resolve(book_item) == .Some(.File(11))
+}
+
+@export("vc_relink_restore_check")
+pub fn relink_restore_check(input: [u8]) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    provide { std.sys.FsSys, std.sys.SystemFs } { relink_restore_check_inner(path) }
+}
+
+@export("vc_relink_close")
+pub fn relink_close(handle: u64) -> bool {
+    std.hot.try_box_drop<RelinkSession>(handle)
+}
+
+test "relink session preserves favorites across revocation, stale rejection, relink and SQLite restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-relink-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "relink.db")
+
+        let handle = relink_open_inner(1)
+        assert handle != 0
+        assert relink_verify_inner(handle, 1, 1)
+        assert relink_verify_inner(handle, 3, 2)
+        assert relink_resolved_inner(handle, 1) == 1
+        assert relink_resolved_inner(handle, 2) == 3
+
+        assert relink_revoke_inner(handle, 1, 1)
+        assert relink_revoke_inner(handle, 3, 2)
+        assert relink_resolved_inner(handle, 1) == 0
+        assert relink_resolved_inner(handle, 2) == 0
+        assert relink_is_favorite_inner(handle, 1)
+        assert relink_is_favorite_inner(handle, 2)
+
+        assert relink_verify_inner(handle, 2, 1)
+        assert relink_verify_inner(handle, 4, 2)
+        assert relink_resolved_inner(handle, 1) == 2
+        assert relink_resolved_inner(handle, 2) == 4
+        assert relink_is_favorite_inner(handle, 1)
+        assert relink_is_favorite_inner(handle, 2)
+
+        assert relink_save_inner(handle, db)
+        assert std.hot.try_box_drop<RelinkSession>(handle)
+        assert relink_restore_check_inner(db)
+    }
+}

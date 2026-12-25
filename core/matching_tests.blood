@@ -1,0 +1,171 @@
+namespace vehicoule
+
+priv fn ev(id: u64, provider_id: u64, entry: u64) -> CandidateEvidence {
+    CandidateEvidence {
+        recording: Recording { id },
+        provider: Provider { id: provider_id },
+        entry
+    }
+}
+
+priv fn ev_isrc(id: u64, provider_id: u64, entry: u64, move isrc: str) -> CandidateEvidence {
+    CandidateEvidence {
+        recording: Recording { id },
+        provider: Provider { id: provider_id },
+        entry,
+        isrc: .Some(isrc)
+    }
+}
+
+priv fn ev_full(id: u64, provider_id: u64, entry: u64, move isrc: str, take: TakeKind, title_matches: bool) -> CandidateEvidence {
+    CandidateEvidence {
+        recording: Recording { id },
+        provider: Provider { id: provider_id },
+        entry,
+        isrc: .Some(isrc),
+        take,
+        title_matches
+    }
+}
+
+priv fn ev_title(id: u64, provider_id: u64, entry: u64) -> CandidateEvidence {
+    CandidateEvidence {
+        recording: Recording { id },
+        provider: Provider { id: provider_id },
+        entry,
+        title_matches: true
+    }
+}
+
+test "no candidates yields no match" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [], .None) == .NoMatch { reason: .NoCandidates }
+}
+
+test "provider equivalence matches the same source" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev(2, 1, 10), ev(3, 2, 10)], .None) == .Match { recording: Recording { id: 2 } }
+    assert decide_match(target, [ev(3, 2, 10), ev(2, 1, 10)], .None) == .Match { recording: Recording { id: 2 } }
+}
+
+test "provider equivalence across distinct recordings is ambiguous" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev(2, 1, 10), ev(3, 1, 10)], .None) == .Review { reason: .Ambiguous }
+    assert decide_match(target, [ev(3, 1, 10), ev(2, 1, 10)], .None) == .Review { reason: .Ambiguous }
+}
+
+test "ISRC alone never auto-links" {
+    let target = ev_isrc(1, 1, 10, "FR-AAA-24-00001")
+    let candidate = ev_isrc(2, 2, 20, "FR-AAA-24-00001")
+    assert decide_match(target, [candidate], .None) == .Review { reason: .IsrcAlone }
+}
+
+test "title alone never auto-links" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev_title(2, 2, 20)], .None) == .Review { reason: .TitleOnly }
+}
+
+test "contradictory ISRC evidence records a conflict" {
+    let target = ev_isrc(1, 1, 10, "FR-AAA-24-00001")
+    let candidate = ev_isrc(2, 2, 20, "FR-AAA-24-00002")
+    assert decide_match(target, [candidate], .None) == .Review { reason: .ConflictingIsrc }
+}
+
+test "same-title studio and live stay distinct takes" {
+    let target = ev_full(1, 1, 10, "FR-AAA-24-00001", .Studio, true)
+    let live = ev_full(2, 2, 20, "FR-AAA-24-00001", .Live, true)
+    // Same ISRC and title, but a different take: the live candidate is set aside
+    // and the edition conflict is recorded for review. Identities stay separate.
+    assert decide_match(target, [live], .None) == .Review { reason: .EditionConflict }
+}
+
+test "edition conflict is recorded for review when other evidence exists" {
+    let target = ev_full(1, 1, 10, "FR-AAA-24-00001", .Studio, false)
+    assert decide_match(target, [ev_full(2, 2, 20, "FR-AAA-24-00009", .Live, true), ev_full(3, 3, 30, "FR-AAA-24-00001", .Studio, false)], .None) == .Review { reason: .IsrcAlone }
+    assert decide_match(target, [ev_full(3, 3, 30, "FR-AAA-24-00001", .Studio, false), ev_full(2, 2, 20, "FR-AAA-24-00009", .Live, true)], .None) == .Review { reason: .IsrcAlone }
+}
+
+test "user decision overrides insufficient evidence" {
+    let target = ev(1, 1, 10)
+    let chosen = Recording { id: 2 }
+    assert decide_match(target, [ev(2, 2, 20)], .Some(chosen)) == .Match { recording: chosen }
+}
+
+test "user decision for an unknown candidate yields no match" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev(2, 2, 20)], .Some(Recording { id: 99 })) == .NoMatch { reason: .NoEvidence }
+}
+
+test "multiple distinct recordings sharing an ISRC are ambiguous" {
+    let target = ev_isrc(1, 1, 10, "FR-AAA-24-00001")
+    assert decide_match(target, [ev_isrc(2, 2, 20, "FR-AAA-24-00001"), ev_isrc(3, 3, 30, "FR-AAA-24-00001")], .None) == .Review { reason: .Ambiguous }
+    assert decide_match(target, [ev_isrc(3, 3, 30, "FR-AAA-24-00001"), ev_isrc(2, 2, 20, "FR-AAA-24-00001")], .None) == .Review { reason: .Ambiguous }
+}
+
+test "candidates without any shared evidence yield no match" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev(2, 2, 20)], .None) == .NoMatch { reason: .NoEvidence }
+}
+
+test "decision is independent of candidate order" {
+    let target = ev_full(1, 1, 10, "FR-AAA-24-00001", .Studio, true)
+    let forward = decide_match(target, [
+        ev_full(2, 2, 20, "FR-AAA-24-00001", .Studio, true),
+        ev_full(3, 3, 30, "FR-AAA-24-00002", .Studio, false),
+        ev_full(4, 4, 40, "FR-AAA-24-00001", .Live, true)
+    ], .None)
+    let reverse = decide_match(target, [
+        ev_full(4, 4, 40, "FR-AAA-24-00001", .Live, true),
+        ev_full(3, 3, 30, "FR-AAA-24-00002", .Studio, false),
+        ev_full(2, 2, 20, "FR-AAA-24-00001", .Studio, true)
+    ], .None)
+    assert forward == reverse
+    // ISRC conflict on the second candidate surfaces regardless of order.
+    assert forward == .Review { reason: .ConflictingIsrc }
+}
+
+test "order independence holds for provider equivalence and ambiguity" {
+    let target = ev(1, 1, 10)
+    let forward = decide_match(target, [ev(2, 1, 10), ev(3, 2, 20), ev(4, 1, 10)], .None)
+    let reverse = decide_match(target, [ev(4, 1, 10), ev(3, 2, 20), ev(2, 1, 10)], .None)
+    assert forward == reverse
+    assert forward == .Review { reason: .Ambiguous }
+}
+
+test "order independence holds for title-only evidence" {
+    let target = ev(1, 1, 10)
+    let forward = decide_match(target, [ev_title(2, 2, 20), ev_title(3, 3, 30)], .None)
+    let reverse = decide_match(target, [ev_title(3, 3, 30), ev_title(2, 2, 20)], .None)
+    assert forward == reverse
+    assert forward == .Review { reason: .TitleOnly }
+}
+
+test "same-title studio and live with contradictory ISRC keep separate identities" {
+    let studio = ev_full(1, 1, 10, "FR-AAA-24-00001", .Studio, true)
+    let live = ev_full(2, 2, 20, "FR-AAA-24-00002", .Live, true)
+    // Different takes: the edition conflict is recorded for review and the two
+    // recordings are never merged, whatever the ISRC evidence says.
+    assert studio.recording != live.recording
+    assert decide_match(studio, [live], .None) == .Review { reason: .EditionConflict }
+}
+
+test "reused provider keys cannot override a contradictory take or ISRC" {
+    let target = ev_full(1, 1, 10, "A", .Studio, true)
+    assert decide_match(target, [ev_full(2, 1, 10, "A", .Live, true)], .None) == .Review(.EditionConflict)
+    assert decide_match(target, [ev_full(2, 1, 10, "B", .Studio, true)], .None) == .Review(.ConflictingIsrc)
+}
+
+test "all evidence for a selected recording is checked even when it comes from another source" {
+    let target = ev_full(1, 1, 10, "A", .Studio, true)
+    let selected = Recording { id: 2 }
+    assert decide_match(target, [ev(2, 1, 10), ev_full(2, 2, 20, "A", .Remaster, true)], .None) == .Review(.EditionConflict)
+    assert decide_match(target, [ev_full(2, 2, 20, "A", .Remaster, true), ev(2, 1, 10)], .Some(selected)) == .Review(.EditionConflict)
+    assert decide_match(target, [ev(2, 1, 10), ev_full(3, 2, 20, "B", .Live, false)], .None) == .Match(selected)
+}
+
+test "conflicting candidate observations remain visible with missing target metadata" {
+    let target = ev(1, 1, 10)
+    assert decide_match(target, [ev_isrc(2, 1, 10, "A"), ev_isrc(2, 2, 20, "B")], .None) == .Review(.ConflictingIsrc)
+    assert decide_match(target, [ev_isrc(2, 2, 20, "B"), ev_isrc(2, 1, 10, "A")], .None) == .Review(.ConflictingIsrc)
+    assert decide_match(ev_isrc(1, 1, 10, ""), [ev_isrc(2, 2, 20, "")], .None) == .NoMatch(.NoEvidence)
+}

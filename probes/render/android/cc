@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+# Blood exports only its own entry points. NativeActivity also looks up
+# the NDK host entry point by name when loading this shared library.
+case " $* " in
+    *" -shared "*)
+        for arg do
+            shift
+            case "$arg" in
+                --version-script=*)
+                    sed 's/global:/global: ANativeActivity_onCreate;/' "${arg#*=}" > "$OUT/exports.map"
+                    arg="--version-script=$OUT/exports.map" ;;
+            esac
+            set -- "$@" "$arg"
+        done
+        for unit in native_activity vulkan_android vulkan_text_android text_android text_atlas_android bootstrap_android; do
+            set -- "$@" "$OUT/host/$unit.o"
+        done
+        if [ "${PROBE_VIDEO:-0}" = 1 ]; then set -- "$@" -lmediandk; fi
+        set -- "$@" -landroid -llog -lm -ldl ;;
+esac
+exec "$NDK_CC" "$@"

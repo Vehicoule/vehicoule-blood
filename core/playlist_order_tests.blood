@@ -1,0 +1,31 @@
+namespace vehicoule
+
+// Build the expected sequence by insertion into a fresh list. Include
+// duplicates so using the recording instead of the occurrence fails.
+test "playlist moves preserve every other occurrence in order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let lib = Library.new()
+    let p = Playlist { id: 1 }
+    for i in 0..12 { lib.append(p, Recording { id: i % 3 }) }
+    for _ in 0..25 {
+        let .Some(rows) = lib.tracks(p) else { fail NotFound {} }
+        let source = rng.below(rows.len())
+        let target = rng.below(rows.len() + 1)
+        let moving = rows[source]
+        let before: Option<PlaylistEntry> = .None
+        let expected: Vec<PlaylistRow> = []
+        for i in 0..rows.len() {
+            if i == target {
+                before = .Some(rows[i].entry)
+                expected.push(moving)
+            }
+            if i != source { expected.push(rows[i]) }
+        }
+        if target == rows.len() { expected.push(moving) }
+        let changed = source != target && source + 1 != target
+        assert lib.move_entry(p, moving.entry, before) == changed
+        let .Some(actual) = lib.tracks(p) else { fail NotFound {} }
+        assert actual.len() == expected.len()
+        for i in 0..actual.len() { assert actual[i] == expected[i] }
+    }
+}

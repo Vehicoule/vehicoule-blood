@@ -1,0 +1,27 @@
+namespace app
+
+test "a delayed backend failure cannot pause a replacement or a repeat" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let song = vehicoule.Recording { id: 4 }
+    let a = app.enqueue(song)?
+    let b = app.enqueue(song)?
+    let .Some(first) = app.play_music(a) else { fail NotFound {} }
+    assert app.move_queued(b, .Some(a))
+    assert app.remove_queued(a)
+    assert app.active().is_none()
+    let .Some(second) = app.play_music(b) else { fail NotFound {} }
+    assert !app.pause(first.load)
+    assert app.ended(first.load) == .Ignored
+    assert app.set_repeat(.One)
+    let .Advanced(repeated) = app.ended(second.load) else { fail NotFound {} }
+    assert repeated.load != second.load && repeated.playing == .Music(b)
+    assert !app.pause(second.load)
+    assert app.position(repeated.load, 200) == .Position(repeated.load)
+    assert app.pause(repeated.load)
+    assert app.ended(repeated.load) == .Ignored
+    let .Some(resumed) = app.play_music(b) else { fail NotFound {} }
+    assert resumed.position_ms == 200
+    assert app.set_shuffle(true, 7) && app.shuffled()
+    assert app.queue().len() == 1 && app.selected() == .Some(b)
+    assert app.queued_track(b) == .Some(song)
+}

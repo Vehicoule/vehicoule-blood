@@ -1,0 +1,409 @@
+namespace app
+
+// Pure Blood mood/genre categorization and shelf classification for Explore,
+// replacing the Dart keyword matching in host_catalog_source.dart. Non-genre
+// shelves ("Featured picks", "Quick picks", "Song mixes") are never disguised
+// as genre categories: they classify as Other. Mood shelves take priority over
+// genre shelves, matching the Dart reference where isGenuineGenre requires
+// moodIcon == null.
+
+// --- GenreRanker scoring constants (from genre_ranker.dart) ---
+
+priv const RECENT_WINDOW: u64 = 30
+priv const DECAY: f64 = 0.82
+priv const RECENT_WEIGHT: f64 = 3.0
+priv const HABIT_WEIGHT: f64 = 1.2
+priv const FAVORITE_WEIGHT: f64 = 1.5
+priv const TIE_BREAK_STEP: f64 = 0.001
+priv const HYSTERESIS_MARGIN: f64 = 0.35
+
+// --- Classification types ---
+
+/// The category a shelf or navigation button belongs to. Mood shelves populate
+/// the Moods & moments rail, genuine genre shelves populate Genres, and
+/// everything else stays Other — never falsely disguised as a genre.
+@derive(Copy, Eq)
+pub enum ShelfCategoryKind {
+    Mood
+    Genre
+    Other
+}
+
+/// The full classification of one shelf title or navigation button label.
+/// `icon` is the mood icon name for Mood shelves, `badge` is the content badge
+/// (new_release, trending, essential, curated), and `canonical_key` is a stable
+/// identifier for ranking and deduplication (None for Other).
+@derive(Eq)
+pub struct ShelfClassification {
+    pub kind: ShelfCategoryKind
+    pub icon: Option<str>
+    pub badge: Option<str>
+    pub canonical_key: Option<str>
+}
+
+/// Wire-ready JSON projection of a ShelfClassification for host consumption.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ShelfClassificationWire {
+    pub kind: str
+    pub icon: Option<str>
+    pub badge: Option<str>
+    pub canonical_key: Option<str>
+}
+
+/// Project a classification into its wire format. The kind enum is lowered to
+/// a snake_case string so the host never parses Blood variant names.
+pub fn ShelfClassification.to_wire(classification: ShelfClassification) -> ShelfClassificationWire {
+    let kind: str = match classification.kind {
+        .Mood => "mood"
+        .Genre => "genre"
+        .Other => "other"
+    }
+    ShelfClassificationWire {
+        kind,
+        icon: classification.icon.clone(),
+        badge: classification.badge.clone(),
+        canonical_key: classification.canonical_key.clone(),
+    }
+}
+
+// --- Word tokenization ---
+
+/// Lowercase word tokens of a title, matching the Dart `_titleWords`:
+/// maximal sequences of Unicode letters and numbers from the lowercased text.
+/// Accented FR keywords (`détente`, `soirée`, `énergie`) stay intact.
+priv fn title_words(lowered: str) -> Vec<str> {
+    let words: Vec<str> = Vec.new()
+    let n = lowered.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char_bounded(lowered, i, n)
+        if d.len == 0 { break }
+        if std.text.is_alphanumeric(d.c) {
+            let start = i
+            i += d.len
+            while i < n {
+                let d2 = std.text.decode_char_bounded(lowered, i, n)
+                if d2.len == 0 { break }
+                if !std.text.is_alphanumeric(d2.c) { break }
+                i += d2.len
+            }
+            words.push(lowered[start..i].clone())
+        } else {
+            i += d.len
+        }
+    }
+    words
+}
+
+// --- Keyword matching ---
+
+/// Whether any title word matches a keyword, allowing simple EN/FR inflections:
+/// plural `s` (`hits` → `hit`) and prefix extensions for keywords of five
+/// letters or more (`chillin'` → `chill`, `nouveautés` → `nouveau`). Short
+/// keywords only match whole words so `white` never reads as `hit` and
+/// `saddle` never reads as `sad`.
+priv fn matches_any_keyword(words: [str], keywords: [str]) -> bool {
+    for word in words {
+        for keyword in keywords {
+            if word == keyword { return true }
+            // Plural: word is exactly keyword + "s".
+            if word.len() == keyword.len() + 1 && word.starts_with(keyword) && word.byte(keyword.len()) == 's' {
+                return true
+            }
+            // Prefix extension for keywords of 5+ letters.
+            if keyword.len() >= 5 && word.starts_with(keyword) { return true }
+        }
+    }
+    false
+}
+
+// --- Mood classification ---
+
+/// Returns the mood icon name for a shelf whose words match mood, moment, or
+/// seasonal keywords (case-insensitive EN + FR), or None when the shelf is not
+/// a mood. Groups are checked in order; the first match wins. Mirrors the Dart
+/// `_moodKeywordGroups` exactly.
+priv fn mood_icon_for_words(words: [str]) -> Option<str> {
+    if matches_any_keyword(words, ["focus", "study", "studying", "concentration", "travail", "deep"]) {
+        return .Some("focus")
+    }
+    if matches_any_keyword(words, ["workout", "gym", "sport", "fitness", "running", "training", "muscu", "run"]) {
+        return .Some("workout")
+    }
+    if matches_any_keyword(words, ["sleep", "sommeil", "dormir", "bedtime", "night", "nuit"]) {
+        return .Some("sleep")
+    }
+    if matches_any_keyword(words, ["party", "parties", "fête", "fete", "soirée", "soiree", "dance", "club"]) {
+        return .Some("party")
+    }
+    if matches_any_keyword(words, ["energy", "énergie", "energie", "boost", "pump", "power"]) {
+        return .Some("energy")
+    }
+    if matches_any_keyword(words, ["commute", "trajet", "travel", "voyage", "route", "driving", "drive"]) {
+        return .Some("commute")
+    }
+    if matches_any_keyword(words, ["chill", "relax", "détente", "detente", "calme", "calm", "douceur", "sweet", "winter", "hiver", "sad", "triste", "mellow", "ambient", "lofi"]) {
+        return .Some("chill")
+    }
+    if matches_any_keyword(words, ["happy", "feel", "feeling", "mood", "summer", "été", "ete", "sun", "sunny", "soleil", "romance", "amour", "love", "joie", "good"]) {
+        return .Some("feel_good")
+    }
+    .None
+}
+
+// --- Badge classification ---
+
+/// Coherent badge for a shelf title: `new_release` only when the title suggests
+/// new releases, `trending` for charts/hits, `essential` for essentials/classics
+/// collections, and `curated` otherwise. Badges never cycle arbitrarily across
+/// unrelated values. Mirrors the Dart `_badgeForShelf` exactly.
+priv fn badge_for_words(words: [str]) -> str {
+    if matches_any_keyword(words, ["new", "nouveau", "nouvelle", "release", "sortie", "latest", "fraîche", "fraiche", "fresh", "ajout", "addition"]) {
+        return "new_release"
+    }
+    if matches_any_keyword(words, ["chart", "hit", "trending", "top", "palmarès", "palmares", "tube", "biggest", "best", "popular", "viral"]) {
+        return "trending"
+    }
+    if matches_any_keyword(words, ["essential", "incontournable", "classic", "collection"]) {
+        return "essential"
+    }
+    "curated"
+}
+
+// --- Genre classification ---
+
+/// Whether a shelf title is a genuine genre shelf. Special substrings that
+/// word tokenization would split apart (`r&b`, `hip-hop`, `k-pop`, `j-pop`,
+/// `lo-fi`) are checked on the lowercased title first, then the word-based
+/// genre keyword list. Mirrors the Dart `_isGenuineGenreShelf` exactly.
+priv fn is_genuine_genre(lowered: str, words: [str]) -> bool {
+    if lowered.contains("r&b") || lowered.contains("hip-hop") || lowered.contains("k-pop") || lowered.contains("j-pop") || lowered.contains("lo-fi") {
+        return true
+    }
+    if words.is_empty() { return false }
+    matches_any_keyword(words, [
+        "pop", "rock", "hip", "hop", "rap", "rnb", "electronic", "electro", "jazz",
+        "classical", "classique", "metal", "indie", "folk", "soul", "funk", "blues",
+        "reggae", "country", "latin", "latino", "afro", "afrobeats", "kpop", "jpop",
+        "synthwave", "house", "techno", "trance", "dubstep", "punk", "grunge",
+        "alternative", "alternatif", "disco", "gospel", "soundtrack", "chanson",
+        "variété", "variete", "opera", "opéra", "acoustic", "acoustique", "instrumental",
+        "samba", "bossa", "flamenco", "celtic", "celtique", "bluegrass", "ska",
+        "grime", "drill", "trap", "shoegaze", "psychedelic", "edm", "dancehall", "world",
+    ])
+}
+
+// --- Public classification API ---
+
+/// Classify one shelf title into a mood, genuine genre, or other category.
+/// Mood matching runs first (first matching group wins); a shelf that matches
+/// both mood and genre keywords is a Mood, never a Genre. Non-genre shelves
+/// like "Featured picks", "Quick picks", or "Song mixes" classify as Other —
+/// they are never disguised as genre categories. The badge is always computed
+/// so every shelf surfaces a coherent content badge.
+pub fn classify_shelf_title(title: str) -> ShelfClassification {
+    let lowered = std.text.lower(title)
+    let words = title_words(lowered)
+    let badge = badge_for_words(words.view_of())
+    let mood = mood_icon_for_words(words.view_of())
+    if move mood is .Some(icon) {
+        return ShelfClassification {
+            kind: .Mood,
+            icon: .Some(icon),
+            badge: .Some(badge),
+            canonical_key: .Some(lowered.clone()),
+        }
+    }
+    if is_genuine_genre(lowered, words.view_of()) {
+        return ShelfClassification {
+            kind: .Genre,
+            icon: .None,
+            badge: .Some(badge),
+            canonical_key: .Some(lowered.clone()),
+        }
+    }
+    ShelfClassification {
+        kind: .Other,
+        icon: .None,
+        badge: .Some(badge),
+        canonical_key: .None,
+    }
+}
+
+/// Bridge one YTM `musicNavigationButtonRenderer` into an Explore category
+/// classification. The label is the primary signal, classified exactly like a
+/// shelf title. When the label is empty or unclassified, the browse_id is
+/// tried as a fallback source of genre/mood hints. The ARGB color and params
+/// are accepted as renderer metadata; the canonical key incorporates the
+/// browse_id so tiles remain stable across label localizations.
+pub fn classify_nav_button(label: str, color_argb: Option<u64>, browse_id: str, params: Option<str>) -> ShelfClassification {
+    let _ = color_argb
+    let _ = params
+    // Track the best badge seen so far so a meaningful badge (trending,
+    // new_release, essential) survives even when the kind is Other.
+    let best_badge: Option<str> = .None
+    // Primary: classify the visible label.
+    if !label.is_empty() {
+        let result = classify_shelf_title(label)
+        if result.kind != .Other {
+            // Stable key from the browse_id when available, else the label.
+            if !browse_id.is_empty() {
+                return ShelfClassification {
+                    kind: result.kind,
+                    icon: result.icon.clone(),
+                    badge: result.badge.clone(),
+                    canonical_key: .Some(browse_id.clone()),
+                }
+            }
+            return result
+        }
+        best_badge = result.badge.clone()
+    }
+    // Fallback: try the browse_id itself for genre/mood hints.
+    if !browse_id.is_empty() {
+        let result = classify_shelf_title(browse_id)
+        if result.kind != .Other {
+            return ShelfClassification {
+                kind: result.kind,
+                icon: result.icon.clone(),
+                badge: result.badge.clone(),
+                canonical_key: .Some(browse_id.clone()),
+            }
+        }
+        if best_badge is .None {
+            best_badge = result.badge.clone()
+        }
+    }
+    // Genuinely unclassifiable as mood/genre: Other, keeping the best badge.
+    ShelfClassification {
+        kind: .Other,
+        icon: .None,
+        badge: best_badge,
+        canonical_key: .None,
+    }
+}
+
+// --- GenreRanker ---
+
+/// Pure Blood port of the Dart GenreRanker. Tracks recent plays (windowed),
+/// play counts (habit), and favorite counts per genre category, then ranks
+/// genres by a weighted score with hysteresis so the order stays stable unless
+/// a genre significantly outscores its neighbor. All f64 math is guarded:
+/// scores stay f64 end-to-end and are never converted to integers.
+pub struct GenreRanker {
+    priv order: Vec<str>
+    priv positions: Map<str, u64>
+    priv recent: Vec<str>
+    priv plays: Map<str, u64>
+    priv liked: Map<str, u64>
+    priv total_liked: u64
+}
+
+/// Create a ranker over the default genre order. Duplicate IDs are dropped,
+/// keeping the first occurrence. The initial ranked order equals the default.
+pub fn GenreRanker.new(default_order: [str]) -> GenreRanker {
+    let order: Vec<str> = Vec.new()
+    let positions: Map<str, u64> = Map.new()
+    for id in default_order {
+        if positions.lookup(id) is .None {
+            positions.insert(id.clone(), order.len())
+            order.push(id.clone())
+        }
+    }
+    GenreRanker {
+        order,
+        positions,
+        recent: Vec.new(),
+        plays: Map.new(),
+        liked: Map.new(),
+        total_liked: 0,
+    }
+}
+
+/// Record one explicit play of a genre category. Unknown IDs are ignored.
+/// The recent window caps at RECENT_WINDOW entries, dropping the oldest.
+pub fn GenreRanker.record_play(mut ranker: GenreRanker, category_id: str) {
+    if ranker.positions.lookup(category_id) is .None { return }
+    if ranker.recent.len() >= RECENT_WINDOW {
+        let trimmed: Vec<str> = Vec.with_capacity(RECENT_WINDOW)
+        for i in 1..ranker.recent.len() {
+            let .Some(item) = ranker.recent.get_cloned(i) else { continue }
+            trimmed.push(item)
+        }
+        ranker.recent = move trimmed
+    }
+    ranker.recent.push(category_id.clone())
+    let count = ranker.plays.lookup(category_id) ?? 0
+    ranker.plays.insert(category_id.clone(), count + 1)
+}
+
+/// Replace the favorite counts from the host's current favorites. Only IDs
+/// present in the default order are counted; the total spans counted IDs.
+pub fn GenreRanker.sync_favorites(mut ranker: GenreRanker, favorite_ids: [str]) {
+    let counts: Map<str, u64> = Map.new()
+    let total: u64 = 0
+    for id in favorite_ids {
+        if ranker.positions.lookup(id) is .None { continue }
+        let count = counts.lookup(id) ?? 0
+        counts.insert(id.clone(), count + 1)
+        total += 1
+    }
+    ranker.liked = move counts
+    ranker.total_liked = total
+}
+
+/// The ranking score for one genre: recency with exponential decay, habit as
+/// ln(1 + plays), favorites as a share of all likes, and a tiny tie-break
+/// favoring earlier default positions. All arithmetic stays in f64; integer
+/// counts are widened with `to_f64()` and never narrowed back.
+pub fn GenreRanker.score_of(ranker: GenreRanker, genre: str) -> f64 {
+    let recent: f64 = 0.0
+    for item in ranker.recent.view_of() {
+        let hit: f64 = if item == genre { 1.0 } else { 0.0 }
+        recent = recent * DECAY + hit
+    }
+    let plays = ranker.plays.lookup(genre) ?? 0
+    let habit = std.f64.log1p(plays.to_f64())
+    let liked = ranker.liked.lookup(genre) ?? 0
+    let total = std.num.max(ranker.total_liked, 1)
+    let favorite = liked.to_f64() / total.to_f64()
+    let position = ranker.positions.lookup(genre) ?? ranker.order.len()
+    let tie_break = TIE_BREAK_STEP * (ranker.order.len() - position).to_f64()
+    RECENT_WEIGHT * recent + HABIT_WEIGHT * habit + FAVORITE_WEIGHT * favorite + tie_break
+}
+
+/// Return the ranked genre order. Starting from the default order, each genre
+/// bubbles up past its predecessor only when its score exceeds the neighbor's
+/// by more than HYSTERESIS_MARGIN, so small score changes never reorder the
+/// list. Equal scores keep the default order (stable).
+pub fn GenreRanker.rank_genres(ranker: GenreRanker) -> Vec<str> {
+    let n = ranker.order.len()
+    if n == 0 { return Vec.new() }
+    let scores: Map<str, f64> = Map.new()
+    for id in ranker.order.view_of() {
+        scores.insert(id.clone(), ranker.score_of(id))
+    }
+    let next: Vec<str> = Vec.new()
+    for id in ranker.order.view_of() {
+        next.push(id.clone())
+    }
+    let i: u64 = 1
+    while i < n {
+        let j: u64 = i
+        while j > 0 {
+            let .Some(candidate) = next.get_cloned(j) else { break }
+            let .Some(prev) = next.get_cloned(j - 1) else { break }
+            let candidate_score = scores.lookup(candidate) ?? 0.0
+            let prev_score = scores.lookup(prev) ?? 0.0
+            if candidate_score > prev_score + HYSTERESIS_MARGIN {
+                next.swap(j, j - 1)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    next
+}

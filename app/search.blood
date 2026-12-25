@@ -1,0 +1,198 @@
+namespace app
+
+/// A capability to answer one request. Its generation cannot be inspected or forged by clients.
+@derive(Copy, Eq)
+pub struct SearchRequest {
+    priv session: u64
+    priv generation: u64
+}
+
+@derive(Copy, Eq)
+pub enum SearchProviderStatus {
+    Pending
+    Succeeded
+    Failed
+    TimedOut
+}
+
+@derive(Copy, Eq)
+pub struct SearchProviderResult {
+    pub provider: vehicoule.Provider
+    pub status: SearchProviderStatus
+}
+
+/// A snapshot of a request. Providers and items retain their registered order.
+pub struct SearchResult {
+    pub request: SearchRequest
+    pub items: Vec<vehicoule.Item>
+    pub providers: Vec<SearchProviderResult>
+}
+
+priv struct ActiveSearch {
+    priv filter: SearchMediaFilter = .Any
+    priv allowed: Map<vehicoule.Provider, SearchCapabilities> = Map.new()
+    priv request: SearchRequest
+    priv providers: Vec<vehicoule.Provider>
+    priv results: Map<vehicoule.Provider, Vec<vehicoule.Item>>
+    priv settled: Map<vehicoule.Provider, SearchProviderStatus>
+    priv limit: u64
+    priv cancelled: bool
+}
+
+/// Headless federation state. The host owns provider calls and their actual cancellation.
+pub struct SearchCoordinator {
+    priv session: u64
+    priv generation: u64
+    priv active: ActiveSearch
+    priv has_request: bool
+}
+
+/// Supply a fresh scope when replacing a coordinator that may still receive callbacks.
+pub fn SearchCoordinator.new(session: u64) -> SearchCoordinator {
+    SearchCoordinator {
+        session, generation: 0,
+        active: ActiveSearch {
+            request: SearchRequest { session, generation: 0 },
+            providers: Vec.new(),
+            results: Map.new(),
+            settled: Map.new(),
+            limit: 0,
+            cancelled: false,
+        },
+        has_request: false,
+    }
+}
+
+/// Provider order is merge order. None means duplicate providers or exhausted generations.
+/// Starting a request supersedes the previous one, making its callbacks stale.
+pub fn SearchCoordinator.begin(mut coordinator: SearchCoordinator, providers: [vehicoule.Provider], limit: u64) -> Option<SearchRequest> {
+    let ordered: Vec<vehicoule.Provider> = Vec.new()
+    let seen: Set<vehicoule.Provider> = Set.new()
+    for provider in providers {
+        if !seen.insert(provider) { return .None }
+        ordered.push(provider)
+    }
+    if coordinator.generation == std.u64.MAX { return .None }
+    coordinator.generation += 1
+    let request = SearchRequest { session: coordinator.session, generation: coordinator.generation }
+    coordinator.active = ActiveSearch {
+        request,
+        providers: move ordered,
+        results: Map.new(),
+        settled: Map.new(),
+        limit,
+        cancelled: false,
+    }
+    coordinator.has_request = true
+    .Some(request)
+}
+
+priv fn search_current(coordinator: SearchCoordinator, request: SearchRequest) -> bool {
+    coordinator.has_request && coordinator.active.request == request
+}
+
+priv fn search_can_answer(coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> bool {
+    if !search_current(coordinator, request) || coordinator.active.cancelled { return false }
+    coordinator.active.providers.contains(provider) && !coordinator.active.settled.contains(provider)
+}
+
+/// Keep at most limit distinct canonical items from one provider, in callback order.
+priv fn search_bounded_items(items: [vehicoule.Item], limit: u64, filter: SearchMediaFilter, allowed: Option<SearchCapabilities>) -> Vec<vehicoule.Item> {
+    let bounded: Vec<vehicoule.Item> = Vec.new()
+    let seen: Set<vehicoule.Item> = Set.new()
+    for item in items {
+        if bounded.len() >= limit { break }
+        if allowed is .Some(caps) {
+            let kind = search_item_kind(item)
+            if filter != .Any && kind != filter { continue }
+            if !search_supports(caps, kind) { continue }
+        }
+        if seen.insert(item) { bounded.push(item) }
+    }
+    bounded
+}
+
+/// Accept one successful callback. False means stale, cancelled, unknown or already settled.
+pub fn SearchCoordinator.succeed(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider, items: [vehicoule.Item]) -> bool {
+    if !search_can_answer(coordinator, request, provider) { return false }
+    let bounded = search_bounded_items(items, coordinator.active.limit, coordinator.active.filter, coordinator.active.allowed.lookup(provider))
+    coordinator.active.results.insert(provider, move bounded)
+    coordinator.active.settled.insert(provider, .Succeeded)
+    true
+}
+
+/// Record a provider failure without inventing a transport error representation.
+pub fn SearchCoordinator.failure(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> bool {
+    if !search_can_answer(coordinator, request, provider) { return false }
+    coordinator.active.settled.insert(provider, .Failed)
+    true
+}
+
+/// The host reports a deadline using the original request and provider.
+/// Like a response, expiry is final only if it wins the race to settle.
+pub fn SearchCoordinator.expire(mut coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> bool {
+    if !search_can_answer(coordinator, request, provider) { return false }
+    coordinator.active.settled.insert(provider, .TimedOut)
+    true
+}
+
+/// Retire the current request. The host must still cancel its provider operations.
+pub fn SearchCoordinator.cancel(mut coordinator: SearchCoordinator, request: SearchRequest) -> bool {
+    if !search_current(coordinator, request) || coordinator.active.cancelled { return false }
+    if coordinator.active.settled.len() == coordinator.active.providers.len() { return false }
+    coordinator.active.cancelled = true
+    true
+}
+
+pub fn SearchCoordinator.is_cancelled(coordinator: SearchCoordinator, request: SearchRequest) -> bool {
+    search_current(coordinator, request) && coordinator.active.cancelled
+}
+
+pub fn SearchCoordinator.is_complete(coordinator: SearchCoordinator, request: SearchRequest) -> bool {
+    if !search_current(coordinator, request) || coordinator.active.cancelled { return false }
+    coordinator.active.settled.len() == coordinator.active.providers.len()
+}
+
+/// Status remains readable for a cancelled current request until another request supersedes it.
+pub fn SearchCoordinator.status(coordinator: SearchCoordinator, request: SearchRequest, provider: vehicoule.Provider) -> Option<SearchProviderStatus> {
+    if !search_current(coordinator, request) || !coordinator.active.providers.contains(provider) { return .None }
+    .Some(coordinator.active.settled.lookup(provider) ?? .Pending)
+}
+
+/// Return only a complete, non-cancelled current result. Late and partial replies return None.
+pub fn SearchCoordinator.results(coordinator: SearchCoordinator, request: SearchRequest) -> Option<SearchResult> {
+    if !coordinator.is_complete(request) { return .None }
+    coordinator.snapshot(request)
+}
+
+/// A slow provider does not block the rest. Earlier providers may displace
+/// provisional rows as replies arrive. Key selections by canonical item.
+pub fn SearchCoordinator.snapshot(coordinator: SearchCoordinator, request: SearchRequest) -> Option<SearchResult> {
+    if !search_current(coordinator, request) || coordinator.active.cancelled { return .None }
+    let providers_out: Vec<SearchProviderResult> = Vec.new()
+    for provider in coordinator.active.providers.view_of() {
+        let status = coordinator.active.settled.lookup(provider) ?? SearchProviderStatus.Pending
+        providers_out.push(SearchProviderResult { provider, status })
+    }
+
+    let items: Vec<vehicoule.Item> = Vec.new()
+    let seen: Set<vehicoule.Item> = Set.new()
+    for provider in coordinator.active.providers.view_of() {
+        if items.len() >= coordinator.active.limit { break }
+        let .Some(provider_items) = coordinator.active.results.get_view(provider) else { continue }
+        for item in provider_items.view_of() {
+            if items.len() >= coordinator.active.limit { break }
+            if seen.insert(item) { items.push(item) }
+        }
+    }
+    .Some(SearchResult { request, items, providers: providers_out })
+}
+
+priv fn search_item_kind(item: vehicoule.Item) -> SearchMediaFilter {
+    match item {
+        .Track(_) => .Track
+        .Album(_) => .Album
+        .Video(_) => .Video
+        .Book(_) => .Book
+    }
+}

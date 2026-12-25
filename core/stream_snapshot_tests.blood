@@ -1,0 +1,142 @@
+namespace vehicoule
+
+priv fn stream_snapshot_expect_order(c: Catalog, item: Item, expected: [Source]) {
+    let actual: Vec<Source> = []
+    loop {
+        let .Some(source) = c.resolve_excluding(item, actual.view_of()) else { break }
+        actual.push(source)
+    }
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() { assert actual[i] == expected[i] }
+}
+
+test "stream snapshot preserves corrected order and excludes local state" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let local_only: Item = .Album(90)
+    let provider = Provider { id: 1 }
+    let other_provider = Provider { id: 2 }
+    let first: Source = .Stream { provider, entry: 10 }
+    let second: Source = .Stream { provider: other_provider, entry: 11 }
+    let moved: Source = .Stream { provider, entry: 12 }
+    let file: Source = .File(20)
+    let download: Source = .Download(21)
+    let local_file: Source = .File(22)
+    let local_download: Source = .Download(23)
+    c.link(studio, file)?
+    c.link(studio, first)?
+    c.link(studio, download)?
+    c.link(studio, second)?
+    c.link(live, moved)?
+    c.link(local_only, local_file)?
+    c.link(local_only, local_download)?
+    let receipt = c.reassign(first, studio, live)?
+
+    let data = c.encode_streams()
+    for forbidden in ["\"file\"", "\"download\"", "\"enabled\"", "\"access\"", "\"grants\"", "\"receipts\"", "\"require_declaration\"", "\"last_receipt\""] {
+        assert !data.contains(forbidden)
+    }
+    let restored = Catalog.decode_streams(data)?
+    assert restored.encode_streams() == data
+    assert restored.owner(first) == .Some(live)
+    assert restored.owner(second) == .Some(studio)
+    assert restored.owner(moved) == .Some(live)
+    assert restored.owner(file).is_none()
+    assert restored.owner(download).is_none()
+    assert restored.owner(local_file).is_none()
+    assert restored.owner(local_download).is_none()
+    assert restored.resolve(studio).is_none()
+    assert restored.resolve(live).is_none()
+    assert (try restored.undo(receipt)).is_err()
+
+    restored.configure(provider, ProviderAccess { music: true }, true)
+    restored.configure(other_provider, ProviderAccess { music: true }, true)
+    stream_snapshot_expect_order(restored, studio, [second])
+    stream_snapshot_expect_order(restored, live, [moved, first])
+    assert restored.encode_streams() == data
+}
+
+test "stream snapshot round-trips every item kind" {
+    let c = Catalog.new()
+    let provider = Provider { id: 4 }
+    let track: Item = .Track(Recording { id: 1 })
+    let album: Item = .Album(2)
+    let video: Item = .Video(Cut { id: 3 })
+    let book: Item = .Book(Edition { id: 4 })
+    let track_stream: Source = .Stream { provider, entry: 11 }
+    let album_stream: Source = .Stream { provider, entry: 12 }
+    let video_stream: Source = .Stream { provider, entry: 13 }
+    let book_stream: Source = .Stream { provider, entry: 14 }
+    c.link(track, track_stream)?
+    c.link(album, album_stream)?
+    c.link(video, video_stream)?
+    c.link(book, book_stream)?
+
+    let data = c.encode_streams()
+    let restored = Catalog.decode_streams(data)?
+    assert restored.encode_streams() == data
+    restored.configure(provider, ProviderAccess { music: true, video: true, books: true }, true)
+    assert restored.resolve(track) == .Some(track_stream)
+    assert restored.resolve(album) == .Some(album_stream)
+    assert restored.resolve(video) == .Some(video_stream)
+    assert restored.resolve(book) == .Some(book_stream)
+}
+
+test "stream snapshot rejects duplicate sources within and across items" {
+    let same_item = "{\"version\":1,\"items\":[{\"item\":{\"kind\":\"track\",\"id\":1},\"sources\":[{\"provider\":1,\"entry\":7},{\"provider\":1,\"entry\":7}]}]}"
+    let across_items = "{\"version\":1,\"items\":[{\"item\":{\"kind\":\"track\",\"id\":1},\"sources\":[{\"provider\":1,\"entry\":7}]},{\"item\":{\"kind\":\"album\",\"id\":2},\"sources\":[{\"provider\":1,\"entry\":7}]}]}"
+    let duplicate_item = "{\"version\":1,\"items\":[{\"item\":{\"kind\":\"track\",\"id\":1},\"sources\":[{\"provider\":1,\"entry\":7}]},{\"item\":{\"kind\":\"track\",\"id\":1},\"sources\":[{\"provider\":1,\"entry\":8}]}]}"
+    for bad in [same_item, across_items, duplicate_item] {
+        assert (try Catalog.decode_streams(bad)).is_err()
+    }
+}
+
+test "stream snapshot decoder accepts only strict version one data" {
+    let c = Catalog.new()
+    let item: Item = .Track(Recording { id: 1 })
+    c.link(item, .Stream { provider: Provider { id: 1 }, entry: 7 })?
+    let data = c.encode_streams()
+    for bad in [
+        "",
+        "not json",
+        "{}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        data.replace("\"entry\":7", "\"entry\":7,\"grant\":true"),
+        data.replace("\"kind\":\"track\"", "\"kind\":\"podcast\""),
+        "${data} {}"
+    ] {
+        assert (try Catalog.decode_streams(bad)).is_err()
+    }
+}
+
+test "stream snapshot restores disabled links pending fresh grants" {
+    let c = Catalog.for_host()
+    let provider = Provider { id: 8 }
+    let item: Item = .Video(Cut { id: 2 })
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.configure(provider, ProviderAccess { video: true }, true)
+    c.link_stream(item, provider, 7)?
+
+    let restored = Catalog.decode_streams(c.encode_streams())?
+    assert restored.owner(stream) == .Some(item)
+    assert !restored.can_resolve(provider, item)
+    assert restored.resolve(item).is_none()
+    restored.set_enabled(provider, true)
+    assert !restored.can_resolve(provider, item)
+    assert restored.resolve(item).is_none()
+
+    restored.configure(provider, ProviderAccess { video: true }, true)
+    assert restored.can_resolve(provider, item)
+    assert restored.resolve(item) == .Some(stream)
+    restored.configure(provider, ProviderAccess {}, true)
+    assert restored.resolve(item).is_none()
+    assert restored.owner(stream) == .Some(item)
+}
+
+test "empty source groups cannot disappear silently during restore" {
+    let bad = "{\"version\":1,\"items\":[{\"item\":{\"kind\":\"track\",\"id\":1},\"sources\":[]}]}"
+    assert (try Catalog.decode_streams(bad)).is_err()
+}

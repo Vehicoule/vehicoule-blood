@@ -1,0 +1,390 @@
+namespace mediaprobe
+
+// Check 16: Chapter, episode, alternate cut isolation, natural-end resume
+// clearing and cross-surface music-to-video audio focus handoff across a
+// SQLite v5 cold restart. Returns 0 on full pass, otherwise the non-zero
+// step code of the first failure.
+
+priv const BOOK_WORK_ID: u64 = 10
+priv const BOOK_EDITION_ID: u64 = 80
+priv const BOOK_LAYOUT_A: u64 = 1
+priv const BOOK_LAYOUT_B: u64 = 2
+priv const BM_PASSAGE_ID: u64 = 16
+priv const BM_PAGE_ID: u64 = 17
+priv const BM_OOB_ID: u64 = 18
+
+priv const SERIES_ID: u64 = 500
+priv const SEASON_FIRST_ID: u64 = 20
+priv const SEASON_SECOND_ID: u64 = 10
+priv const EPISODE_1_ID: u64 = 1
+priv const EPISODE_2_ID: u64 = 2
+priv const EPISODE_3_ID: u64 = 3
+priv const CUT_EP1_ID: u64 = 100
+priv const CUT_DIRECTOR_ID: u64 = 101
+priv const CUT_THEATRICAL_ID: u64 = 102
+priv const CUT_EP3_ID: u64 = 103
+
+priv const MUSIC_RECORDING_ID: u64 = 42
+
+priv fn build_books() -> vehicoule.Books {
+    let books = vehicoule.Books.new()
+    let work = vehicoule.BookWork { id: BOOK_WORK_ID }
+    let edition = vehicoule.Edition { id: BOOK_EDITION_ID }
+    books.put_work(work, vehicoule.BookWorkInfo {
+        title: "Archipelago Chronicles",
+        author: "M. Solis"
+    })
+    books.put_edition(edition, vehicoule.EditionInfo {
+        work,
+        title: "Archipelago Chronicles (Annotated)",
+        language: .Some("en")
+    })
+    // Deliberately non-numeric section order: explicit supplier order is 30 -> 10 -> 20.
+    let _ = books.set_chapters(edition, [
+        vehicoule.Chapter { section: 30, title: "Prologue", byte_len: 120 },
+        vehicoule.Chapter { section: 10, title: "The Crossing", byte_len: 480 },
+        vehicoule.Chapter { section: 20, title: "Epilogue", byte_len: 200 },
+    ])
+    // Two fixed-page layouts attached to the same edition alongside reflowable chapters.
+    let _ = books.set_layout_count(vehicoule.Layout { edition, id: BOOK_LAYOUT_A }, 4)
+    let _ = books.set_layout_count(vehicoule.Layout { edition, id: BOOK_LAYOUT_B }, 3)
+    move books
+}
+
+priv fn build_video_catalog() -> vehicoule.VideoCatalog {
+    let catalog = vehicoule.VideoCatalog.new()
+    let series = vehicoule.Series { id: SERIES_ID }
+    let season1 = vehicoule.Season { id: SEASON_FIRST_ID }
+    let season2 = vehicoule.Season { id: SEASON_SECOND_ID }
+    let ep1 = vehicoule.Episode { id: EPISODE_1_ID }
+    let ep2 = vehicoule.Episode { id: EPISODE_2_ID }
+    let ep3 = vehicoule.Episode { id: EPISODE_3_ID }
+
+    let _ = catalog.put_series(series)
+    // Non-numeric attachment order: Season 20 precedes Season 10.
+    let _ = catalog.put_season(series, season1)
+    let _ = catalog.put_season(series, season2)
+    let _ = catalog.set_episodes(season1, [ep1, ep2])
+    let _ = catalog.set_episodes(season2, [ep3])
+    let _ = catalog.set_episode_cuts(ep1, [vehicoule.Cut { id: CUT_EP1_ID }])
+    let _ = catalog.set_episode_cuts(ep2, [
+        vehicoule.Cut { id: CUT_DIRECTOR_ID },
+        vehicoule.Cut { id: CUT_THEATRICAL_ID },
+    ])
+    let _ = catalog.set_episode_cuts(ep3, [vehicoule.Cut { id: CUT_EP3_ID }])
+    move catalog
+}
+
+priv fn exercise_book_navigation(mut model: app.Application, books: vehicoule.Books) -> i64 {
+    let edition = vehicoule.Edition { id: BOOK_EDITION_ID }
+    let layout_a = vehicoule.Layout { edition, id: BOOK_LAYOUT_A }
+    let layout_b = vehicoule.Layout { edition, id: BOOK_LAYOUT_B }
+
+    if model.save(.Book(edition)) != .Saved(.Book(edition)) { return 1 }
+    if books.chapters(edition).is_none() { return 2 }
+    if books.layout_count(layout_a) != .Some(4) { return 3 }
+    if books.layout_count(layout_b) != .Some(3) { return 4 }
+
+    // Uninitialized display cannot advance chapter order.
+    let p_start = vehicoule.Passage { section: 30, offset: 12 }
+    if model.next_chapter(books, edition, p_start) != .None { return 5 }
+    if model.passage(edition).is_some() { return 6 }
+
+    // Open at chapter 1 (section 30) and navigate across explicit supplier order 30 -> 10 -> 20.
+    if model.mark_passage(edition, p_start) != .PassageChanged(edition) { return 7 }
+    if model.previous_chapter(books, edition, p_start) != .None { return 8 }
+    if model.next_chapter(books, edition, p_start) != .PassageChanged(edition) { return 9 }
+    let p_ch2 = vehicoule.Passage { section: 10, offset: 0 }
+    if model.passage(edition) != .Some(p_ch2) { return 10 }
+
+    // Stale view displaying chapter 1 is refused and leaves chapter 2 intact.
+    if model.next_chapter(books, edition, p_start) != .None { return 11 }
+    if model.passage(edition) != .Some(p_ch2) { return 12 }
+
+    // Advance to chapter 3 (section 20), check upper boundary, then step back to chapter 2.
+    if model.next_chapter(books, edition, p_ch2) != .PassageChanged(edition) { return 13 }
+    let p_ch3 = vehicoule.Passage { section: 20, offset: 0 }
+    if model.passage(edition) != .Some(p_ch3) { return 14 }
+    if model.next_chapter(books, edition, p_ch3) != .None { return 15 }
+    if model.previous_chapter(books, edition, p_ch3) != .PassageChanged(edition) { return 16 }
+    if model.passage(edition) != .Some(p_ch2) { return 17 }
+
+    // Record a validated passage coordinate and a named bookmark; verify out-of-bounds rejection.
+    let saved_passage = vehicoule.Passage { section: 10, offset: 245 }
+    if !books.valid_passage(edition, saved_passage) { return 18 }
+    if books.valid_passage(edition, vehicoule.Passage { section: 10, offset: 481 }) { return 19 }
+    if books.valid_passage(edition, vehicoule.Passage { section: 99, offset: 0 }) { return 20 }
+    if model.mark_passage(edition, saved_passage) != .PassageChanged(edition) { return 21 }
+
+    let bm_passage = vehicoule.BookmarkId { id: BM_PASSAGE_ID }
+    let passage_loc: vehicoule.BookmarkLocation = .Passage { edition, passage: saved_passage }
+    if model.add_bookmark(bm_passage, "Crossing turning point", passage_loc) != .BookmarkChanged(bm_passage) {
+        return 22
+    }
+
+    // Switch to fixed-page layout A (4 pages: 0..3) and prove bounds and stale-display fences.
+    if !books.valid_page(layout_a, 0) || books.valid_page(layout_a, 4) { return 23 }
+    if model.next_page(books, layout_a, 0) != .None { return 24 }
+    if model.mark_page(layout_a, 0) != .PageChanged(layout_a) { return 25 }
+    if model.previous_page(books, layout_a, 0) != .None { return 26 }
+    if model.next_page(books, layout_a, 0) != .PageChanged(layout_a) { return 27 }
+    if model.page(layout_a) != .Some(1) { return 28 }
+    // Stale page-0 display cannot move page 1.
+    if model.next_page(books, layout_a, 0) != .None { return 29 }
+    if model.page(layout_a) != .Some(1) { return 30 }
+    if model.next_page(books, layout_a, 1) != .PageChanged(layout_a) { return 31 }
+    if model.next_page(books, layout_a, 2) != .PageChanged(layout_a) { return 32 }
+    if model.page(layout_a) != .Some(3) { return 33 }
+    // Out-of-bounds advance past last page is refused.
+    if model.next_page(books, layout_a, 3) != .None { return 34 }
+    if model.previous_page(books, layout_a, 3) != .PageChanged(layout_a) { return 35 }
+    if model.page(layout_a) != .Some(2) { return 36 }
+
+    // Switch to fixed-page layout B independently; layout A and reflowable passage stay intact.
+    if model.mark_page(layout_b, 1) != .PageChanged(layout_b) { return 37 }
+    if model.page(layout_a) != .Some(2) || model.passage(edition) != .Some(saved_passage) { return 38 }
+
+    // Add a valid page bookmark and verify an out-of-bounds bookmark cannot mutate the layout.
+    let bm_page = vehicoule.BookmarkId { id: BM_PAGE_ID }
+    let page_loc: vehicoule.BookmarkLocation = .Page { layout: layout_a, page: 2 }
+    if model.add_bookmark(bm_page, "Fixed map plate", page_loc) != .BookmarkChanged(bm_page) {
+        return 39
+    }
+    let bm_oob = vehicoule.BookmarkId { id: BM_OOB_ID }
+    let oob_loc: vehicoule.BookmarkLocation = .Page { layout: layout_a, page: 99 }
+    if model.add_bookmark(bm_oob, "Out of bounds", oob_loc) != .BookmarkChanged(bm_oob) { return 40 }
+    if model.open_bookmark(books, bm_oob) != .None { return 41 }
+    if model.page(layout_a) != .Some(2) { return 42 }
+    if model.remove_bookmark(bm_oob) != .BookmarkChanged(bm_oob) { return 43 }
+    0
+}
+
+priv fn exercise_video_and_handoff(mut model: app.Application, catalog: vehicoule.VideoCatalog) -> i64 {
+    let ep1 = vehicoule.Episode { id: EPISODE_1_ID }
+    let ep2 = vehicoule.Episode { id: EPISODE_2_ID }
+    let cut100 = vehicoule.Cut { id: CUT_EP1_ID }
+    let cut101 = vehicoule.Cut { id: CUT_DIRECTOR_ID }
+    let cut102 = vehicoule.Cut { id: CUT_THEATRICAL_ID }
+    let cut103 = vehicoule.Cut { id: CUT_EP3_ID }
+
+    // Wrong cut ownership is refused before starting playback.
+    if model.play_catalog_video(catalog, .Episode(ep1), cut101).is_some() { return 50 }
+    let .Some(pb_ep1) = model.play_catalog_video(catalog, .Episode(ep1), cut100) else { return 51 }
+    if model.previous_episode(catalog, pb_ep1.load) != .Boundary { return 52 }
+
+    // Moving to episode 2 returns SelectCut with [Cut 101, Cut 102] without auto-picking.
+    let .SelectCut { load: offer_load, episode: offer_ep, cuts: offered } =
+        model.next_episode(catalog, pb_ep1.load) else { return 53 }
+    if offer_load != pb_ep1.load || offer_ep != ep2 { return 54 }
+    if offered.len() != 2 || offered[0] != cut101 || offered[1] != cut102 { return 55 }
+    if model.active() != .Some(pb_ep1) { return 56 }
+
+    // Selecting a cut owned by another episode is rejected as Stale.
+    if model.select_episode_cut(catalog, offer_load, ep2, cut103) != .Stale { return 57 }
+
+    // Explicitly select Cut 101 (director's cut) and advance to 1450 ms.
+    let .Playing { playback: pb_cut101 } =
+        model.select_episode_cut(catalog, offer_load, ep2, cut101) else { return 58 }
+    if pb_cut101.playing != .Video(cut101) || pb_cut101.load == pb_ep1.load { return 59 }
+    // Replaying the cut choice with the superseded load is rejected.
+    if model.select_episode_cut(catalog, offer_load, ep2, cut102) != .Stale { return 60 }
+    if model.position(pb_cut101.load, 1450) != .Position(pb_cut101.load) { return 61 }
+    if model.video_ms(cut101) != .Some(1450) { return 62 }
+
+    // Manually cross season boundary from Season 1 (ep2) to Season 2 (ep3) and back.
+    let .Playing { playback: pb_ep3 } = model.next_episode(catalog, pb_cut101.load) else { return 63 }
+    if pb_ep3.playing != .Video(cut103) { return 64 }
+    if model.next_episode(catalog, pb_ep3.load) != .Boundary { return 65 }
+
+    let .SelectCut { load: back_load, episode: back_ep, cuts: back_cuts } =
+        model.previous_episode(catalog, pb_ep3.load) else { return 66 }
+    if back_load != pb_ep3.load || back_ep != ep2 || back_cuts.len() != 2 { return 67 }
+
+    // Switch to Cut 102 (theatrical cut) and advance to 800 ms.
+    let .Playing { playback: pb_cut102 } =
+        model.select_episode_cut(catalog, back_load, ep2, cut102) else { return 68 }
+    if pb_cut102.playing != .Video(cut102) || pb_cut102.position_ms != 0 { return 69 }
+
+    // Retired load samples and end events from Cut 101 are rejected and leave 1450 ms intact.
+    if model.position(pb_cut101.load, 1999) != .None { return 70 }
+    if model.ended(pb_cut101.load) != .Ignored { return 71 }
+    if model.video_ms(cut101) != .Some(1450) { return 72 }
+
+    if model.position(pb_cut102.load, 800) != .Position(pb_cut102.load) { return 73 }
+    if model.video_ms(cut102) != .Some(800) || model.video_ms(cut101) != .Some(1450) { return 74 }
+
+    // Natural end of Cut 102 clears Cut 102's resume point while keeping Cut 101 at 1450 ms.
+    if model.ended(pb_cut102.load) != .Stopped { return 75 }
+    if model.active().is_some() { return 76 }
+    if model.video_ms(cut102).is_some() { return 77 }
+    if model.video_ms(cut101) != .Some(1450) { return 78 }
+
+    // Cross-surface handoff (music -> video) with AudioFocus fencing.
+    let song = vehicoule.Recording { id: MUSIC_RECORDING_ID }
+    if model.save(.Track(song)) != .Saved(.Track(song)) { return 80 }
+    if model.set_favorite(.Track(song), true) != .Favorite(.Track(song)) { return 81 }
+    let entry = model.enqueue(song) catch { vehicoule.QueueExhausted { .. } => return 82 }
+    let .Some(pb_music) = model.play_music(entry) else { return 83 }
+
+    let music_playing: app.FocusState = .Playing { load: pb_music.load }
+    let music_halted: app.FocusState = .Halted { load: pb_music.load }
+    let focus = app.AudioFocus.new()
+    if focus.apply(.Begin { load: pb_music.load }) != .None { return 84 }
+    if focus.apply(.Started { load: pb_music.load }) != .None { return 85 }
+    if focus.state() != music_playing { return 86 }
+    if model.position(pb_music.load, 620) != .Position(pb_music.load) { return 87 }
+    // Episode navigation does not apply while music is playing.
+    if model.next_episode(catalog, pb_music.load) != .None { return 88 }
+
+    // Permanent focus loss stops music; subsequent gain for the old music load never resumes it.
+    if focus.apply(.Lost { load: pb_music.load, kind: .Permanent }) != .Stop { return 89 }
+    if focus.state() != music_halted { return 90 }
+    if focus.apply(.Gained { load: pb_music.load }) != .None { return 91 }
+
+    // Starting video hands transport and AudioFocus over to Cut 101 (resuming at 1450 ms).
+    let .Some(pb_handoff) = model.play_catalog_video(catalog, .Episode(ep2), cut101) else { return 92 }
+    if pb_handoff.position_ms != 1450 || pb_handoff.load == pb_music.load { return 93 }
+    let video_playing: app.FocusState = .Playing { load: pb_handoff.load }
+    if focus.apply(.Begin { load: pb_handoff.load }) != .None { return 94 }
+    if focus.apply(.Started { load: pb_handoff.load }) != .None { return 95 }
+    if focus.state() != video_playing { return 96 }
+
+    // Stale music callbacks are rejected by both AudioFocus and Application.
+    if focus.apply(.Lost { load: pb_music.load, kind: .Transient }) != .None { return 97 }
+    if focus.state() != video_playing { return 98 }
+    if model.position(pb_music.load, 999) != .None { return 99 }
+    if model.pause(pb_music.load) { return 100 }
+    if model.ended(pb_music.load) != .Ignored { return 101 }
+
+    // Music selection and 620 ms position remain preserved alongside the active video load.
+    if model.selected() != .Some(entry) || model.sessions_view().music_ms() != 620 { return 102 }
+    if model.active() != .Some(pb_handoff) { return 103 }
+    0
+}
+
+priv fn verify_cold_restart(path: str, stale_load: vehicoule.Load) -> i64 needs { std.sys.Fs } {
+    let .Ok(state) = try storage.load(path, 2) else { return 110 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    let books = state.resources.books
+    let catalog = state.resources.video
+
+    // Active live load never persists across cold restarts; Session 1 loads are rejected.
+    if restored.active().is_some() { return 111 }
+    if restored.position(stale_load, 1500) != .None { return 112 }
+    if restored.pause(stale_load) { return 113 }
+    if restored.ended(stale_load) != .Ignored { return 114 }
+
+    // Books edition chapters, layouts, reading coordinates and named bookmarks restored intact.
+    let work = vehicoule.BookWork { id: BOOK_WORK_ID }
+    let edition = vehicoule.Edition { id: BOOK_EDITION_ID }
+    let layout_a = vehicoule.Layout { edition, id: BOOK_LAYOUT_A }
+    let layout_b = vehicoule.Layout { edition, id: BOOK_LAYOUT_B }
+    let saved_passage = vehicoule.Passage { section: 10, offset: 245 }
+
+    let .Some(w) = books.work(work) else { return 115 }
+    if w.title != "Archipelago Chronicles" || w.author != "M. Solis" { return 116 }
+    let .Some(ed) = books.edition(edition) else { return 117 }
+    if ed.title != "Archipelago Chronicles (Annotated)" || ed.language != .Some("en") { return 118 }
+    let .Some(chapters) = books.chapters(edition) else { return 119 }
+    if chapters.len() != 3 { return 120 }
+    if chapters[0].section != 30 || chapters[1].section != 10 || chapters[2].section != 20 { return 121 }
+    if chapters[0].byte_len != 120 || chapters[1].byte_len != 480 || chapters[2].byte_len != 200 { return 122 }
+    if books.layout_count(layout_a) != .Some(4) || books.layout_count(layout_b) != .Some(3) { return 123 }
+    if restored.passage(edition) != .Some(saved_passage) { return 124 }
+    if restored.page(layout_a) != .Some(2) || restored.page(layout_b) != .Some(1) { return 125 }
+
+    let bm_passage = vehicoule.BookmarkId { id: BM_PASSAGE_ID }
+    let expected_bm_p_loc: vehicoule.BookmarkLocation = .Passage { edition, passage: saved_passage }
+    let .Some(saved_bm_p) = restored.bookmarks().get(bm_passage) else { return 126 }
+    if saved_bm_p.name != "Crossing turning point" || saved_bm_p.location != expected_bm_p_loc {
+        return 127
+    }
+    let bm_page = vehicoule.BookmarkId { id: BM_PAGE_ID }
+    let expected_bm_pg_loc: vehicoule.BookmarkLocation = .Page { layout: layout_a, page: 2 }
+    let .Some(saved_bm_pg) = restored.bookmarks().get(bm_page) else { return 128 }
+    if saved_bm_pg.name != "Fixed map plate" || saved_bm_pg.location != expected_bm_pg_loc {
+        return 129
+    }
+    // Restored chapter navigation and bookmark opening still work against restored Books bounds.
+    if restored.next_chapter(books, edition, saved_passage) != .PassageChanged(edition) { return 130 }
+    if restored.passage(edition) != .Some(vehicoule.Passage { section: 20, offset: 0 }) { return 131 }
+    if restored.open_bookmark(books, bm_passage) != .PassageChanged(edition) { return 132 }
+    if restored.passage(edition) != .Some(saved_passage) { return 133 }
+
+    // VideoCatalog seasons, episodes and cuts restored intact in explicit order.
+    let series = vehicoule.Series { id: SERIES_ID }
+    let season1 = vehicoule.Season { id: SEASON_FIRST_ID }
+    let season2 = vehicoule.Season { id: SEASON_SECOND_ID }
+    let ep1 = vehicoule.Episode { id: EPISODE_1_ID }
+    let ep2 = vehicoule.Episode { id: EPISODE_2_ID }
+    let ep3 = vehicoule.Episode { id: EPISODE_3_ID }
+    let cut101 = vehicoule.Cut { id: CUT_DIRECTOR_ID }
+    let cut102 = vehicoule.Cut { id: CUT_THEATRICAL_ID }
+
+    let .Some(seasons) = catalog.seasons(series) else { return 134 }
+    if seasons.len() != 2 || seasons[0] != season1 || seasons[1] != season2 { return 135 }
+    let .Some(s1_eps) = catalog.episodes(season1) else { return 136 }
+    if s1_eps.len() != 2 || s1_eps[0] != ep1 || s1_eps[1] != ep2 { return 137 }
+    let .Some(s2_eps) = catalog.episodes(season2) else { return 138 }
+    if s2_eps.len() != 1 || s2_eps[0] != ep3 { return 139 }
+    let .Some(ep2_cuts) = catalog.episode_cuts(ep2) else { return 140 }
+    if ep2_cuts.len() != 2 || ep2_cuts[0] != cut101 || ep2_cuts[1] != cut102 { return 141 }
+    if catalog.cut_owner(cut101) != .Some(.Episode(ep2)) || catalog.cut_owner(cut102) != .Some(.Episode(ep2)) {
+        return 142
+    }
+
+    // Cut 101 resumes at 1450 ms; Cut 102 stays cleared (0 ms / no resume point).
+    if restored.video_ms(cut101) != .Some(1450) { return 143 }
+    if restored.video_ms(cut102).is_some() { return 144 }
+    let .Some(resumed_101) = restored.play_catalog_video(catalog, .Episode(ep2), cut101) else { return 145 }
+    if resumed_101.position_ms != 1450 { return 146 }
+    let .Some(resumed_102) = restored.play_catalog_video(catalog, .Episode(ep2), cut102) else { return 147 }
+    if resumed_102.position_ms != 0 { return 148 }
+
+    // Music favorite and 620 ms queue resume point survived cross-surface handoff.
+    let song = vehicoule.Recording { id: MUSIC_RECORDING_ID }
+    if !restored.is_favorite(.Track(song)) { return 149 }
+    let .Some(restored_entry) = restored.selected() else { return 150 }
+    let .Some(resumed_music) = restored.play_music(restored_entry) else { return 151 }
+    if resumed_music.position_ms != 620 { return 152 }
+    0
+}
+
+priv fn chapter_episode_scenario(path: str) -> i64 needs { std.sys.Fs } {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let resources = storage.Resources.new()
+    resources.books = build_books()
+    resources.video = build_video_catalog()
+
+    let book_code = exercise_book_navigation(mut model, resources.books)
+    if book_code != 0 { return book_code }
+
+    let video_code = exercise_video_and_handoff(mut model, resources.video)
+    if video_code != 0 { return video_code }
+
+    let .Some(live_before_save) = model.active() else { return 104 }
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), resources)
+    if !saved.is_ok() { return 105 }
+
+    verify_cold_restart(path, live_before_save.load)
+}
+
+@export("vc_chapter_episode_check")
+pub fn chapter_episode_check(input: [u8]) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let db = if path.ends_with(".db") { path } else { std.path.join(path, "chapter-episode.db") }
+        chapter_episode_scenario(db)
+    }
+}
+
+test "chapter episode and cut isolation round-trip" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-chapter-episode-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "chapter-episode.db")
+        assert chapter_episode_scenario(db) == 0
+    }
+}

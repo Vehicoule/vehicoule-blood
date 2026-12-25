@@ -1,0 +1,241 @@
+namespace app
+
+priv fn search_track(id: u64) -> vehicoule.Item {
+    .Track(vehicoule.Recording { id })
+}
+
+priv fn search_album(id: u64) -> vehicoule.Item {
+    .Album(id)
+}
+
+priv fn search_video(id: u64) -> vehicoule.Item {
+    .Video(vehicoule.Cut { id })
+}
+
+priv fn search_book(id: u64) -> vehicoule.Item {
+    .Book(vehicoule.Edition { id })
+}
+
+priv fn search_same_items(a: [vehicoule.Item], b: [vehicoule.Item]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn search_run_order(reverse: bool) -> SearchResult fails { NotFound } {
+    let coordinator = SearchCoordinator.new(1)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(request) = coordinator.begin([a, b], 4) else { fail NotFound {} }
+    let a_items: [vehicoule.Item] = [search_track(1), search_album(1), search_track(1), search_video(2)]
+    let b_items: [vehicoule.Item] = [search_track(1), search_book(3), search_album(1), search_track(4)]
+    if reverse {
+        assert coordinator.succeed(request, b, b_items)
+        assert coordinator.succeed(request, a, a_items)
+    } else {
+        assert coordinator.succeed(request, a, a_items)
+        assert coordinator.succeed(request, b, b_items)
+    }
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    result
+}
+
+test "callback order cannot change provider order or canonical item dedup" {
+    let first = search_run_order(false)?
+    let second = search_run_order(true)?
+    assert search_same_items(first.items.view_of(), second.items.view_of())
+    assert first.items.len() == 4
+    assert first.items[0] == search_track(1)
+    assert first.items[1] == search_album(1)
+    assert first.items[2] == search_video(2)
+    assert first.items[3] == search_book(3)
+    assert first.providers.len() == 2
+    assert first.providers[0].provider == vehicoule.Provider { id: 1 }
+    assert first.providers[0].status == .Succeeded
+    assert first.providers[1].provider == vehicoule.Provider { id: 2 }
+    assert first.providers[1].status == .Succeeded
+    assert first.providers[0] == second.providers[0]
+    assert first.providers[1] == second.providers[1]
+}
+
+test "one provider failure preserves other results and reports each status" {
+    let coordinator = SearchCoordinator.new(1)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let c = vehicoule.Provider { id: 3 }
+    let unknown = vehicoule.Provider { id: 99 }
+    let .Some(request) = coordinator.begin([a, b, c], 8) else { fail NotFound {} }
+    assert coordinator.status(request, a) == .Some(.Pending)
+    assert coordinator.failure(request, b)
+    assert coordinator.succeed(request, c, [search_track(3)])
+    assert !coordinator.failure(request, b)
+    assert !coordinator.succeed(request, unknown, [])
+    assert coordinator.results(request).is_none()
+    assert coordinator.succeed(request, a, [search_track(1), search_track(2)])
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.request == request
+    assert result.items.len() == 3
+    assert result.items[0] == search_track(1)
+    assert result.items[1] == search_track(2)
+    assert result.items[2] == search_track(3)
+    assert result.providers.len() == 3
+    assert result.providers[0].status == .Succeeded
+    assert result.providers[1].provider == b && result.providers[1].status == .Failed
+    assert result.providers[2].provider == c && result.providers[2].status == .Succeeded
+    assert coordinator.status(request, b) == .Some(.Failed)
+    assert coordinator.is_complete(request)
+    assert !coordinator.cancel(request)
+}
+
+test "stale generations and cancelled requests ignore every late callback" {
+    let coordinator = SearchCoordinator.new(1)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(first) = coordinator.begin([a], 4) else { fail NotFound {} }
+    let .Some(second) = coordinator.begin([a, b], 4) else { fail NotFound {} }
+    assert first != second
+    assert !coordinator.succeed(first, a, [search_track(99)])
+    assert !coordinator.failure(first, a)
+    assert coordinator.results(first).is_none()
+    assert coordinator.status(first, a).is_none()
+    assert coordinator.succeed(second, b, [search_track(2)])
+    assert coordinator.cancel(second)
+    assert coordinator.is_cancelled(second)
+    assert !coordinator.is_complete(second)
+    assert !coordinator.succeed(second, a, [search_track(1)])
+    assert !coordinator.failure(second, b)
+    assert coordinator.results(second).is_none()
+    assert !coordinator.cancel(second)
+
+    let .Some(third) = coordinator.begin([a], 4) else { fail NotFound {} }
+    assert !coordinator.succeed(second, a, [search_track(88)])
+    assert coordinator.succeed(third, a, [search_track(3)])
+    let .Some(result) = coordinator.results(third) else { fail NotFound {} }
+    assert result.items.len() == 1 && result.items[0] == search_track(3)
+}
+
+test "the limit counts distinct items after per-provider dedup" {
+    let coordinator = SearchCoordinator.new(1)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(request) = coordinator.begin([a, b], 2) else { fail NotFound {} }
+    assert coordinator.succeed(request, b, [search_track(1), search_track(1), search_track(2), search_track(3)])
+    assert coordinator.succeed(request, a, [search_track(1)])
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.items.len() == 2
+    assert result.items[0] == search_track(1)
+    assert result.items[1] == search_track(2)
+}
+
+test "empty and zero-limit requests complete while duplicate providers are rejected" {
+    let coordinator = SearchCoordinator.new(1)
+    let a = vehicoule.Provider { id: 1 }
+    let no_providers: [vehicoule.Provider] = []
+    let .Some(empty) = coordinator.begin(no_providers, 3) else { fail NotFound {} }
+    let .Some(empty_result) = coordinator.results(empty) else { fail NotFound {} }
+    assert empty_result.items.len() == 0 && empty_result.providers.len() == 0
+
+    let .Some(current) = coordinator.begin([a], 1) else { fail NotFound {} }
+    assert coordinator.begin([a, a], 1).is_none()
+    assert coordinator.succeed(current, a, [search_track(1), search_track(2)])
+    let .Some(current_result) = coordinator.results(current) else { fail NotFound {} }
+    assert current_result.items.len() == 1 && current_result.items[0] == search_track(1)
+
+    let .Some(zero) = coordinator.begin([a], 0) else { fail NotFound {} }
+    assert coordinator.succeed(zero, a, [search_track(1)])
+    let .Some(zero_result) = coordinator.results(zero) else { fail NotFound {} }
+    assert zero_result.items.len() == 0
+    assert zero_result.providers.len() == 1 && zero_result.providers[0].status == .Succeeded
+}
+
+test "partial search results remain scoped to the current host and disappear on cancel" {
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let old = SearchCoordinator.new(1)
+    let fresh = SearchCoordinator.new(2)
+    let .Some(retired) = old.begin([a, b], 2) else { fail NotFound {} }
+    let .Some(request) = fresh.begin([a, b], 2) else { fail NotFound {} }
+    assert !fresh.succeed(retired, a, [search_track(99)])
+    assert fresh.succeed(request, b, [search_video(5), search_video(5)])
+    let .Some(partial) = fresh.snapshot(request) else { fail NotFound {} }
+    assert partial.items.len() == 1 && partial.items[0] == search_video(5)
+    assert partial.providers[0].status == .Pending
+    assert partial.providers[1].status == .Succeeded
+    assert fresh.results(request).is_none()
+    assert fresh.cancel(request)
+    assert fresh.snapshot(request).is_none()
+    assert !fresh.failure(request, a)
+}
+
+test "deadline preserves partial results and distinguishes failed and empty providers" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let d = vehicoule.Provider { id: 3 }
+    let e = vehicoule.Provider { id: 4 }
+    for reverse in [true, false] {
+        let .Some(q) = c.begin([a, b, d, e], 2) else { fail NotFound {} }
+        if reverse { assert c.expire(q, a) }
+        assert c.succeed(q, b, [search_track(2), search_track(1)])
+        assert c.failure(q, d)
+        assert c.succeed(q, e, [])
+        if !reverse { assert c.expire(q, a) }
+        let .Some(result) = c.results(q) else { fail NotFound {} }
+        assert search_same_items(result.items, [search_track(2), search_track(1)])
+        assert result.providers[0].status == .TimedOut
+        assert result.providers[1].status == .Succeeded
+        assert result.providers[2].status == .Failed
+        assert result.providers[3].status == .Succeeded
+        assert !c.cancel(q)
+    }
+}
+
+test "first terminal response wins even while the other provider is pending" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(q) = c.begin([a, b], 1) else { fail NotFound {} }
+    assert c.expire(q, a)
+    assert !c.expire(q, a) && !c.succeed(q, a, [search_track(99)]) && !c.failure(q, a)
+    assert c.status(q, a) == .Some(.TimedOut)
+    assert !c.is_complete(q)
+    assert c.succeed(q, b, [search_track(1)])
+    assert !c.expire(q, b)
+    let .Some(result) = c.results(q) else { fail NotFound {} }
+    assert search_same_items(result.items, [search_track(1)])
+}
+
+test "an old timer cannot expire a replacement or cancelled search" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let .Some(old) = c.begin([a], 1) else { fail NotFound {} }
+    let .Some(q) = c.begin([a], 1) else { fail NotFound {} }
+    assert !c.expire(old, a)
+    assert c.status(q, a) == .Some(.Pending)
+    assert c.cancel(q)
+    assert !c.expire(q, a) && c.snapshot(q).is_none()
+}
+
+test "unknown deadlines and rejected duplicate registrations leave the active query alone" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let .Some(empty) = c.begin([], 1) else { fail NotFound {} }
+    assert !c.expire(empty, a)
+    let .Some(q) = c.begin([a], 1) else { fail NotFound {} }
+    assert c.begin([a, a], 1).is_none()
+    assert !c.expire(q, vehicoule.Provider { id: 2 })
+    assert c.expire(q, a)
+}
+
+test "zero result limit preserves deadline status" {
+    let c = SearchCoordinator.new(9)
+    let a = vehicoule.Provider { id: 1 }
+    let b = vehicoule.Provider { id: 2 }
+    let .Some(q) = c.begin([a, b], 0) else { fail NotFound {} }
+    assert c.succeed(q, a, [search_track(1)])
+    assert c.expire(q, b)
+    let .Some(result) = c.results(q) else { fail NotFound {} }
+    assert result.items.is_empty() && result.providers[1].status == .TimedOut
+}

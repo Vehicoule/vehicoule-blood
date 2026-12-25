@@ -1,0 +1,11 @@
+namespace app
+
+/// Link the incoming source only after resolving it to one existing recording.
+/// A conflicting current owner requires a separate explicit correction.
+pub fn link_recording(mut device: vehicoule.Catalog, incoming: vehicoule.CandidateEvidence, candidates: [vehicoule.CandidateEvidence], confirmed: Option<vehicoule.Recording>) -> vehicoule.MatchDecision fails { vehicoule.SourceConflict } {
+    let decision = vehicoule.decide_match(incoming, candidates, confirmed)
+    if decision is .Match(recording) {
+        device.link(.Track(recording), .Stream { provider: incoming.provider, entry: incoming.entry })?
+    }
+    decision
+}

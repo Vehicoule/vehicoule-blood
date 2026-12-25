@@ -1,0 +1,619 @@
+namespace app
+
+// Tests for the pure Blood Explore categorization in explore_categorization.blood.
+// Covers EN+FR mood and genre keyword matching, non-genre rejection (no fake
+// pseudo-genres), badge assignment, nav button bridging, and the GenreRanker
+// scoring/ordering with decay, habit, favorites, ties, and hysteresis.
+
+// --- Mood classification: EN + FR ---
+
+test "EN mood keywords classify as Mood with the right icon" {
+    let focus = classify_shelf_title("Focus Flow")
+    assert focus.kind == .Mood && focus.icon == .Some("focus")
+    let study = classify_shelf_title("Study Session")
+    assert study.kind == .Mood && study.icon == .Some("focus")
+    let deep = classify_shelf_title("Deep Concentration")
+    assert deep.kind == .Mood && deep.icon == .Some("focus")
+
+    let workout = classify_shelf_title("Workout Hits")
+    assert workout.kind == .Mood && workout.icon == .Some("workout")
+    let gym = classify_shelf_title("Gym Rat")
+    assert gym.kind == .Mood && gym.icon == .Some("workout")
+    let running = classify_shelf_title("Running Music")
+    assert running.kind == .Mood && running.icon == .Some("workout")
+
+    let sleep = classify_shelf_title("Sleep Sounds")
+    assert sleep.kind == .Mood && sleep.icon == .Some("sleep")
+    let bedtime = classify_shelf_title("Bedtime Stories")
+    assert bedtime.kind == .Mood && bedtime.icon == .Some("sleep")
+    let night = classify_shelf_title("Late Night Drive")
+    assert night.kind == .Mood && night.icon == .Some("sleep")
+
+    let party = classify_shelf_title("Party Starters")
+    assert party.kind == .Mood && party.icon == .Some("party")
+    let club = classify_shelf_title("Club Bangers")
+    assert club.kind == .Mood && club.icon == .Some("party")
+
+    let energy = classify_shelf_title("Energy Boost")
+    assert energy.kind == .Mood && energy.icon == .Some("energy")
+    let pump = classify_shelf_title("Pump It Up")
+    assert pump.kind == .Mood && pump.icon == .Some("energy")
+
+    let commute = classify_shelf_title("Commute Home")
+    assert commute.kind == .Mood && commute.icon == .Some("commute")
+    let driving = classify_shelf_title("Driving Music")
+    assert driving.kind == .Mood && driving.icon == .Some("commute")
+    let travel = classify_shelf_title("Travel Vibes")
+    assert travel.kind == .Mood && travel.icon == .Some("commute")
+
+    let chill = classify_shelf_title("Chill Vibes")
+    assert chill.kind == .Mood && chill.icon == .Some("chill")
+    let relax = classify_shelf_title("Relax & Unwind")
+    assert relax.kind == .Mood && relax.icon == .Some("chill")
+    let mellow = classify_shelf_title("Mellow Mood")
+    assert mellow.kind == .Mood && mellow.icon == .Some("chill")
+    let ambient = classify_shelf_title("Ambient Sleep")
+    // "sleep" matches the sleep group first (checked before chill).
+    assert ambient.kind == .Mood && ambient.icon == .Some("sleep")
+
+    let happy = classify_shelf_title("Happy Hits")
+    assert happy.kind == .Mood && happy.icon == .Some("feel_good")
+    let love = classify_shelf_title("Love Songs")
+    assert love.kind == .Mood && love.icon == .Some("feel_good")
+    let summer = classify_shelf_title("Summer Vibes")
+    assert summer.kind == .Mood && summer.icon == .Some("feel_good")
+    let sunshine = classify_shelf_title("Sunny Days")
+    assert sunshine.kind == .Mood && sunshine.icon == .Some("feel_good")
+}
+
+test "FR mood keywords classify as Mood with the right icon" {
+    let calme = classify_shelf_title("Musique Calme")
+    assert calme.kind == .Mood && calme.icon == .Some("chill")
+    let detente = classify_shelf_title("Détente Totale")
+    assert detente.kind == .Mood && detente.icon == .Some("chill")
+    let douceur = classify_shelf_title("Douceur du Soir")
+    // "soir" is not a keyword; "douceur" matches chill.
+    assert douceur.kind == .Mood && douceur.icon == .Some("chill")
+    let hiver = classify_shelf_title("Hiver Acoustique")
+    // "hiver" matches chill, "acoustique" matches genre — mood wins.
+    assert hiver.kind == .Mood && hiver.icon == .Some("chill")
+    let triste = classify_shelf_title("Triste et Seul")
+    assert triste.kind == .Mood && triste.icon == .Some("chill")
+
+    let sport = classify_shelf_title("Sport Intensif")
+    assert sport.kind == .Mood && sport.icon == .Some("workout")
+    let muscu = classify_shelf_title("Muscu du Matin")
+    assert muscu.kind == .Mood && muscu.icon == .Some("workout")
+    let training = classify_shelf_title("Training Session")
+    assert training.kind == .Mood && training.icon == .Some("workout")
+
+    let sommeil = classify_shelf_title("Sommeil Profond")
+    assert sommeil.kind == .Mood && sommeil.icon == .Some("sleep")
+    let dormir = classify_shelf_title("Pour Dormir")
+    assert dormir.kind == .Mood && dormir.icon == .Some("sleep")
+    let nuit = classify_shelf_title("Bonne Nuit")
+    assert nuit.kind == .Mood && nuit.icon == .Some("sleep")
+
+    let soiree = classify_shelf_title("Soirée Dansante")
+    assert soiree.kind == .Mood && soiree.icon == .Some("party")
+    let fete = classify_shelf_title("Fête de la Musique")
+    assert fete.kind == .Mood && fete.icon == .Some("party")
+
+    let energie = classify_shelf_title("Énergie Maximale")
+    assert energie.kind == .Mood && energie.icon == .Some("energy")
+    let boost = classify_shelf_title("Boost du Matin")
+    assert boost.kind == .Mood && boost.icon == .Some("energy")
+
+    let trajet = classify_shelf_title("Trajet Maison")
+    assert trajet.kind == .Mood && trajet.icon == .Some("commute")
+    let voyage = classify_shelf_title("Voyage Lointain")
+    assert voyage.kind == .Mood && voyage.icon == .Some("commute")
+    let route = classify_shelf_title("Route 66")
+    assert route.kind == .Mood && route.icon == .Some("commute")
+
+    let concentration = classify_shelf_title("Concentration Totale")
+    assert concentration.kind == .Mood && concentration.icon == .Some("focus")
+    let travail = classify_shelf_title("Musique de Travail")
+    assert travail.kind == .Mood && travail.icon == .Some("focus")
+
+    let amour = classify_shelf_title("Amour Éternel")
+    assert amour.kind == .Mood && amour.icon == .Some("feel_good")
+    let joie = classify_shelf_title("Joie de Vivre")
+    assert joie.kind == .Mood && joie.icon == .Some("feel_good")
+    let ete = classify_shelf_title("Été Indien")
+    assert ete.kind == .Mood && ete.icon == .Some("feel_good")
+    let soleil = classify_shelf_title("Soleil Couchant")
+    assert soleil.kind == .Mood && soleil.icon == .Some("feel_good")
+}
+
+test "mood group priority: first matching group wins" {
+    // "sleep" group is checked before "chill": "Ambient Sleep" is sleep, not chill.
+    let ambient_sleep = classify_shelf_title("Ambient Sleep")
+    assert ambient_sleep.kind == .Mood && ambient_sleep.icon == .Some("sleep")
+    // "party" group is checked before "chill": "Dance Club" is party.
+    let dance_club = classify_shelf_title("Dance Club")
+    assert dance_club.kind == .Mood && dance_club.icon == .Some("party")
+    // "focus" is checked first: "Deep Focus" is focus, not chill.
+    let deep_focus = classify_shelf_title("Deep Focus")
+    assert deep_focus.kind == .Mood && deep_focus.icon == .Some("focus")
+    // "workout" before "energy": "Workout Power" is workout.
+    let workout_power = classify_shelf_title("Workout Power")
+    assert workout_power.kind == .Mood && workout_power.icon == .Some("workout")
+}
+
+test "mood takes priority over genre when both match" {
+    // "Chill" is a mood keyword, "Rock" is a genre keyword. Mood wins.
+    let chill_rock = classify_shelf_title("Chill Rock")
+    assert chill_rock.kind == .Mood && chill_rock.icon == .Some("chill")
+    // "Party" is a mood keyword, "Hip-Hop" is a genre substring. Mood wins.
+    let party_hiphop = classify_shelf_title("Party Hip-Hop")
+    assert party_hiphop.kind == .Mood && party_hiphop.icon == .Some("party")
+    // "Sleep" mood + "Jazz" genre → Mood.
+    let sleep_jazz = classify_shelf_title("Sleep Jazz")
+    assert sleep_jazz.kind == .Mood && sleep_jazz.icon == .Some("sleep")
+    // FR: "Calme" mood + "Classique" genre → Mood.
+    let calme_classique = classify_shelf_title("Calme Classique")
+    assert calme_classique.kind == .Mood && calme_classique.icon == .Some("chill")
+}
+
+// --- Genre classification: EN + FR ---
+
+test "EN genre keywords classify as Genre" {
+    let pop = classify_shelf_title("Pop Hits")
+    assert pop.kind == .Genre && pop.icon.is_none()
+    let rock = classify_shelf_title("Rock Classics")
+    assert rock.kind == .Genre
+    let jazz = classify_shelf_title("Jazz Lounge")
+    assert jazz.kind == .Genre
+    let metal = classify_shelf_title("Metal Masters")
+    assert metal.kind == .Genre
+    let indie = classify_shelf_title("Indie Folk")
+    assert indie.kind == .Genre
+    let electronic = classify_shelf_title("Electronic Dreams")
+    assert electronic.kind == .Genre
+    let house = classify_shelf_title("House Music")
+    assert house.kind == .Genre
+    let techno = classify_shelf_title("Techno Underground")
+    assert techno.kind == .Genre
+    let hip_hop = classify_shelf_title("Hip-Hop Central")
+    assert hip_hop.kind == .Genre
+    let rap = classify_shelf_title("Rap Caviar")
+    assert rap.kind == .Genre
+    let rnb = classify_shelf_title("R&B Soul")
+    assert rnb.kind == .Genre
+    let country = classify_shelf_title("Country Roads")
+    assert country.kind == .Genre
+    let latin = classify_shelf_title("Latin Heat")
+    assert latin.kind == .Genre
+    let kpop = classify_shelf_title("K-Pop Wave")
+    assert kpop.kind == .Genre
+    let classical = classify_shelf_title("Classical Morning")
+    assert classical.kind == .Genre
+    let soundtrack = classify_shelf_title("Soundtrack Classics")
+    assert soundtrack.kind == .Genre
+    let blues = classify_shelf_title("Blues Brothers")
+    assert blues.kind == .Genre
+    let reggae = classify_shelf_title("Reggae Gold")
+    assert reggae.kind == .Genre
+    let funk = classify_shelf_title("Funk Essentials")
+    assert funk.kind == .Genre
+    let disco = classify_shelf_title("Disco Fever")
+    assert disco.kind == .Genre
+    let punk = classify_shelf_title("Punk Anthems")
+    assert punk.kind == .Genre
+    let edm = classify_shelf_title("EDM Festival")
+    assert edm.kind == .Genre
+    let afrobeats = classify_shelf_title("Afrobeats Groove")
+    assert afrobeats.kind == .Genre
+    let synthwave = classify_shelf_title("Synthwave Nights")
+    // "nights" → plural of "night" → sleep mood matches first!
+    // Actually "synthwave" is a genre keyword and "nights" matches "night" (sleep).
+    // Mood is checked first, so this is a Mood.
+    assert synthwave.kind == .Mood && synthwave.icon == .Some("sleep")
+}
+
+test "FR genre keywords classify as Genre" {
+    let classique = classify_shelf_title("Classique Français")
+    assert classique.kind == .Genre
+    let chanson = classify_shelf_title("Chanson Française")
+    assert chanson.kind == .Genre
+    let variete = classify_shelf_title("Variété Internationale")
+    assert variete.kind == .Genre
+    let variete_accent = classify_shelf_title("Variétés du Monde")
+    // "variétés" → prefix extension of "variété" (8 chars >= 5).
+    assert variete_accent.kind == .Genre
+    let opera = classify_shelf_title("Opéra Garnier")
+    assert opera.kind == .Genre
+    let acoustique = classify_shelf_title("Acoustique Live")
+    assert acoustique.kind == .Genre
+    let alternatif = classify_shelf_title("Rock Alternatif")
+    assert alternatif.kind == .Genre
+    let celtique = classify_shelf_title("Musique Celtique")
+    assert celtique.kind == .Genre
+    let rap_fr = classify_shelf_title("Rap Français")
+    assert rap_fr.kind == .Genre
+}
+
+test "special genre substrings classify as Genre" {
+    let rnb = classify_shelf_title("R&B Essentials")
+    assert rnb.kind == .Genre
+    let hip_hop = classify_shelf_title("Hip-Hop Hits")
+    assert hip_hop.kind == .Genre
+    let kpop = classify_shelf_title("K-Pop Stars")
+    assert kpop.kind == .Genre
+    let jpop = classify_shelf_title("J-Pop Wave")
+    assert jpop.kind == .Genre
+    let lofi = classify_shelf_title("Lo-Fi Beats")
+    assert lofi.kind == .Genre
+}
+
+test "genre keyword inflections: plurals and prefix extensions" {
+    // Plural: "hits" matches "hit" (trending badge, not genre).
+    // But "pops" matches "pop" + "s" → genre.
+    let pops = classify_shelf_title("Pops Culture")
+    assert pops.kind == .Genre
+    // Prefix extension (5+ chars): "chillin'" → "chill" (mood).
+    let chillin = classify_shelf_title("Chillin' Vibes")
+    assert chillin.kind == .Mood && chillin.icon == .Some("chill")
+    // Prefix extension: "nouveautés" → "nouveau" (new_release badge).
+    // "nouveautés" lowercased; "nouveau" is 7 chars >= 5, prefix matches.
+    let nouveautes = classify_shelf_title("Nouveautés Jazz")
+    assert nouveautes.kind == .Genre
+    assert nouveautes.badge == .Some("new_release")
+    // Short keywords do NOT prefix-match: "white" never reads as "hit".
+    let white = classify_shelf_title("White Album")
+    assert white.kind == .Other
+    // Short keywords do NOT prefix-match: "saddle" never reads as "sad".
+    let saddle = classify_shelf_title("Saddle Up")
+    assert saddle.kind == .Other
+}
+
+// --- Non-genre rejection: no fake pseudo-genres ---
+
+test "non-genre shelves classify as Other, never disguised as Genre" {
+    let featured = classify_shelf_title("Featured picks")
+    assert featured.kind == .Other && featured.icon.is_none() && featured.canonical_key.is_none()
+    let quick = classify_shelf_title("Quick picks")
+    assert quick.kind == .Other && quick.canonical_key.is_none()
+    let mixes = classify_shelf_title("Song mixes")
+    assert mixes.kind == .Other && mixes.canonical_key.is_none()
+    let trending = classify_shelf_title("Trending")
+    assert trending.kind == .Other && trending.canonical_key.is_none()
+    let release_radar = classify_shelf_title("Release Radar")
+    // "release" matches new_release badge, but no mood/genre keyword → Other.
+    assert release_radar.kind == .Other
+    assert release_radar.badge == .Some("new_release")
+    let daily = classify_shelf_title("Daily Mix")
+    assert daily.kind == .Other
+    let your = classify_shelf_title("Your Library")
+    assert your.kind == .Other
+    let empty = classify_shelf_title("")
+    assert empty.kind == .Other && empty.canonical_key.is_none()
+    let random = classify_shelf_title("Xyz Abc 123")
+    assert random.kind == .Other
+}
+
+// --- Badge classification ---
+
+test "badge classification: new_release, trending, essential, curated" {
+    let new_release = classify_shelf_title("New Releases")
+    assert new_release.badge == .Some("new_release")
+    let nouveau = classify_shelf_title("Nouveaux Albums")
+    assert nouveau.badge == .Some("new_release")
+    let fresh = classify_shelf_title("Fresh Finds")
+    assert fresh.badge == .Some("new_release")
+    let sortie = classify_shelf_title("Sorties du Mois")
+    assert sortie.badge == .Some("new_release")
+
+    let trending = classify_shelf_title("Trending Now")
+    assert trending.badge == .Some("trending")
+    let charts = classify_shelf_title("Top Charts")
+    assert charts.badge == .Some("trending")
+    let hits = classify_shelf_title("Biggest Hits")
+    assert hits.badge == .Some("trending")
+    let palmares = classify_shelf_title("Palmarès 2024")
+    assert palmares.badge == .Some("trending")
+    let viral = classify_shelf_title("Viral Hits")
+    assert viral.badge == .Some("trending")
+
+    let essential = classify_shelf_title("Essential Classics")
+    assert essential.badge == .Some("essential")
+    let incontournable = classify_shelf_title("Incontournables")
+    assert incontournable.badge == .Some("essential")
+    let collection = classify_shelf_title("The Collection")
+    assert collection.badge == .Some("essential")
+
+    let curated = classify_shelf_title("Made For You")
+    assert curated.badge == .Some("curated")
+    let chill = classify_shelf_title("Chill Vibes")
+    assert chill.badge == .Some("curated")
+}
+
+// --- classify_nav_button ---
+
+test "nav button classifies by label like a shelf title" {
+    let chill = classify_nav_button("Chill", .None, "FEmusic_moods", .None)
+    assert chill.kind == .Mood && chill.icon == .Some("chill")
+    assert chill.canonical_key == .Some("FEmusic_moods")
+
+    let rock = classify_nav_button("Rock", .Some(4288988671), "FEmusic_rock", .None)
+    assert rock.kind == .Genre
+    assert rock.canonical_key == .Some("FEmusic_rock")
+
+    let jazz_fr = classify_nav_button("Jazz", .Some(4288988671), "FEmusic_jazz", .None)
+    assert jazz_fr.kind == .Genre
+
+    let workout = classify_nav_button("Workout", .Some(4294967295), "FEmusic_workout", .None)
+    assert workout.kind == .Mood && workout.icon == .Some("workout")
+}
+
+test "nav button with YTM ARGB color 4288988671 classifies correctly" {
+    // 4288988671 = 0xFFA4C5FF (light blue), a live-verified YTM tile color.
+    let pop = classify_nav_button("Pop", .Some(4288988671), "FEmusic_pop", .None)
+    assert pop.kind == .Genre && pop.canonical_key == .Some("FEmusic_pop")
+    let calm = classify_nav_button("Calme", .Some(4288988671), "FEmusic_calme", .None)
+    assert calm.kind == .Mood && calm.icon == .Some("chill")
+    let electronic = classify_nav_button("Dance & electronic", .Some(4288988671), "FEmusic_dance_electronic", .None)
+    // "dance" matches the party mood group first.
+    assert electronic.kind == .Mood && electronic.icon == .Some("party")
+}
+
+test "nav button falls back to browse_id when label is unclassified" {
+    // Label is generic, browse_id contains a genre hint.
+    let result = classify_nav_button("Explore", .None, "FEmusic_rock_classics", .None)
+    // "Explore" is Other; "FEmusic_rock_classics" → words include "rock" → Genre.
+    assert result.kind == .Genre
+    assert result.canonical_key == .Some("FEmusic_rock_classics")
+
+    // Both label and browse_id are unclassified → Other.
+    let other = classify_nav_button("Browse", .None, "FEmusic_home", .None)
+    assert other.kind == .Other && other.canonical_key.is_none()
+
+    // Empty label, empty browse_id → Other.
+    let empty = classify_nav_button("", .None, "", .None)
+    assert empty.kind == .Other && empty.canonical_key.is_none()
+}
+
+test "nav button with empty label uses browse_id for classification" {
+    let result = classify_nav_button("", .Some(4288988671), "FEmusic_moods_chill", .None)
+    // browse_id "FEmusic_moods_chill" → words: femusic, moods, chill → "chill" matches mood.
+    // But "moods" → plural of "mood" → feel_good group. "mood" is in feel_good.
+    // Group order: focus, workout, sleep, party, energy, commute, chill, feel_good.
+    // "chill" is in the chill group (7th), "mood" is in feel_good (8th).
+    // "chill" group is checked before "feel_good", so chill wins.
+    assert result.kind == .Mood && result.icon == .Some("chill")
+    assert result.canonical_key == .Some("FEmusic_moods_chill")
+}
+
+test "nav button preserves badge from label classification" {
+    let trending = classify_nav_button("Trending", .None, "FEmusic_trending", .None)
+    // "Trending" → Other kind, but badge is "trending".
+    // Since kind is Other, we fall through to browse_id.
+    // "FEmusic_trending" → "trending" keyword → badge trending, kind Other.
+    assert trending.kind == .Other
+    assert trending.badge == .Some("trending")
+
+    let new_music = classify_nav_button("New Releases", .None, "FEmusic_new_releases", .None)
+    // "New Releases" → Other kind (no mood/genre), badge new_release.
+    // browse_id "FEmusic_new_releases" → also Other.
+    assert new_music.kind == .Other
+    assert new_music.badge == .Some("new_release")
+}
+
+// --- Wire format ---
+
+test "ShelfClassification to_wire projects kind to snake_case string" {
+    let mood = classify_shelf_title("Chill Vibes")
+    let wire = mood.to_wire()
+    assert wire.kind == "mood"
+    assert wire.icon == .Some("chill")
+
+    let genre = classify_shelf_title("Rock Classics")
+    let genre_wire = genre.to_wire()
+    assert genre_wire.kind == "genre"
+    assert genre_wire.icon.is_none()
+
+    let other = classify_shelf_title("Featured picks")
+    let other_wire = other.to_wire()
+    assert other_wire.kind == "other"
+    assert other_wire.canonical_key.is_none()
+}
+
+// --- GenreRanker ---
+
+test "GenreRanker initial order matches default order" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz", "classical"])
+    let ranked = ranker.rank_genres()
+    assert ranked.len() == 4
+    assert ranked[0] == "pop" && ranked[1] == "rock" && ranked[2] == "jazz" && ranked[3] == "classical"
+}
+
+test "GenreRanker dedups default order keeping first occurrence" {
+    let ranker = GenreRanker.new(["pop", "rock", "pop", "jazz", "rock"])
+    let ranked = ranker.rank_genres()
+    assert ranked.len() == 3
+    assert ranked[0] == "pop" && ranked[1] == "rock" && ranked[2] == "jazz"
+}
+
+test "GenreRanker record_play ignores unknown genre IDs" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    ranker.record_play("unknown_genre")
+    let ranked = ranker.rank_genres()
+    // No change: unknown ID was ignored.
+    assert ranked[0] == "pop" && ranked[1] == "rock" && ranked[2] == "jazz"
+    // Score of unknown genre uses default position (order.len()).
+    let score = ranker.score_of("unknown_genre")
+    assert score >= 0.0
+}
+
+test "GenreRanker recent plays boost score with decay" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    // Record one play of "jazz" (last in default order).
+    ranker.record_play("jazz")
+    let jazz_score = ranker.score_of("jazz")
+    let pop_score = ranker.score_of("pop")
+    // Jazz has recent=1.0, pop has recent=0.0.
+    // jazz: 3.0 * 1.0 + 1.2 * ln(2) + 1.5 * 0 + 0.001 * (3 - 2)
+    // pop:  3.0 * 0.0 + 1.2 * ln(1) + 1.5 * 0 + 0.001 * (3 - 0)
+    assert jazz_score > pop_score
+    // The recent component alone is 3.0 for jazz vs 0.0 for pop.
+    // With tie-break, pop gets 0.003 and jazz gets 0.001.
+    // jazz ≈ 3.0 + 1.2*0.693 + 0.001 = 3.833
+    // pop  ≈ 0.0 + 0.0 + 0.003 = 0.003
+    assert jazz_score > 3.0
+    assert pop_score < 0.01
+}
+
+test "GenreRanker decay reduces older plays exponentially" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    // Play jazz, then rock, then pop. Most recent is pop.
+    ranker.record_play("jazz")
+    ranker.record_play("rock")
+    ranker.record_play("pop")
+    // Recent list (oldest first): [jazz, rock, pop]
+    // For jazz: recent = ((0*0.82 + 1)*0.82 + 0)*0.82 + 0 = 0.82^2 = 0.6724
+    // For rock: recent = (0*0.82 + 0)*0.82 + 1)*0.82 + 0 = 0.82
+    // For pop:  recent = ((0*0.82+0)*0.82+0)*0.82+1 = 1.0
+    let pop_score = ranker.score_of("pop")
+    let rock_score = ranker.score_of("rock")
+    let jazz_score = ranker.score_of("jazz")
+    assert pop_score > rock_score && rock_score > jazz_score
+    // Verify decay math: pop recent=1.0, rock recent=0.82, jazz recent=0.6724.
+    // pop: 3.0*1.0 + 1.2*ln(2) + 0.003 = 3.0 + 0.8318 + 0.003 ≈ 3.835
+    // rock: 3.0*0.82 + 1.2*ln(2) + 0.002 = 2.46 + 0.8318 + 0.002 ≈ 3.294
+    // jazz: 3.0*0.6724 + 1.2*ln(2) + 0.001 = 2.017 + 0.8318 + 0.001 ≈ 2.850
+    assert pop_score > 3.8 && pop_score < 3.9
+    assert rock_score > 3.2 && rock_score < 3.4
+    assert jazz_score > 2.8 && jazz_score < 2.9
+}
+
+test "GenreRanker habit score uses ln(1 + plays)" {
+    let ranker = GenreRanker.new(["pop", "rock"])
+    // Play rock 3 times.
+    ranker.record_play("rock")
+    ranker.record_play("rock")
+    ranker.record_play("rock")
+    let rock_score = ranker.score_of("rock")
+    let pop_score = ranker.score_of("pop")
+    // rock habit = ln(1+3) = ln(4) ≈ 1.386, weighted 1.2 → ≈ 1.664
+    // rock recent: [rock, rock, rock] → ((1*0.82+1)*0.82+1) = 1.82*0.82+1 = 2.4924
+    // rock recent weighted: 3.0 * 2.4924 ≈ 7.477
+    assert rock_score > pop_score
+    assert rock_score > 7.0
+}
+
+test "GenreRanker favorites boost score proportionally" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    ranker.sync_favorites(["jazz", "jazz", "pop"])
+    // total_liked = 3, jazz liked = 2, pop liked = 1, rock liked = 0.
+    let jazz_score = ranker.score_of("jazz")
+    let pop_score = ranker.score_of("pop")
+    let rock_score = ranker.score_of("rock")
+    // jazz favorite = 2/3 ≈ 0.667, weighted 1.5 → 1.0
+    // pop favorite = 1/3 ≈ 0.333, weighted 1.5 → 0.5
+    // rock favorite = 0/3 = 0
+    // Tie-break: pop=0.003, rock=0.002, jazz=0.001
+    // jazz ≈ 0 + 0 + 1.0 + 0.001 = 1.001
+    // pop ≈ 0 + 0 + 0.5 + 0.003 = 0.503
+    // rock ≈ 0 + 0 + 0 + 0.002 = 0.002
+    assert jazz_score > pop_score && pop_score > rock_score
+    assert jazz_score > 0.9 && jazz_score < 1.1
+    assert pop_score > 0.4 && pop_score < 0.6
+    assert rock_score < 0.01
+}
+
+test "GenreRanker sync_favorites ignores unknown IDs" {
+    let ranker = GenreRanker.new(["pop", "rock"])
+    ranker.sync_favorites(["pop", "unknown", "rock", "also_unknown"])
+    // Only pop and rock are counted. total_liked = 2.
+    let pop_score = ranker.score_of("pop")
+    let rock_score = ranker.score_of("rock")
+    // pop favorite = 1/2 = 0.5, weighted 1.5 → 0.75 + tie-break 0.002
+    // rock favorite = 1/2 = 0.5, weighted 1.5 → 0.75 + tie-break 0.001
+    assert pop_score > 0.7 && rock_score > 0.7
+    // pop has a slightly higher tie-break (earlier position).
+    assert pop_score > rock_score
+}
+
+test "GenreRanker rank_genres reorders when score exceeds hysteresis margin" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    // Give jazz a massive score boost via recent plays.
+    for _ in 0..10 {
+        ranker.record_play("jazz")
+    }
+    let ranked = ranker.rank_genres()
+    // Jazz should bubble to the top: its score far exceeds pop's by > 0.35.
+    assert ranked[0] == "jazz"
+}
+
+test "GenreRanker hysteresis prevents reordering on small score differences" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz"])
+    // Give rock just one play. Its score boost is ~3.0 + 0.83 = ~3.83 vs
+    // pop's ~0.003. The difference is ~3.8, well above the 0.35 margin.
+    // So rock SHOULD move up. Let me verify.
+    ranker.record_play("rock")
+    let ranked = ranker.rank_genres()
+    assert ranked[0] == "rock"
+    // Now a case where the difference is BELOW the margin:
+    // Two genres with nearly equal scores should keep default order.
+    let ranker2 = GenreRanker.new(["pop", "rock"])
+    // No plays, no favorites. Scores differ only by tie-break:
+    // pop: 0.001 * 2 = 0.002, rock: 0.001 * 1 = 0.001. Diff = 0.001 < 0.35.
+    let ranked2 = ranker2.rank_genres()
+    assert ranked2[0] == "pop" && ranked2[1] == "rock"
+}
+
+test "GenreRanker ties keep the default order" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz", "classical"])
+    // No plays, no favorites. All scores are just tie-breaks.
+    // pop: 0.004, rock: 0.003, jazz: 0.002, classical: 0.001
+    // Differences are 0.001, well below the 0.35 hysteresis margin.
+    let ranked = ranker.rank_genres()
+    assert ranked[0] == "pop" && ranked[1] == "rock" && ranked[2] == "jazz" && ranked[3] == "classical"
+}
+
+test "GenreRanker recent window caps at 30 entries" {
+    let ranker = GenreRanker.new(["pop", "rock"])
+    // Record 35 plays alternating pop and rock.
+    for i in 0..35 {
+        if i % 2 == 0 {
+            ranker.record_play("pop")
+        } else {
+            ranker.record_play("rock")
+        }
+    }
+    // The window holds the last 30 plays. Both genres have recent history.
+    let pop_score = ranker.score_of("pop")
+    let rock_score = ranker.score_of("rock")
+    // Both should have significant scores from recent plays.
+    assert pop_score > 1.0 && rock_score > 1.0
+    // Pop was played last (i=34 is even → pop), so pop has the edge.
+    assert pop_score > rock_score
+}
+
+test "GenreRanker empty default order produces empty ranking" {
+    let ranker = GenreRanker.new([])
+    let ranked = ranker.rank_genres()
+    assert ranked.is_empty()
+}
+
+test "GenreRanker single genre always ranks first" {
+    let ranker = GenreRanker.new(["pop"])
+    ranker.record_play("pop")
+    let ranked = ranker.rank_genres()
+    assert ranked.len() == 1 && ranked[0] == "pop"
+}
+
+test "GenreRanker combined signals: recent + habit + favorite" {
+    let ranker = GenreRanker.new(["pop", "rock", "jazz", "classical"])
+    // Jazz: 2 recent plays + 3 total plays + 2 favorites.
+    ranker.record_play("jazz")
+    ranker.record_play("pop")
+    ranker.record_play("jazz")
+    ranker.sync_favorites(["jazz", "jazz", "rock"])
+    let ranked = ranker.rank_genres()
+    // Jazz has the strongest combined signal and should rank first.
+    assert ranked[0] == "jazz"
+    // Classical has no signals, only tie-break. Should be last.
+    assert ranked[3] == "classical"
+}

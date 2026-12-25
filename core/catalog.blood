@@ -1,0 +1,220 @@
+namespace vehicoule
+
+@derive(Copy, Eq, Hash)
+pub struct Provider { pub id: u64 }
+
+// Keys are device-local. The host resolves them to revocable access handles.
+@derive(Copy, Eq, Hash)
+pub enum Source {
+    Stream { provider: Provider, entry: u64 }
+    File { id: u64 }
+    Download { id: u64 }
+}
+
+@derive(Copy)
+pub struct SourceConflict { pub existing: Item }
+
+/// A file or download was passed where only a stream can be reassigned.
+@derive(Copy, Eq)
+pub struct NotStream {}
+
+/// The current owner differs from the expected one. `existing` names the
+/// actual owner, or `.None` when the source is not linked.
+@derive(Copy, Eq)
+pub struct ReassignConflict { pub existing: Option<Item> }
+
+@derive(Copy, Eq)
+pub struct ReceiptExhausted {}
+
+/// The receipt was already undone, or the source was relinked, unlinked or
+/// reassigned again since the receipt was issued.
+@derive(Copy, Eq)
+pub struct StaleReceipt {}
+
+/// Opaque receipt for one explicit stream reassignment. Callers hold it and
+/// pass it back to Catalog.undo; its fields stay private.
+@derive(Copy, Eq)
+pub struct Reassignment {
+    priv source: Source
+    priv from: Item
+    priv index: u64
+    priv generation: u64
+}
+
+pub struct Catalog {
+    priv owners: Map<Source, Item>
+    priv sources: Map<Item, Vec<Source>>
+    priv enabled: Set<Provider>
+    priv access: Map<Provider, ProviderAccess> = Map.new()
+    priv require_declaration: bool = false
+    priv last_receipt: u64 = 0
+    priv receipts: Map<Source, Reassignment>
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog { owners: Map.new(), sources: Map.new(), enabled: Set.new(), receipts: Map.new() }
+}
+
+/// Provider hosts require explicit access for every stream. Catalog.new()
+/// remains available for trusted, pre-authorized deterministic fixtures.
+pub fn Catalog.for_host() -> Catalog {
+    let c = Catalog.new()
+    c.require_declaration = true
+    move c
+}
+
+/// The caller must establish equivalence before linking a source.
+pub fn Catalog.link(mut c: Catalog, item: Item, source: Source) fails { SourceConflict } {
+    if c.owners.lookup(source) is .Some(existing) {
+        if existing != item { fail SourceConflict { existing } }
+        return
+    }
+    c.owners.insert(source, item)
+    c.sources.push_entry(item, source)
+}
+
+pub fn Catalog.owner(c: Catalog, source: Source) -> Option<Item> { c.owners.lookup(source) }
+
+pub fn Catalog.unlink(mut c: Catalog, source: Source) {
+    let .Some(item) = c.owners.remove(source) else { return }
+    let _ = c.receipts.remove(source)
+    let .Some(sources) = c.sources.remove(item) else { return }
+    sources.retain { s => s != source }
+    if !sources.is_empty() { c.sources.insert(item, move sources) }
+}
+
+/// Enablement never expands an existing declaration. The frozen fixtures
+/// use set_enabled alone for pre-authorized local test streams.
+pub fn Catalog.set_enabled(mut c: Catalog, provider: Provider, enabled: bool) {
+    if enabled { let _ = c.enabled.insert(provider) }
+    else { let _ = c.enabled.remove(provider) }
+}
+
+/// Move a stream to a new owner after an explicit correction. The current
+/// owner must match `expected`; a mismatch fails with ReassignConflict naming
+/// the actual owner. Other sources keep their order and the stream is appended
+/// to the new owner's fallbacks. Reassigning to the current owner changes no
+/// order but still issues a receipt. Files and downloads are refused.
+pub fn Catalog.reassign(mut c: Catalog, source: Source, expected: Item, target: Item) -> Reassignment fails { NotStream, ReassignConflict, ReceiptExhausted } {
+    match source {
+        .Stream { .. } => {}
+        _ => fail NotStream {}
+    }
+    let current = c.owners.lookup(source)
+    if current != .Some(expected) { fail ReassignConflict { existing: current } }
+    let .Some(list) = c.sources.get_view(expected) else { fail ReassignConflict { existing: current } }
+    let .Some(index) = source_index(list.view_of(), source) else { fail ReassignConflict { existing: current } }
+    if c.last_receipt == std.u64.MAX { fail ReceiptExhausted {} }
+    if expected != target {
+        let .Some(from_list) = c.sources.remove(expected) else { fail ReassignConflict { existing: current } }
+        from_list.retain { s => s != source }
+        if !from_list.is_empty() { c.sources.insert(expected, move from_list) }
+        c.sources.push_entry(target, source)
+        c.owners.insert(source, target)
+    }
+    c.last_receipt += 1
+    let generation = c.last_receipt
+    let receipt = Reassignment { source, from: expected, index, generation }
+    c.receipts.insert(source, receipt)
+    receipt
+}
+
+/// The position of a source in a fallback list, recorded in receipts.
+priv fn source_index(sources: [Source], source: Source) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i] == source { return .Some(i) }
+    }
+    .None
+}
+
+/// Undo one reassignment. The receipt is single-use and bound to the source's
+/// history: any later change to that source (relink, unlink, reassignment or
+/// undo) makes it stale. The stream returns to its original fallback position,
+/// or the nearest valid one when the owner's list shrank; other sources keep
+/// their order.
+pub fn Catalog.undo(mut c: Catalog, receipt: Reassignment) fails { StaleReceipt } {
+    if c.receipts.lookup(receipt.source) != .Some(receipt) { fail StaleReceipt {} }
+    let .Some(owner) = c.owners.lookup(receipt.source) else { fail StaleReceipt {} }
+    if owner == receipt.from {
+        let _ = c.receipts.remove(receipt.source)
+        return
+    }
+    let .Some(owner_list) = c.sources.remove(owner) else { fail StaleReceipt {} }
+    owner_list.retain { s => s != receipt.source }
+    if !owner_list.is_empty() { c.sources.insert(owner, move owner_list) }
+    let from_list: Vec<Source> = c.sources.remove(receipt.from) ?? []
+    let restored: Vec<Source> = Vec.with_capacity(from_list.len() + 1)
+    let at = std.num.min(receipt.index, from_list.len())
+    for i in 0..at { restored.push(from_list[i]) }
+    restored.push(receipt.source)
+    for i in at..from_list.len() { restored.push(from_list[i]) }
+    c.sources.insert(receipt.from, move restored)
+    c.owners.insert(receipt.source, receipt.from)
+    let _ = c.receipts.remove(receipt.source)
+}
+
+/// Prefer an explicit download. Otherwise preserve link order among usable sources.
+pub fn Catalog.resolve(c: Catalog, item: Item) -> Option<Source> {
+    c.resolve_excluding(item, [])
+}
+
+/// Exclusions belong to one playback attempt. Never revoke a link on transient failure.
+pub fn Catalog.resolve_excluding(c: Catalog, item: Item, excluded: [Source]) -> Option<Source> {
+    let .Some(sources) = c.sources.get_view(item) else { return .None }
+    let first: Option<Source> = .None
+    for source in sources.view_of() {
+        let skip = for candidate in excluded { if candidate == source { break true } } else { false }
+        if skip { continue }
+        match source {
+            .Download(_) => return .Some(source)
+            .Stream { provider, entry: _ } if !c.can_resolve(provider, item) => continue
+            .Stream { .. } | .File(_) => {
+                if first.is_none() { first = .Some(source) }
+            }
+        }
+    }
+    first
+}
+
+/// Effective permissions after host verification. Missing capabilities deny access.
+@derive(Copy, Eq)
+pub struct ProviderAccess {
+    pub music: bool = false
+    pub video: bool = false
+    pub books: bool = false
+    pub lyrics: bool = false
+}
+
+pub fn Catalog.configure(mut c: Catalog, provider: Provider, access: ProviderAccess, enabled: bool) {
+    c.access.insert(provider, access)
+    c.set_enabled(provider, enabled)
+}
+
+priv fn ProviderAccess.supports(access: ProviderAccess, item: Item) -> bool {
+    match item {
+        .Track(_) | .Album(_) => access.music
+        .Video(_) => access.video
+        .Book(_) => access.books
+    }
+}
+
+pub fn Catalog.can_resolve(c: Catalog, provider: Provider, item: Item) -> bool {
+    if !c.enabled.contains(provider) { return false }
+    let .Some(access) = c.access.lookup(provider) else { return !c.require_declaration }
+    access.supports(item)
+}
+
+pub fn Catalog.can_fetch_lyrics(c: Catalog, provider: Provider) -> bool {
+    let .Some(access) = c.access.lookup(provider) else { return false }
+    c.enabled.contains(provider) && access.lyrics
+}
+
+@derive(Copy)
+pub struct UnsupportedStream {}
+
+/// Admit provider output only after checking declared resolution permissions.
+/// Existing links survive disablement and are filtered again at resolution.
+pub fn Catalog.link_stream(mut c: Catalog, item: Item, provider: Provider, entry: u64) fails { UnsupportedStream, SourceConflict } {
+    if !c.access.contains(provider) || !c.can_resolve(provider, item) { fail UnsupportedStream {} }
+    c.link(item, .Stream { provider, entry })?
+}

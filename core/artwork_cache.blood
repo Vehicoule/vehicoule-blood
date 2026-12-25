@@ -1,0 +1,380 @@
+namespace vehicoule
+
+/// Default maximum total cached artwork bytes (5 MiB, matching the Rust reference).
+pub const DEFAULT_MAX_ARTWORK_BYTES: u64 = 5242880
+
+/// Default maximum number of cached entries (matching the Flutter reference).
+pub const DEFAULT_MAX_ARTWORK_ENTRIES: u64 = 96
+
+/// Maximum accepted embedded artwork payload (4 MiB, matching the Rust reference).
+pub const MAX_EMBEDDED_ART_BYTES: u64 = 4194304
+
+/// URL prefix marking artwork bytes embedded in a local audio file.
+pub const EMBEDDED_ART_URL_PREFIX: str = "embedded:"
+
+/// Opaque key prefix for plugin-scoped remote artwork.
+pub const MEDIA_REMOTE_PREFIX: str = "media:remote:"
+
+/// Hex-encoded SHA-256 length (64 lowercase hex characters).
+pub const ARTWORK_KEY_HEX_LEN: u64 = 64
+
+/// Supported artwork MIME types. Only these are accepted by the cache.
+@derive(Copy, Eq)
+pub enum ArtworkMime {
+    Jpeg
+    Png
+    Webp
+}
+
+/// Reason an artwork insert was rejected.
+@derive(Copy, Eq)
+pub enum ArtworkInsertError {
+    EmptyKey
+    InvalidKey
+    UnsupportedMime
+    Oversized
+    InvalidSha256
+}
+
+/// Opaque validated artwork cache key. Construction enforces the
+/// `media:remote:<hex>` / `embedded:<hex>` / bare `<hex>` forms with lowercase
+/// hex only, so a key can never contain path separators or traversal segments.
+@derive(Eq, Hash)
+pub struct ArtworkKey {
+    priv value: str
+}
+
+/// Public view of one cached artwork entry, returned by `get` and `remove`.
+@derive(Eq)
+pub struct ArtworkCacheEntry {
+    pub key: str
+    pub byte_size: u64
+    pub mime: ArtworkMime
+    pub sha256_hex: str
+    pub pinned: bool
+    pub last_used_ms: u64
+}
+
+/// Raised when persisted cache data fails strict validation.
+@derive(Copy)
+pub struct InvalidArtworkCache {}
+
+/// Internal cache entry stored in the LRU map.
+priv struct CacheEntryInternal {
+    priv byte_size: u64
+    priv mime: ArtworkMime
+    priv sha256_hex: str
+    priv pinned: bool
+    priv last_used_ms: u64
+}
+
+/// Bounded byte-and-entry LRU artwork cache. Pure state: no I/O, no clock.
+/// The host supplies `now_ms` as a logical clock; the map's insertion order
+/// (oldest first) is the LRU order. Eviction always picks the oldest unpinned
+/// entry; pinned entries are never evicted even when over budget.
+pub struct ArtworkCache {
+    priv max_bytes: u64
+    priv max_entries: u64
+    priv entries: Map<str, CacheEntryInternal>
+    priv total_bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArtworkCacheEntryData {
+    key: str
+    byte_size: u64
+    mime: str
+    sha256_hex: str
+    pinned: bool
+    last_used_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArtworkCacheData {
+    version: u64
+    max_bytes: u64
+    max_entries: u64
+    entries: Vec<ArtworkCacheEntryData>
+}
+
+/// Whether every character in `s` is a lowercase hex digit (0-9, a-f).
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        if !is_digit && !is_lower { return false }
+    }
+    true
+}
+
+/// Validate an artwork cache key. Accepts `media:remote:<64 hex>`,
+/// `embedded:<64 hex>`, or a bare `<64 hex>` content hash. Rejects empty keys,
+/// wrong lengths, non-lowercase-hex characters, and path traversal sequences.
+pub fn ArtworkKey.validate(key: str) -> Option<ArtworkKey> {
+    if key.is_empty() { return .None }
+    if key.contains("/") || key.contains("\\") || key.contains("..") { return .None }
+    let hex_start: u64 = 0
+    if key.starts_with(MEDIA_REMOTE_PREFIX) {
+        hex_start = MEDIA_REMOTE_PREFIX.len()
+    } else if key.starts_with(EMBEDDED_ART_URL_PREFIX) {
+        hex_start = EMBEDDED_ART_URL_PREFIX.len()
+    }
+    if key.len() - hex_start != ARTWORK_KEY_HEX_LEN { return .None }
+    for i in hex_start..key.len() {
+        let b = key.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        if !is_digit && !is_lower { return .None }
+    }
+    .Some(ArtworkKey { value: key.clone() })
+}
+
+/// The underlying string value of a validated key.
+pub fn ArtworkKey.value(k: ArtworkKey) -> str { k.value.clone() }
+
+/// Parse a MIME type string into a supported `ArtworkMime`.
+pub fn ArtworkMime.parse(s: str) -> Option<ArtworkMime> {
+    match s {
+        "image/jpeg" => .Some(.Jpeg)
+        "image/png" => .Some(.Png)
+        "image/webp" => .Some(.Webp)
+        _ => .None
+    }
+}
+
+/// The canonical MIME type string for an `ArtworkMime`.
+pub fn ArtworkMime.to_str(m: ArtworkMime) -> str {
+    match m {
+        .Jpeg => "image/jpeg"
+        .Png => "image/png"
+        .Webp => "image/webp"
+    }
+}
+
+/// Sniff the artwork MIME type from magic bytes. Detects JPEG (`FF D8 FF`),
+/// PNG (`89 50 4E 47 0D 0A 1A 0A`), and WebP (`RIFF`....`WEBP`). Returns None
+/// for unrecognized or too-short input.
+pub fn sniff_artwork_mime(bytes: [u8]) -> Option<ArtworkMime> {
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return .Some(.Jpeg)
+    }
+    if n >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A {
+        return .Some(.Png)
+    }
+    if n >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+        && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+        return .Some(.Webp)
+    }
+    .None
+}
+
+/// Create a cache with the default limits (5 MiB, 96 entries).
+pub fn ArtworkCache.new() -> ArtworkCache {
+    ArtworkCache.with_limits(DEFAULT_MAX_ARTWORK_BYTES, DEFAULT_MAX_ARTWORK_ENTRIES)
+}
+
+/// Create a cache with custom limits. Zero values are clamped to 1 so the
+/// cache always accepts at least one entry.
+pub fn ArtworkCache.with_limits(max_bytes: u64, max_entries: u64) -> ArtworkCache {
+    let mb = if max_bytes == 0 { 1 } else { max_bytes }
+    let me = if max_entries == 0 { 1 } else { max_entries }
+    ArtworkCache {
+        max_bytes: mb,
+        max_entries: me,
+        entries: Map.new(),
+        total_bytes: 0
+    }
+}
+
+pub fn ArtworkCache.max_bytes(c: ArtworkCache) -> u64 { c.max_bytes }
+
+pub fn ArtworkCache.max_entries(c: ArtworkCache) -> u64 { c.max_entries }
+
+pub fn ArtworkCache.total_bytes(c: ArtworkCache) -> u64 { c.total_bytes }
+
+pub fn ArtworkCache.len(c: ArtworkCache) -> u64 { c.entries.len() }
+
+pub fn ArtworkCache.is_empty(c: ArtworkCache) -> bool { c.entries.len() == 0 }
+
+pub fn ArtworkCache.contains(c: ArtworkCache, key: str) -> bool { c.entries.contains(key) }
+
+/// Evict oldest unpinned entries until within both budgets. When `protect_key`
+/// is Some, that key is skipped (used to protect a just-inserted entry).
+/// Returns the evicted keys in eviction order (oldest first) so a thin Fs
+/// layer can delete the exact disk files.
+priv fn ArtworkCache.evict_locked(mut c: ArtworkCache, protect_key: Option<str>) -> Vec<str> {
+    let evicted: Vec<str> = []
+    while c.total_bytes > c.max_bytes || c.entries.len() > c.max_entries {
+        let victim: Option<str> = .None
+        for k in c.entries.keys_view() {
+            if protect_key is .Some(pk) && k == pk { continue }
+            let .Some(entry) = c.entries.get_view(k) else { continue }
+            if !entry.pinned {
+                victim = .Some(k.clone())
+                break
+            }
+        }
+        let .Some(victim_key) = move victim else { break }
+        let .Some(removed) = c.entries.shift_remove(victim_key) else { break }
+        c.total_bytes = std.u64.saturating_sub(c.total_bytes, removed.byte_size)
+        evicted.push(victim_key)
+    }
+    move evicted
+}
+
+/// Insert or update an artwork entry. Validates the key (non-empty, no path
+/// traversal, correct hex form), the MIME type (must be a supported
+/// `image/*`), the SHA-256 hex (64 lowercase hex chars), and the byte size
+/// (must not exceed `max_bytes`). An existing key is updated in place and
+/// promoted to MRU. After insertion, evicts oldest unpinned entries until
+/// within `max_bytes` and `max_entries`, protecting the just-inserted key.
+/// Returns the evicted keys so the caller can delete the corresponding files.
+pub fn ArtworkCache.insert(mut c: ArtworkCache, key: str, byte_size: u64, mime: str, sha256_hex: str, now_ms: u64, pinned: bool) -> Vec<str> fails { ArtworkInsertError } {
+    if key.is_empty() { fail ArtworkInsertError.EmptyKey }
+    if ArtworkKey.validate(key) is .None { fail ArtworkInsertError.InvalidKey }
+    let .Some(parsed_mime) = ArtworkMime.parse(mime) else { fail ArtworkInsertError.UnsupportedMime }
+    if byte_size > c.max_bytes { fail ArtworkInsertError.Oversized }
+    if sha256_hex.len() != ARTWORK_KEY_HEX_LEN || !is_lower_hex(sha256_hex) {
+        fail ArtworkInsertError.InvalidSha256
+    }
+    if c.entries.contains(key) {
+        let .Some(old) = c.entries.shift_remove(key) else { fail ArtworkInsertError.InvalidKey }
+        c.total_bytes = std.u64.saturating_sub(c.total_bytes, old.byte_size)
+    }
+    c.entries.insert(key.clone(), CacheEntryInternal {
+        byte_size,
+        mime: parsed_mime,
+        sha256_hex: sha256_hex.clone(),
+        pinned,
+        last_used_ms: now_ms
+    })
+    c.total_bytes = std.u64.saturating_add(c.total_bytes, byte_size)
+    c.evict_locked(.Some(key.clone()))
+}
+
+/// Look up an entry by key, promoting it to MRU and updating its
+/// `last_used_ms`. Returns None on cache miss.
+pub fn ArtworkCache.get(mut c: ArtworkCache, key: str, now_ms: u64) -> Option<ArtworkCacheEntry> {
+    let .Some(old) = c.entries.shift_remove(key) else { return .None }
+    let sha_clone = old.sha256_hex.clone()
+    let result = ArtworkCacheEntry {
+        key: key.clone(),
+        byte_size: old.byte_size,
+        mime: old.mime,
+        sha256_hex: sha_clone,
+        pinned: old.pinned,
+        last_used_ms: now_ms
+    }
+    c.entries.insert(key.clone(), CacheEntryInternal {
+        byte_size: old.byte_size,
+        mime: old.mime,
+        sha256_hex: old.sha256_hex,
+        pinned: old.pinned,
+        last_used_ms: now_ms
+    })
+    .Some(result)
+}
+
+/// Pin an entry so it is never evicted. The LRU position is preserved.
+/// Returns false when the key is absent.
+pub fn ArtworkCache.pin(mut c: ArtworkCache, key: str) -> bool {
+    let .Some(i) = c.entries.index_of_opt(key) else { return false }
+    c.entries.with_value_mut(i) { e => e.pinned = true }
+    true
+}
+
+/// Unpin an entry, making it eligible for eviction again. The LRU position is
+/// preserved. Returns false when the key is absent.
+pub fn ArtworkCache.unpin(mut c: ArtworkCache, key: str) -> bool {
+    let .Some(i) = c.entries.index_of_opt(key) else { return false }
+    c.entries.with_value_mut(i) { e => e.pinned = false }
+    true
+}
+
+/// Remove an entry by key. Returns true when the entry existed.
+pub fn ArtworkCache.remove(mut c: ArtworkCache, key: str) -> bool {
+    let .Some(removed) = c.entries.shift_remove(key) else { return false }
+    c.total_bytes = std.u64.saturating_sub(c.total_bytes, removed.byte_size)
+    true
+}
+
+/// Remove every unpinned entry. Returns the removed keys so the caller can
+/// delete the corresponding files. Pinned entries are preserved.
+pub fn ArtworkCache.clear_unpinned(mut c: ArtworkCache) -> Vec<str> {
+    let to_remove: Vec<str> = []
+    for k in c.entries.keys_view() {
+        let .Some(entry) = c.entries.get_view(k) else { continue }
+        if !entry.pinned { to_remove.push(k.clone()) }
+    }
+    let removed_keys: Vec<str> = []
+    for k in to_remove.view_of() {
+        let .Some(removed) = c.entries.shift_remove(k) else { continue }
+        c.total_bytes = std.u64.saturating_sub(c.total_bytes, removed.byte_size)
+        removed_keys.push(k.clone())
+    }
+    move removed_keys
+}
+
+/// Evict oldest unpinned entries until within both budgets. Returns the
+/// evicted keys. Useful after decoding persisted state or changing limits.
+pub fn ArtworkCache.prune(mut c: ArtworkCache) -> Vec<str> {
+    c.evict_locked(.None)
+}
+
+/// Serialize the cache as strict JSON v1. Entries are written in LRU order
+/// (oldest first) so decode reconstructs the same eviction order.
+pub fn ArtworkCache.encode(c: ArtworkCache) -> str {
+    let entries: Vec<ArtworkCacheEntryData> = []
+    for k in c.entries.keys_view() {
+        let .Some(e) = c.entries.get_view(k) else { continue }
+        entries.push(ArtworkCacheEntryData {
+            key: k.clone(),
+            byte_size: e.byte_size,
+            mime: e.mime.to_str(),
+            sha256_hex: e.sha256_hex.clone(),
+            pinned: e.pinned,
+            last_used_ms: e.last_used_ms
+        })
+    }
+    std.json.encode(ArtworkCacheData {
+        version: 1,
+        max_bytes: c.max_bytes,
+        max_entries: c.max_entries,
+        entries: move entries
+    })
+}
+
+/// Restore a cache from strict JSON v1 data. Rejects malformed JSON, unknown
+/// or missing fields, unsupported versions, invalid limits, invalid keys,
+/// unsupported MIME types, malformed SHA-256 hex, and duplicate keys.
+/// Budget constraints are not enforced on decode; call `prune` afterward if
+/// the persisted state may be over budget.
+pub fn ArtworkCache.decode(data: str) -> ArtworkCache fails { InvalidArtworkCache } {
+    let saved: ArtworkCacheData = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidArtworkCache {} }
+    if saved.version != 1 { fail InvalidArtworkCache {} }
+    if saved.max_bytes == 0 || saved.max_entries == 0 { fail InvalidArtworkCache {} }
+    let cache = ArtworkCache.with_limits(saved.max_bytes, saved.max_entries)
+    let seen: Set<str> = Set.new()
+    for e in saved.entries.view_of() {
+        if ArtworkKey.validate(e.key) is .None { fail InvalidArtworkCache {} }
+        if ArtworkMime.parse(e.mime) is .None { fail InvalidArtworkCache {} }
+        if e.sha256_hex.len() != ARTWORK_KEY_HEX_LEN || !is_lower_hex(e.sha256_hex) {
+            fail InvalidArtworkCache {} }
+        if !seen.insert(e.key.clone()) { fail InvalidArtworkCache {} }
+        let .Some(parsed_mime) = ArtworkMime.parse(e.mime) else { fail InvalidArtworkCache {} }
+        cache.entries.insert(e.key.clone(), CacheEntryInternal {
+            byte_size: e.byte_size,
+            mime: parsed_mime,
+            sha256_hex: e.sha256_hex.clone(),
+            pinned: e.pinned,
+            last_used_ms: e.last_used_ms
+        })
+        cache.total_bytes = std.u64.saturating_add(cache.total_bytes, e.byte_size)
+    }
+    move cache
+}

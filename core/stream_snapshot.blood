@@ -1,0 +1,63 @@
+namespace vehicoule
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotStreamSource {
+    provider: u64
+    entry: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotStreamItem {
+    item: SnapshotItem
+    sources: Vec<SnapshotStreamSource>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StreamSnapshot {
+    version: u64
+    items: Vec<SnapshotStreamItem>
+}
+
+pub struct InvalidStreamSnapshot {}
+
+/// Serialize only portable stream links in per-item source order. Files,
+/// downloads, provider access and correction receipts remain host-local.
+pub fn Catalog.encode_streams(c: Catalog) -> str {
+    let items: Vec<SnapshotStreamItem> = []
+    for item in c.sources.keys_view() {
+        let .Some(sources) = c.sources.get_view(item) else { continue }
+        let streams: Vec<SnapshotStreamSource> = []
+        for source in sources.view_of() {
+            match source {
+                .Stream { provider, entry } => streams.push(SnapshotStreamSource { provider: provider.id, entry }),
+                _ => {}
+            }
+        }
+        if !streams.is_empty() {
+            items.push(SnapshotStreamItem { item: encode_item(item), sources: move streams })
+        }
+    }
+    std.json.encode(StreamSnapshot { version: 1, items: move items })
+}
+
+/// Restore stream links in their saved order. The host catalog starts disabled
+/// and without access declarations, grants or receipts from the snapshot.
+pub fn Catalog.decode_streams(data: str) -> Catalog fails { InvalidStreamSnapshot } {
+    let snap: StreamSnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidStreamSnapshot {} }
+    if snap.version != 1 { fail InvalidStreamSnapshot {} }
+    let c = Catalog.for_host()
+    let seen_items: Set<Item> = Set.new()
+    for row in snap.items {
+        let .Some(item) = decode_item(row.item) else { fail InvalidStreamSnapshot {} }
+        if row.sources.is_empty() || !seen_items.insert(item) { fail InvalidStreamSnapshot {} }
+        for saved in row.sources {
+            let source: Source = .Stream { provider: Provider { id: saved.provider }, entry: saved.entry }
+            if c.owner(source).is_some() { fail InvalidStreamSnapshot {} }
+            c.link(item, source) catch { SourceConflict { .. } => fail InvalidStreamSnapshot {} }
+        }
+    }
+    move c
+}

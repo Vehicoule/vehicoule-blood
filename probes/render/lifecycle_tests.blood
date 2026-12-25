@@ -1,0 +1,54 @@
+namespace rendercheck
+
+// Check the state itself so matching mistakes in open and save cannot cancel out.
+priv fn restored_flags(handle: u64, flags: u8) -> bool {
+    std.hot.try_with_box<Activity, bool>(handle) { state =>
+        let light = (flags & 1) != 0
+        state.sample.light == light && state.sample.french == ((flags & 2) == 0)
+            && state.sample.large == ((flags & 4) != 0) && state.sample.second_cue == light
+            && state.motion.index == (if light { 8 } else { 0 })
+    } ?? false
+}
+
+test "android recreates every theme, language and scale combination at rest" {
+    for flags in 0..8 {
+        let f = flags.to_u8()
+        let handle = open_activity([f])
+        assert handle != 0 && restored_flags(handle, f)
+        let query: Vec<u8> = []
+        assert save_activity(handle, mut query.view_of_mut()) == 1
+        let out = [255u8]
+        assert save_activity(handle, mut out) == 1 && out[0] == f
+        assert close_activity(handle)
+        let restored = open_activity(out)
+        assert restored_flags(restored, f)
+        let wide = [255u8, 170u8]
+        assert save_activity(restored, mut wide) == 1 && wide[0] == f && wide[1] == 170
+        assert close_activity(restored)
+    }
+}
+
+test "android ignores malformed snapshots and discards unknown flags" {
+    let inputs: Vec<Vec<u8>> = [[], [3u8, 4u8], [255u8], [8u8]]
+    for i in 0..inputs.len() {
+        let expected = if i == 2 { 7u8 } else { 0u8 }
+        let handle = open_activity(inputs[i].view_of())
+        assert restored_flags(handle, expected)
+        let out = [255u8]
+        assert save_activity(handle, mut out) == 1 && out[0] == expected
+        assert close_activity(handle)
+    }
+}
+
+test "android rejects null and stale handles even after reopening" {
+    let out = [170u8]
+    assert save_activity(0, mut out) == 0 && !close_activity(0)
+    let old = open_activity([1u8])
+    assert close_activity(old)
+    assert save_activity(old, mut out) == 0 && !close_activity(old)
+    let fresh = open_activity([2u8])
+    assert save_activity(old, mut out) == 0 && !close_activity(old)
+    assert out[0] == 170
+    assert save_activity(fresh, mut out) == 1 && out[0] == 2
+    assert close_activity(fresh)
+}

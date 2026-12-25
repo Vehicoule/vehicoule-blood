@@ -1,0 +1,172 @@
+namespace app
+
+priv fn book_nav_books() -> vehicoule.Books {
+    let books = vehicoule.Books.new()
+    let work = vehicoule.BookWork { id: 1 }
+    books.put_edition(vehicoule.Edition { id: 10 }, vehicoule.EditionInfo { work, title: "Book" })
+    books.put_edition(vehicoule.Edition { id: 11 }, vehicoule.EditionInfo { work, title: "Livre", language: .Some("fr") })
+    books
+}
+
+test "chapter navigation follows supplier order and stops at boundaries" {
+    let books = book_nav_books()
+    let edition = vehicoule.Edition { id: 10 }
+    assert books.set_chapters(edition, [
+        vehicoule.Chapter { section: 20, title: "Second", byte_len: 20 },
+        vehicoule.Chapter { section: 10, title: "First", byte_len: 10 },
+        vehicoule.Chapter { section: 30, title: "Empty", byte_len: 0 },
+    ])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let first = vehicoule.Passage { section: 20, offset: 7 }
+    let second = vehicoule.Passage { section: 10, offset: 0 }
+    let third = vehicoule.Passage { section: 30, offset: 0 }
+    assert app.mark_passage(edition, first) == .PassageChanged(edition)
+
+    assert app.next_chapter(books, edition, first) == .PassageChanged(edition)
+    assert app.passage(edition) == .Some(second)
+    assert app.next_chapter(books, edition, second) == .PassageChanged(edition)
+    assert app.passage(edition) == .Some(third)
+    assert app.next_chapter(books, edition, third) == .None
+    assert app.passage(edition) == .Some(third)
+
+    assert app.previous_chapter(books, edition, third) == .PassageChanged(edition)
+    assert app.passage(edition) == .Some(second)
+    assert app.previous_chapter(books, edition, second) == .PassageChanged(edition)
+    assert app.passage(edition) == .Some(vehicoule.Passage { section: 20, offset: 0 })
+    assert app.previous_chapter(books, edition, vehicoule.Passage { section: 20, offset: 0 }) == .None
+}
+
+test "chapter navigation rejects stale displays and missing or invalid bounds" {
+    let books = book_nav_books()
+    let edition = vehicoule.Edition { id: 10 }
+    let current = vehicoule.Passage { section: 20, offset: 4 }
+    assert books.set_chapters(edition, [
+        vehicoule.Chapter { section: 20, title: "One", byte_len: 4 },
+        vehicoule.Chapter { section: 10, title: "Two", byte_len: 10 },
+    ])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+
+    // A displayed location cannot initialize or replace a different slot.
+    assert app.next_chapter(books, edition, current) == .None
+    assert app.passage(edition).is_none()
+    assert app.mark_passage(edition, current) == .PassageChanged(edition)
+    assert app.next_chapter(books, edition, vehicoule.Passage { section: 20, offset: 3 }) == .None
+    assert app.previous_chapter(books, edition, vehicoule.Passage { section: 10, offset: 0 }) == .None
+    assert app.passage(edition) == .Some(current)
+
+    // Unknown, known-empty, out-of-range and removed sections are inert.
+    let unknown = vehicoule.Edition { id: 99 }
+    assert app.mark_passage(unknown, current) == .PassageChanged(unknown)
+    assert app.next_chapter(books, unknown, current) == .None
+    let empty = vehicoule.Edition { id: 11 }
+    assert app.mark_passage(empty, current) == .PassageChanged(empty)
+    assert books.set_chapters(empty, [])
+    assert app.next_chapter(books, empty, current) == .None
+    let outside = vehicoule.Passage { section: 20, offset: 5 }
+    assert app.mark_passage(edition, outside) == .PassageChanged(edition)
+    assert app.next_chapter(books, edition, outside) == .None
+    assert app.passage(edition) == .Some(outside)
+    let removed = vehicoule.Passage { section: 99, offset: 0 }
+    assert app.mark_passage(edition, removed) == .PassageChanged(edition)
+    assert app.previous_chapter(books, edition, removed) == .None
+    assert app.passage(edition) == .Some(removed)
+}
+
+test "chapter navigation keeps translations independent and music playing" {
+    let books = book_nav_books()
+    let english = vehicoule.Edition { id: 10 }
+    let french = vehicoule.Edition { id: 11 }
+    assert books.set_chapters(english, [
+        vehicoule.Chapter { section: 1, title: "One", byte_len: 10 },
+        vehicoule.Chapter { section: 2, title: "Two", byte_len: 10 },
+    ])
+    assert books.set_chapters(french, [
+        vehicoule.Chapter { section: 2, title: "Deux", byte_len: 10 },
+        vehicoule.Chapter { section: 1, title: "Un", byte_len: 10 },
+    ])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(3))
+    let en = vehicoule.Passage { section: 1, offset: 3 }
+    let fr = vehicoule.Passage { section: 2, offset: 4 }
+    assert app.mark_passage(english, en) == .PassageChanged(english)
+    assert app.mark_passage(french, fr) == .PassageChanged(french)
+    let entry = app.enqueue(vehicoule.Recording { id: 5 })?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.position(music.load, 450) == .Position(music.load)
+    let .Some(request) = app.seek(music.load, 900) else { fail NotFound {} }
+    let .Some(before) = app.active() else { fail NotFound {} }
+
+    assert app.next_chapter(books, english, en) == .PassageChanged(english)
+    assert app.passage(english) == .Some(vehicoule.Passage { section: 2, offset: 0 })
+    assert app.passage(french) == .Some(fr)
+    assert app.next_chapter(books, french, fr) == .PassageChanged(french)
+    assert app.passage(french) == .Some(vehicoule.Passage { section: 1, offset: 0 })
+    assert app.passage(english) == .Some(vehicoule.Passage { section: 2, offset: 0 })
+
+    // The old English display is now stale and cannot undo the newer slot.
+    assert app.next_chapter(books, english, en) == .None
+    assert app.passage(english) == .Some(vehicoule.Passage { section: 2, offset: 0 })
+    assert app.active() == .Some(before)
+    assert app.pending_seek() == .Some(request)
+}
+
+test "fixed page navigation is zero based and stops at layout boundaries" {
+    let books = book_nav_books()
+    let layout = vehicoule.Layout { edition: vehicoule.Edition { id: 10 }, id: 40 }
+    assert books.set_layout_count(layout, 3)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(4))
+    assert app.mark_page(layout, 1) == .PageChanged(layout)
+
+    assert app.next_page(books, layout, 1) == .PageChanged(layout)
+    assert app.page(layout) == .Some(2)
+    assert app.next_page(books, layout, 2) == .None
+    assert app.page(layout) == .Some(2)
+    assert app.previous_page(books, layout, 2) == .PageChanged(layout)
+    assert app.page(layout) == .Some(1)
+    assert app.previous_page(books, layout, 1) == .PageChanged(layout)
+    assert app.page(layout) == .Some(0)
+    assert app.previous_page(books, layout, 0) == .None
+    assert app.page(layout) == .Some(0)
+}
+
+test "page navigation rejects stale and invalid displays and isolates layouts" {
+    let books = book_nav_books()
+    let edition = vehicoule.Edition { id: 10 }
+    let translation = vehicoule.Edition { id: 11 }
+    let layout = vehicoule.Layout { edition, id: 40 }
+    let other = vehicoule.Layout { edition, id: 41 }
+    let translated = vehicoule.Layout { edition: translation, id: 40 }
+    let empty = vehicoule.Layout { edition, id: 42 }
+    assert books.set_layout_count(layout, 3)
+    assert books.set_layout_count(other, 2)
+    assert books.set_layout_count(translated, 4)
+    assert books.set_layout_count(empty, 0)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(5))
+    assert app.mark_page(layout, 1) == .PageChanged(layout)
+    assert app.mark_page(other, 1) == .PageChanged(other)
+    assert app.mark_page(translated, 2) == .PageChanged(translated)
+
+    assert app.next_page(books, layout, 0) == .None
+    assert app.page(layout) == .Some(1)
+    let unknown = vehicoule.Layout { edition, id: 99 }
+    assert app.mark_page(unknown, 0) == .PageChanged(unknown)
+    assert app.next_page(books, unknown, 0) == .None
+    assert app.mark_page(empty, 0) == .PageChanged(empty)
+    assert app.previous_page(books, empty, 0) == .None
+    assert app.mark_page(other, 2) == .PageChanged(other)
+    assert app.next_page(books, other, 2) == .None
+    assert app.page(other) == .Some(2)
+    assert app.mark_page(other, 1) == .PageChanged(other)
+
+    let entry = app.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.position(music.load, 300) == .Position(music.load)
+    let .Some(before) = app.active() else { fail NotFound {} }
+    assert app.next_page(books, layout, 1) == .PageChanged(layout)
+    assert app.page(layout) == .Some(2)
+    assert app.page(other) == .Some(1)
+    assert app.page(translated) == .Some(2)
+    assert app.previous_page(books, translated, 2) == .PageChanged(translated)
+    assert app.page(translated) == .Some(1)
+    assert app.page(layout) == .Some(2)
+    assert app.active() == .Some(before)
+}

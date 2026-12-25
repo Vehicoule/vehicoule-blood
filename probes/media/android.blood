@@ -1,0 +1,98 @@
+namespace mediaprobe
+
+// Each fixture owns a fresh database. Restore into a different session before
+// handing the saved coordinate back to the Android decoder or reader.
+@export("vc_media_resume")
+pub fn android_resume(input: [u8], kind: u64, value: u64) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { round_trip(path, kind, value) }
+}
+
+priv fn round_trip(path: str, kind: u64, value: u64) -> u64 needs { std.sys.Fs } {
+    if kind < 1 || kind > 4 { return 0 }
+    let edition = vehicoule.Edition { id: 8 }
+    let layout = vehicoule.Layout { edition, id: 1 }
+    let cut = vehicoule.Cut { id: 9 }
+    if value != 0 {
+        let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+        match kind {
+            3 => { let _ = model.mark_passage(edition, vehicoule.Passage { section: 0, offset: value }) }
+            4 => { let _ = model.mark_page(layout, value) }
+            _ => return 0
+        }
+        let saved = try storage.save(path, model.library_view(), model.sessions_view(), model.metadata_view(),
+            vehicoule.History.new(0), storage.Resources.new())
+        if !saved.is_ok() { return 0 }
+        return value
+    }
+    let .Ok(state) = try storage.load(path, 2) else { return 0 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if restored.active().is_some() { return 0 }
+    match kind {
+        1 => {
+            let .Some(entry) = restored.selected() else { return 0 }
+            let .Some(track) = restored.play_music(entry) else { return 0 }
+            track.position_ms
+        }
+        2 => {
+            let .Some(video) = restored.play_video(cut) else { return 0 }
+            video.position_ms
+        }
+        3 => {
+            let .Some(anchor) = restored.passage(edition) else { return 0 }
+            anchor.offset
+        }
+        _ => {
+            let .Some(page) = restored.page(layout) else { return 0 }
+            page
+        }
+    }
+}
+
+// JNI holds this handle only for the synchronous decoder callback on its worker.
+priv struct PendingDecoder {
+    priv model: app.Application
+    priv request: app.Seek
+}
+
+@export("vc_seek_begin")
+pub fn seek_begin(kind: u64, target: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let playback = match kind {
+        1 => {
+            let .Ok(entry) = try model.enqueue(vehicoule.Recording { id: 3 }) else { return 0 }
+            model.play_music(entry)
+        }
+        2 => model.play_video(vehicoule.Cut { id: 9 })
+        _ => return 0
+    }
+    let .Some(current) = playback else { return 0 }
+    let .Some(request) = model.seek(current.load, target) else { return 0 }
+    let pending = PendingDecoder { model: move model, request }
+    let .Ok(handle) = std.hot.try_box_new<PendingDecoder>(move pending) else { return 0 }
+    handle
+}
+
+@export("vc_seek_finish")
+pub fn seek_finish(handle: u64, input: [u8], actual: u64) -> bool {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return false }
+    if !path.starts_with("/") || path.contains("\0") || actual == 0 { return false }
+    let .Some(pending) = std.hot.try_box_take<PendingDecoder>(handle) else { return false }
+    let ok = provide { std.sys.FsSys, std.sys.SystemFs } { confirm_decoder(mut pending, path, actual) }
+    std.hot.try_box_put<PendingDecoder>(handle, move pending).is_none() && ok
+}
+
+priv fn confirm_decoder(mut pending: PendingDecoder, path: str, actual: u64) -> bool needs { std.sys.Fs } {
+    let request = pending.request
+    if !pending.model.finish_seek(request, .Some(actual)) { return false }
+    if pending.model.position(request.load, 1) != .None { return false }
+    if !pending.model.pause(request.load) { return false }
+    if pending.model.position_after_seek(request, 2) != .None { return false }
+    let saved = try storage.save(path, pending.model.library_view(), pending.model.sessions_view(),
+        pending.model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    saved.is_ok()
+}
+
+@export("vc_seek_close")
+pub fn seek_close(handle: u64) -> bool { std.hot.try_box_drop<PendingDecoder>(handle) }

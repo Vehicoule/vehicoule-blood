@@ -1,0 +1,277 @@
+namespace storageprobe
+
+// SQLite v5 crash-interruption & uncommitted-commit recovery probe. Drives real
+// v5 checkpoint files through storage.save / storage.load plus raw bsqlite and
+// std.sys.Fs fault injection:
+//   phase 2 = uncommitted transaction rollback (crash before COMMIT),
+//   phase 3 = WAL mode partial/truncated frame recovery (power loss mid-WAL-write),
+//   phase 4 = interrupted atomic-swap staging artifact,
+//   phase 5 = mid-commit main DB page corruption fails closed byte-preserving,
+//   phase 6 = post-recovery mutation & cold restart on the recovered phase 3 DB.
+//
+// Return codes: 0 = full pass, 1 = invalid input or unusable directory,
+// 2..6 = the failing phase.
+
+@export("vc_storage_crash_check")
+pub fn android_crash_check(input: [u8]) -> i64 {
+    let dir = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 1 }
+    if !dir.starts_with("/") || dir.contains("\0") { return 1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { run_crash_suite(dir) }
+}
+
+priv fn run_crash_suite(dir: str) -> i64 needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { return 1 }
+    let rollback = try phase2_uncommitted_rollback(std.path.join(dir, "crash_rollback.db"))
+    if rollback is .Err(_) { return 2 }
+    let wal_path = std.path.join(dir, "crash_wal.db")
+    let wal = try phase3_torn_wal_frame(wal_path)
+    if wal is .Err(_) { return 3 }
+    let staging = try phase4_staging_artifact(std.path.join(dir, "crash_staging.db"))
+    if staging is .Err(_) { return 4 }
+    let torn = try phase5_torn_page_refusal(dir)
+    if torn is .Err(_) { return 5 }
+    let recovered = try phase6_post_recovery_mutation(wal_path)
+    if recovered is .Err(_) { return 6 }
+    0
+}
+
+/// Fail unless the checkpoint at `path` restores exactly `expected` as a
+/// twelve-column schema v5 database: every payload encoding plus the favorite,
+/// region, disabled-provider and provider-refs fields the crash phases mutate.
+priv fn verify_rich_state(path: str, session: u64, expected: storage.Restored) needs { std.sys.Fs } fails { bsqlite.Error } {
+    check_schema_v5(path)?
+    let state = storage.load(path, session)?
+    if state.library.encode() != expected.library.encode() { fail bsqlite.Error.Corrupt }
+    if state.sessions.encode() != expected.sessions.encode() { fail bsqlite.Error.Corrupt }
+    if state.metadata.encode() != expected.metadata.encode() { fail bsqlite.Error.Corrupt }
+    if state.history.encode() != expected.history.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.music.encode() != expected.resources.music.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.books.encode() != expected.resources.books.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.video.encode() != expected.resources.video.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.streams.encode_streams() != expected.resources.streams.encode_streams() { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.encode() != expected.resources.settings.encode() { fail bsqlite.Error.Corrupt }
+    if refs_encode(state.resources.provider_refs)? != refs_encode(expected.resources.provider_refs)? { fail bsqlite.Error.Corrupt }
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    if state.library.is_favorite(item) != expected.library.is_favorite(item) { fail bsqlite.Error.Corrupt }
+    let provider = vehicoule.Provider { id: 2 }
+    if state.resources.settings.r#region() != expected.resources.settings.r#region() { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.is_disabled(provider) != expected.resources.settings.is_disabled(provider) { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.provider_for("org.vehicoule.ytm") != expected.resources.provider_refs.provider_for("org.vehicoule.ytm") { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") != expected.resources.provider_refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") { fail bsqlite.Error.Corrupt }
+}
+
+/// Bookmark locations constructed fresh at each use: Bookmarks.add keeps its
+/// location argument, so every call site passes its own value.
+priv fn reprise_place() -> vehicoule.BookmarkLocation {
+    .Passage { edition: vehicoule.Edition { id: 9 }, passage: vehicoule.Passage { section: 2, offset: 64 } }
+}
+
+priv fn apres_place() -> vehicoule.BookmarkLocation {
+    .Passage { edition: vehicoule.Edition { id: 9 }, passage: vehicoule.Passage { section: 3, offset: 96 } }
+}
+
+priv fn fin_place() -> vehicoule.BookmarkLocation {
+    .Passage { edition: vehicoule.Edition { id: 9 }, passage: vehicoule.Passage { section: 5, offset: 128 } }
+}
+
+/// The phase 3 second committed state: the favorite cleared and a new named
+/// bookmark added on top of the rich fixture.
+priv fn wal_second_state() -> storage.Restored fails { bsqlite.Error } {
+    let state = initial_state()?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    state.library.set_favorite(item, false)
+    if !state.library.bookmarks.add(vehicoule.BookmarkId { id: 11 }, "Reprise", reprise_place()) { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+/// The phase 6 expected state: the phase 3 state plus the post-recovery
+/// mutation (favorite back on, new named bookmark, region "DE").
+priv fn recovered_final_state() -> storage.Restored fails { bsqlite.Error } {
+    let state = wal_second_state()?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    state.library.set_favorite(item, true)
+    if !state.library.bookmarks.add(vehicoule.BookmarkId { id: 12 }, "Fin", fin_place()) { fail bsqlite.Error.Corrupt }
+    if !state.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+/// Phase 2 — uncommitted transaction rollback (crash before COMMIT). Save a
+/// rich v5 state (saved+favorited item, named bookmark, playlist, playback
+/// progress, DeviceSettings region "FR" with a disabled provider, ProviderRefs),
+/// then interrupt two write transactions that mutate vehicoule_state to corrupt
+/// JSON: one executes ROLLBACK, one closes without commit. Reopening via
+/// storage.load must restore the exact pre-crash v5 state both times.
+priv fn phase2_uncommitted_rollback(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = initial_state()?
+    storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
+    // Crash 1: BEGIN IMMEDIATE, corrupt the library payload, ROLLBACK.
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let changed = db.exec_params("UPDATE vehicoule_state SET library = ?", [bsqlite.OwnedVal.text("{\"version\":2,\"saved\":[")])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+        let _ = db.exec("ROLLBACK")?
+    }
+    verify_rich_state(path, 2, initial_state()?)?
+    // Crash 2: BEGIN IMMEDIATE, corrupt the settings payload, close without commit.
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let changed = db.exec_params("UPDATE vehicoule_state SET settings = ?", [bsqlite.OwnedVal.text("broken{{{")])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+    }
+    verify_rich_state(path, 3, initial_state()?)?
+}
+
+/// Phase 3 — WAL mode partial/truncated frame recovery (power loss mid-WAL-write).
+/// Save a rich v5 state, switch the database to WAL mode (persisted in the main
+/// header), commit a second state whose pages land in the -wal sidecar, then
+/// append a torn partial frame — a full 24-byte frame header (page 2, db size 0,
+/// the log's own salts, placeholder checksums) plus only 104 of the 4096 page
+/// bytes — simulating power loss halfway through an uncommitted frame write.
+/// WAL recovery must ignore the torn tail and restore the exact last committed
+/// v5 state.
+priv fn phase3_torn_wal_frame(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let first = initial_state()?
+    storage.save(path, first.library, first.sessions, first.metadata, first.history, first.resources)?
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+    }
+    let second = wal_second_state()?
+    let wal_path = "${path}-wal"
+    // Blood 0.0.22 added the SQLite wal_close protocol: when the last writable
+    // connection closes a named WAL database it checkpoints and retires -wal/-shm.
+    // Hold a read-only keeper open across the save and sidecar inspection so
+    // storage.save's writable close sees a peer and skips retirement; the
+    // read-only close itself never triggers wal_close. The keeper drops before
+    // verify_rich_state so the next open runs WAL recovery on the torn tail.
+    {
+        let keeper = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move keeper)
+        storage.save(path, second.library, second.sessions, second.metadata, second.history, second.resources)?
+        let exists = std.sys.Fs.exists(wal_path) catch { _ => fail bsqlite.Error.Io }
+        if !exists { fail bsqlite.Error.Corrupt }
+        let wal = std.sys.Fs.read(wal_path) catch { _ => fail bsqlite.Error.Io }
+        // The sidecar must hold more than a bare 32-byte header: committed frames.
+        if wal.len() <= 32 { fail bsqlite.Error.Corrupt }
+        let torn: Vec<u8> = []
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        torn.push(2)
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        torn.push(0)
+        for i in 16..24 { torn.push(wal[i]) }
+        for i in 0..8 { torn.push(0xAB) }
+        for i in 0..104 { torn.push((i % 256).to_u8()) }
+        if torn.len() != 128 { fail bsqlite.Error.Corrupt }
+        let mutated = wal
+        for b in torn { mutated.push(b) }
+        std.sys.Fs.write(wal_path, mutated) catch { _ => fail bsqlite.Error.Io }
+    }
+    verify_rich_state(path, 4, wal_second_state()?)?
+}
+
+/// Phase 4 — interrupted atomic-swap staging artifact. Beside a valid committed
+/// v5 database, write truncated sibling staging files (path + ".tmp" and
+/// path + ".bak.part") simulating an interrupted file swap. storage.load must
+/// open the committed database cleanly with every field intact, and a
+/// subsequent storage.save plus cold storage.load must succeed cleanly.
+priv fn phase4_staging_artifact(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = initial_state()?
+    storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
+    let tmp_junk = std.bytes.of_str("SQLite format 3\0\0\0\0\0\0\0truncated-staging")
+    std.sys.Fs.write("${path}.tmp", tmp_junk) catch { _ => fail bsqlite.Error.Io }
+    let bak_junk = std.bytes.of_str("\0\0\0\0partial-backup-part-cut-off")
+    std.sys.Fs.write("${path}.bak.part", bak_junk) catch { _ => fail bsqlite.Error.Io }
+    verify_rich_state(path, 5, initial_state()?)?
+    let expected = initial_state()?
+    if !expected.library.bookmarks.add(vehicoule.BookmarkId { id: 21 }, "Après", apres_place()) { fail bsqlite.Error.Corrupt }
+    let mutated = initial_state()?
+    if !mutated.library.bookmarks.add(vehicoule.BookmarkId { id: 21 }, "Après", apres_place()) { fail bsqlite.Error.Corrupt }
+    storage.save(path, mutated.library, mutated.sessions, mutated.metadata, mutated.history, mutated.resources)?
+    verify_rich_state(path, 6, expected)?
+}
+
+/// Phase 5 — mid-commit main DB page corruption fails closed without destroying
+/// bytes. Copy a valid v5 database, overwrite a byte range spanning the second
+/// half of page 1 through the first half of page 2 (a torn unjournaled write),
+/// snapshot the exact damaged bytes, and prove BOTH storage.load and
+/// storage.save refuse with bsqlite.Error.Corrupt while the damaged file's
+/// bytes on disk stay completely unchanged.
+priv fn phase5_torn_page_refusal(dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let src = std.path.join(dir, "crash_corrupt_src.db")
+    let path = std.path.join(dir, "crash_corrupt.db")
+    let state = initial_state()?
+    storage.save(src, state.library, state.sessions, state.metadata, state.history, state.resources)?
+    // Byte-exact copy of the valid checkpoint (read+write stays portable;
+    // std.sys.Fs.copy_file reaches copy_file_range, which Android lacks).
+    let copied = std.sys.Fs.read(src) catch { _ => fail bsqlite.Error.Io }
+    std.sys.Fs.write(path, copied) catch { _ => fail bsqlite.Error.Io }
+    verify_rich_state(path, 7, initial_state()?)?
+    let bytes = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+    // Page size from the database header (big-endian u16 at offset 16; 1 = 65536).
+    let raw = ((bytes[16].to_u64() << 8) | bytes[17].to_u64())
+    let page_size = if raw == 1 { 65536u64 } else { raw }
+    if page_size < 512 || bytes.len() < 2 * page_size { fail bsqlite.Error.Corrupt }
+    let damaged = bytes
+    for i in (page_size / 2)..(page_size + page_size / 2) {
+        damaged[i] = 0xA5
+    }
+    std.sys.Fs.write(path, damaged) catch { _ => fail bsqlite.Error.Io }
+    let snapshot = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+    if snapshot != damaged { fail bsqlite.Error.Corrupt }
+    let .Err(load_error) = try storage.load(path, 8) else { fail bsqlite.Error.Corrupt }
+    if load_error != bsqlite.Error.Corrupt { fail bsqlite.Error.Mismatch }
+    let clean = initial_state()?
+    let .Err(save_error) = try storage.save(path, clean.library, clean.sessions, clean.metadata, clean.history, clean.resources) else { fail bsqlite.Error.Corrupt }
+    if save_error != bsqlite.Error.Corrupt { fail bsqlite.Error.Mismatch }
+    let after = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+    if after != snapshot { fail bsqlite.Error.Corrupt }
+}
+
+/// Phase 6 — post-recovery mutation & cold restart. On the recovered phase 3
+/// database (still carrying the torn WAL tail), toggle the favorite back on,
+/// add a new named bookmark and change the device region to "DE", save, then
+/// reopen in a fresh session and verify schema v5 (12 columns, version 5,
+/// provider_refs) plus every mutated and preserved field.
+priv fn phase6_post_recovery_mutation(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let recovered = storage.load(path, 9)?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    recovered.library.set_favorite(item, true)
+    if !recovered.library.bookmarks.add(vehicoule.BookmarkId { id: 12 }, "Fin", fin_place()) { fail bsqlite.Error.Corrupt }
+    if !recovered.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    storage.save(path, recovered.library, recovered.sessions, recovered.metadata, recovered.history, recovered.resources)?
+    verify_rich_state(path, 10, recovered_final_state()?)?
+    let final = storage.load(path, 11)?
+    if !final.library.is_favorite(item) { fail bsqlite.Error.Corrupt }
+    let .Some(mark) = final.library.bookmarks.get(vehicoule.BookmarkId { id: 12 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Fin" || mark.location != fin_place() { fail bsqlite.Error.Corrupt }
+    let .Some(kept) = final.library.bookmarks.get(vehicoule.BookmarkId { id: 11 }) else { fail bsqlite.Error.Corrupt }
+    if kept.name != "Reprise" { fail bsqlite.Error.Corrupt }
+    let .Some(first_mark) = final.library.bookmarks.get(vehicoule.BookmarkId { id: 3 }) else { fail bsqlite.Error.Corrupt }
+    if first_mark.name != "Début" { fail bsqlite.Error.Corrupt }
+    if final.resources.settings.r#region() != "DE" { fail bsqlite.Error.Corrupt }
+    let provider = vehicoule.Provider { id: 2 }
+    if !final.resources.settings.is_disabled(provider) { fail bsqlite.Error.Corrupt }
+    if final.resources.provider_refs.provider_for("org.vehicoule.ytm") != .Some(provider) { fail bsqlite.Error.Corrupt }
+    if final.resources.provider_refs.plugin_for(provider) != .Some("org.vehicoule.ytm") { fail bsqlite.Error.Corrupt }
+    if final.resources.provider_refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") != .Some(3) { fail bsqlite.Error.Corrupt }
+    if final.resources.provider_refs.media_for("org.vehicoule.ytm", 3) != .Some("dQw4w9WgXcQ") { fail bsqlite.Error.Corrupt }
+}
+
+test "android crash check rolls back uncommitted writes, recovers torn WAL frames and refuses torn pages in a temp dir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-crash-")?
+        defer { let _ = try dir.close() }
+        let bytes = std.bytes.of_str(dir.path())
+        assert android_crash_check(bytes.view_of()) == 0
+    }
+}

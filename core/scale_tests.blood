@@ -1,0 +1,133 @@
+namespace vehicoule
+
+// Deterministic mixed fixture: 10,000 items split evenly across the four Item
+// kinds. Kind is assigned by id % 4 so every run builds identical data.
+// Addresses audit gaps G3 (no mixed-media benchmark at scale) and C3/C4
+// (mixed-media benchmark and checkpoint encode/decode scale measurement).
+
+priv fn mixed_item(id: u64) -> Item {
+    match id % 4 {
+        0 => .Track(Recording { id: id })
+        1 => .Album(id)
+        2 => .Video(Cut { id: id })
+        _ => .Book(Edition { id: id })
+    }
+}
+
+priv fn populate_mixed(mut library: Library, mut catalog: Catalog, playlist: Playlist, size: u64) fails { SourceConflict } {
+    let provider = Provider { id: 1 }
+    catalog.set_enabled(provider, true)
+    for id in 0..size {
+        let item = mixed_item(id)
+        let _ = library.save(item)
+        library.set_favorite(item, id % 2 == 0)
+        catalog.link(item, .Stream { provider, entry: id })?
+        match item {
+            .Track { recording } => { let _ = library.append(playlist, recording) }
+            _ => {}
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_mixed(lib: Library, catalog: Catalog) -> u64 {
+    let count = 0u64
+    for item in lib.items() {
+        if catalog.resolve(item).is_some() && lib.is_favorite(item) { count += 1 }
+    }
+    count
+}
+
+test "scale: 10,000 mixed items round-trip through checkpoint encoding" {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    populate_mixed(mut library, mut catalog, playlist, 10_000)?
+    let data = library.encode()
+    let restored = Library.decode(data)?
+    assert restored.encode() == data
+    assert restored.items().len() == 10_000
+    let .Some(rows) = restored.tracks(playlist) else { fail NotFound {} }
+    assert rows.len() == 2_500
+}
+
+test "scale: mixed kinds keep identity and favorites after round-trip" {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    populate_mixed(mut library, mut catalog, playlist, 10_000)?
+    let restored = Library.decode(library.encode())?
+    assert restored.is_favorite(.Track(Recording { id: 0 }))
+    assert !restored.is_favorite(.Album(1))
+    assert restored.is_favorite(.Video(Cut { id: 2 }))
+    assert !restored.is_favorite(.Book(Edition { id: 3 }))
+    assert restored.is_favorite(.Track(Recording { id: 4 }))
+    assert !restored.is_favorite(.Album(5))
+    assert restored.is_favorite(.Video(Cut { id: 6 }))
+    assert !restored.is_favorite(.Book(Edition { id: 7 }))
+}
+
+test "scale: read path resolves all sources and counts favorites at 10k" {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    populate_mixed(mut library, mut catalog, playlist, 10_000)?
+    assert read_mixed(library, catalog) == 5_000
+}
+
+pub fn bench_scale_populate_10k(mut b: std.perf.Bencher) -> u64 {
+    let total = 0u64
+    while b.step() {
+        let catalog = Catalog.new()
+        let library = Library.new()
+        let playlist = Playlist { id: 1 }
+        let setup = try populate_mixed(mut library, mut catalog, playlist, 10_000)
+        assert setup.is_ok()
+        total += library.items().len()
+    }
+    total
+}
+
+pub fn bench_scale_read_10k(mut b: std.perf.Bencher) -> u64 {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    let setup = try populate_mixed(mut library, mut catalog, playlist, 10_000)
+    assert setup.is_ok()
+    let total = 0u64
+    while b.step() {
+        let count = read_mixed(library, catalog)
+        assert count == 5_000
+        total += count
+    }
+    total
+}
+
+pub fn bench_scale_encode_10k(mut b: std.perf.Bencher) -> u64 {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    let setup = try populate_mixed(mut library, mut catalog, playlist, 10_000)
+    assert setup.is_ok()
+    let total = 0u64
+    while b.step() {
+        let data = library.encode()
+        total += data.len()
+    }
+    total
+}
+
+pub fn bench_scale_decode_10k(mut b: std.perf.Bencher) -> u64 {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    let setup = try populate_mixed(mut library, mut catalog, playlist, 10_000)
+    assert setup.is_ok()
+    let data = library.encode()
+    let total = 0u64
+    while b.step() {
+        let restored = Library.decode(data) catch { InvalidLibrarySnapshot { .. } => return 0 }
+        total += restored.items().len()
+    }
+    total
+}

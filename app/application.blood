@@ -1,0 +1,166 @@
+namespace app
+
+/// The host keeps this state alive when a view or surface is replaced.
+pub struct Application {
+    priv saved_generation: u64 = 0
+    priv client_generation: u64 = 0
+    priv client_active: bool = false
+    priv lyrics: Option<vehicoule.Lyrics> = .None
+    priv video: Option<vehicoule.VideoTracks> = .None
+    priv seek_serial: u64 = 0
+    priv confirmed: Option<Seek> = .None
+    priv pending: Option<Seek> = .None
+    priv metadata: vehicoule.Metadata
+    priv library: vehicoule.Library
+    priv sessions: vehicoule.Sessions
+    priv settings: vehicoule.DeviceSettings = vehicoule.DeviceSettings.new()
+}
+
+pub fn Application.new(move library: vehicoule.Library, move sessions: vehicoule.Sessions) -> Application {
+    Application.restore(move library, move sessions, vehicoule.Metadata.new())
+}
+
+pub fn Application.restore(move library: vehicoule.Library, move sessions: vehicoule.Sessions, move metadata: vehicoule.Metadata) -> Application {
+    Application.restore_with_settings(move library, move sessions, move metadata, vehicoule.DeviceSettings.new())
+}
+
+pub fn Application.restore_with_settings(move library: vehicoule.Library, move sessions: vehicoule.Sessions, move metadata: vehicoule.Metadata, move settings: vehicoule.DeviceSettings) -> Application {
+    let video: Option<vehicoule.VideoTracks> = .None
+    if sessions.active() is .Some(current) {
+        if current.playing is .Video(cut) { video = .Some(vehicoule.VideoTracks.new(current.load, cut)) }
+    }
+    Application {
+        video: move video, metadata: move metadata, library: move library,
+        sessions: move sessions, settings: move settings
+    }
+}
+
+/// Refresh only consumers of the returned identity. Repeated inputs are silent.
+@derive(Copy, Eq)
+pub enum Change {
+    None
+    TrackInfoChanged { recording: vehicoule.Recording }
+    Saved { item: vehicoule.Item }
+    Unsaved { item: vehicoule.Item }
+    Favorite { item: vehicoule.Item }
+    PlaylistEdited { playlist: vehicoule.Playlist }
+    LyricsChanged { load: vehicoule.Load }
+    BookmarkChanged { id: vehicoule.BookmarkId }
+    PassageChanged { edition: vehicoule.Edition }
+    PageChanged { layout: vehicoule.Layout }
+    Position { load: vehicoule.Load }
+}
+
+pub fn Application.save(mut app: Application, item: vehicoule.Item) -> Change {
+    if !app.library.save(item) { return .None }
+    app.invalidate_saved_pages()
+    .Saved(item)
+}
+
+pub fn Application.unsave(mut app: Application, item: vehicoule.Item) -> Change {
+    if !app.library.unsave(item) { return .None }
+    app.invalidate_saved_pages()
+    .Unsaved(item)
+}
+
+pub fn Application.items(app: Application) -> [vehicoule.Item] from { app } {
+    app.library.items()
+}
+
+pub fn Application.is_favorite(app: Application, item: vehicoule.Item) -> bool {
+    app.library.is_favorite(item)
+}
+
+pub fn Application.set_favorite(mut app: Application, item: vehicoule.Item, value: bool) -> Change {
+    if app.is_favorite(item) == value { return .None }
+    app.library.set_favorite(item, value)
+    if app.library.is_saved(item) { app.invalidate_saved_pages() }
+    .Favorite(item)
+}
+
+pub fn Application.tracks(app: Application, playlist: vehicoule.Playlist) -> Option<[vehicoule.PlaylistRow]> from { app } {
+    app.library.tracks(playlist)
+}
+
+pub fn Application.active(app: Application) -> Option<vehicoule.Playback> { app.sessions.active() }
+
+pub fn Application.position(mut app: Application, load: vehicoule.Load, ms: u64) -> Change {
+    if app.confirmed is .Some(request) {
+        if request.load == load { return .None }
+    }
+    if app.pending_seek().is_some() { return .None }
+    if app.sessions.position(load, ms) { .Position(load) } else { .None }
+}
+
+/// Use this ID for shared favorites and active().playing for the queue occurrence.
+pub fn Application.playing_item(app: Application) -> Option<vehicoule.Item> {
+    let .Some(current) = app.active() else { return .None }
+    match current.playing {
+        .Music(entry) => {
+            let .Some(track) = app.sessions.track(entry) else { return .None }
+            .Some(.Track(track))
+        }
+        .Video(cut) => .Some(.Video(cut))
+    }
+}
+
+pub fn Application.remove_entry(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry) -> Change {
+    if app.library.remove_entry(playlist, entry) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.move_entry(mut app: Application, playlist: vehicoule.Playlist, entry: vehicoule.PlaylistEntry, before: Option<vehicoule.PlaylistEntry>) -> Change {
+    if app.library.move_entry(playlist, entry, before) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.track_info(app: Application, recording: vehicoule.Recording) -> Option<view vehicoule.TrackInfo> from { app } {
+    app.metadata.track(recording)
+}
+
+pub fn Application.set_track_info(mut app: Application, recording: vehicoule.Recording, move info: vehicoule.TrackInfo) -> Change {
+    if app.track_info(recording) is .Some(old) {
+        if old == info { return .None }
+    }
+    app.metadata.put(recording, move info)
+    .TrackInfoChanged(recording)
+}
+
+/// The host can checkpoint both views without moving state out of the application.
+pub fn Application.library_view(app: Application) -> view vehicoule.Library from { app } {
+    app.library
+}
+
+pub fn Application.sessions_view(app: Application) -> view vehicoule.Sessions from { app } {
+    app.sessions
+}
+
+
+pub fn Application.metadata_view(app: Application) -> view vehicoule.Metadata from { app } {
+    app.metadata
+}
+
+pub fn Application.settings_view(app: Application) -> view vehicoule.DeviceSettings from { app } {
+    app.settings
+}
+
+pub fn Application.set_language(mut app: Application, move language: str) -> bool {
+    app.settings.set_language(move language)
+}
+
+pub fn Application.set_theme(mut app: Application, theme: vehicoule.DeviceTheme) {
+    app.settings.set_theme(theme)
+}
+
+pub fn Application.set_region(mut app: Application, move value: str) -> bool {
+    app.settings.set_region(move value)
+}
+
+pub fn Application.set_provider_disabled(mut app: Application, provider: vehicoule.Provider, disabled: bool) {
+    app.settings.set_disabled(provider, disabled)
+}
+
+priv fn Application.invalidate_saved_pages(mut app: Application) {
+    if app.saved_generation == std.u64.MAX {
+        app.client_active = false
+        app.saved_generation = 0
+    } else { app.saved_generation += 1 }
+}

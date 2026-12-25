@@ -1,0 +1,6 @@
+namespace app
+
+/// Append every track or none when the session serial range is exhausted.
+pub fn Application.enqueue_many(mut app: Application, tracks: [vehicoule.Recording]) -> Option<vehicoule.Entry> fails { vehicoule.QueueExhausted } {
+    app.sessions.enqueue_many(tracks)?
+}

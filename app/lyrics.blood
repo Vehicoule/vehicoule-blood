@@ -1,0 +1,24 @@
+namespace app
+
+/// Accept a timeline only for the current music load, including repeat-one replays.
+pub fn Application.set_lyrics(mut app: Application, load: vehicoule.Load, move timeline: vehicoule.Lyrics) -> Change {
+    let .Some(current) = app.active() else { return .None }
+    if current.load != load || current.playing is .Video { return .None }
+    if app.lyrics is .Some(old) {
+        if old == timeline { return .None }
+    }
+    app.lyrics = .Some(move timeline)
+    .LyricsChanged(load)
+}
+
+pub fn Application.lyrics(app: Application) -> Option<view vehicoule.Lyrics> from { app } {
+    if app.lyrics is .Some(timeline) { return .Some(timeline) }
+    .None
+}
+
+/// Ignore retired callbacks before spending the parser budget.
+pub fn Application.receive_lrc(mut app: Application, load: vehicoule.Load, text: str) -> Change fails { vehicoule.LrcTooLarge } {
+    let .Some(current) = app.active() else { return .None }
+    if current.load != load || current.playing is .Video { return .None }
+    app.set_lyrics(load, vehicoule.Lyrics.parse_lrc(text)?)
+}

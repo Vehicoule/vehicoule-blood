@@ -1,0 +1,12 @@
+name: vehicoule_blood_sdk
+description: >-
+  Single-source Dart SDK for the Vehicoule Blood engine. Pure-Dart FFI
+  bindings for the Blood wire bridge (API v1), the native session owner,
+  shell lifecycle, checkpoint path validation, and the Provider Host C ABI.
+  Consumed by the Flutter app as a path dependency; standalone repository
+  builds retain direct file-level access via re-export shims.
+version: 0.1.0
+publish_to: 'none'
+
+environment:
+  sdk: ^3.14.0

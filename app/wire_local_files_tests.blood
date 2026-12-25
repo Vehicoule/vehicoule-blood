@@ -1,0 +1,418 @@
+namespace app
+
+// Tests for the API v1 local_file.* ops (app/wire_local_files.blood). Covers
+// strict decode (unknown/duplicate keys, canonical u64 validation, the
+// 4096-byte bound), the envelope gates (session, request-id dedupe, ready,
+// attached client), track-only items, verification ticket fencing, source
+// conflicts, revoke/remove idempotence, restore semantics, revision-fenced
+// list pages in ascending file ID order, and the absence of wire events.
+
+priv fn lf_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn lf_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn lf_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn lf_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(lf_hello(1))
+    let _ = w.dispatch(lf_attach(2))
+    w
+}
+
+priv fn lf_item(kind: str, id: u64) -> str {
+    "{\"kind\":\"${kind}\",\"id\":\"${id}\"}"
+}
+
+priv fn lf_begin_args(file_id: u64, kind: str, item_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"item\":${lf_item(kind, item_id)}}"
+}
+
+priv fn lf_verified_args(file_id: u64, session: u64, serial: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"verification\":{\"session\":\"${session}\",\"serial\":\"${serial}\"}}"
+}
+
+priv fn lf_id_args(file_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\"}"
+}
+
+priv fn lf_restore_args(file_id: u64, kind: str, item_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"item\":${lf_item(kind, item_id)}}"
+}
+
+priv fn lf_list_args(start: u64, limit: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\"}"
+}
+
+priv fn lf_list_rev_args(start: u64, limit: u64, revision: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\",\"revision\":\"${revision}\"}"
+}
+
+/// The byte offset of `needle` in `hay`, or std.u64.MAX when absent. Used to
+/// assert the relative order of rows inside one list reply.
+priv fn lf_find(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? std.u64.MAX
+}
+
+// ---------------------------------------------------------------------------
+// Strict decode
+// ---------------------------------------------------------------------------
+
+test "local_file.begin decodes a valid command with every field" {
+    let text = lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42))
+    let .Ok(cmd) = try wire_local_file_decode(text) else { assert false; return }
+    let .Begin { args } = cmd.op else { assert false; return }
+    assert args.file_id == 11
+    assert args.item == WireItem.Track { id: 42 }
+    assert cmd.client == .Some(WireClient { session: 6, generation: 1 })
+}
+
+test "local_file.verified decodes the verification ticket" {
+    let text = lf_cmd(3, "local_file.verified", lf_verified_args(11, 6, 7))
+    let .Ok(cmd) = try wire_local_file_decode(text) else { assert false; return }
+    let .Verified { args } = cmd.op else { assert false; return }
+    assert args.file_id == 11
+    assert args.verification == WireLocalFileVerification { session: 6, serial: 7 }
+}
+
+test "local_file ops reject malformed args and non-canonical u64s" {
+    // Unknown args key.
+    let extra = lf_cmd(3, "local_file.begin", "{\"file_id\":\"11\",\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"url\":\"x\"}")
+    assert (try wire_local_file_decode(extra)).is_err()
+    // Duplicate key.
+    let dup = lf_cmd(3, "local_file.revoke", "{\"file_id\":\"11\",\"file_id\":\"11\"}")
+    assert (try wire_local_file_decode(dup)).is_err()
+    // u64 as a JSON number instead of a canonical decimal string.
+    let numeric = lf_cmd(3, "local_file.revoke", "{\"file_id\":11}")
+    assert (try wire_local_file_decode(numeric)).is_err()
+    // Leading zero.
+    let leading = lf_cmd(3, "local_file.revoke", "{\"file_id\":\"011\"}")
+    assert (try wire_local_file_decode(leading)).is_err()
+    // Negative.
+    let negative = lf_cmd(3, "local_file.revoke", "{\"file_id\":\"-1\"}")
+    assert (try wire_local_file_decode(negative)).is_err()
+    // Overflow past u64::MAX.
+    let overflow = lf_cmd(3, "local_file.revoke", "{\"file_id\":\"18446744073709551616\"}")
+    assert (try wire_local_file_decode(overflow)).is_err()
+    // Missing client.
+    let no_client = "{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"6\",\"op\":\"local_file.revoke\",\"args\":{\"file_id\":\"11\"}}"
+    assert (try wire_local_file_decode(no_client)).is_err()
+    // Unknown op name.
+    let unknown = lf_cmd(3, "local_file.explode", "{}")
+    assert (try wire_local_file_decode(unknown)).is_err()
+    // Unknown item kind string.
+    let bad_kind = lf_cmd(3, "local_file.begin", lf_begin_args(11, "artist", 42))
+    assert (try wire_local_file_decode(bad_kind)).is_err()
+    // Unknown key inside the verification ticket.
+    let bad_ticket = lf_cmd(3, "local_file.verified", "{\"file_id\":\"11\",\"verification\":{\"session\":\"6\",\"serial\":\"1\",\"extra\":\"x\"}}")
+    assert (try wire_local_file_decode(bad_ticket)).is_err()
+    // Trailing data after the document.
+    let base = lf_cmd(3, "local_file.revoke", lf_id_args(11))
+    let trailing = "${base} {}"
+    assert (try wire_local_file_decode(trailing)).is_err()
+}
+
+test "local_file commands stay within the 4096-byte decoder bound" {
+    let w = lf_session()
+    let big = std.text.repeat("x", 4200)
+    let args = "{\"file_id\":\"11\",\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"pad\":\"${big}\"}"
+    let replies = w.dispatch(lf_cmd(3, "local_file.begin", args))
+    assert replies.len() == 1
+    assert replies[0].contains("\"error\":\"malformed\"")
+}
+
+// ---------------------------------------------------------------------------
+// Envelope gates
+// ---------------------------------------------------------------------------
+
+test "local_file ops refuse a stale client generation and a wrong session" {
+    let w = lf_session()
+    let stale_gen = lf_cmd(3, "local_file.list", lf_list_args(0, 10))
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    let replies = w.dispatch(stale_gen)
+    assert replies[0].contains("\"refusal\":\"stale_client\"")
+    let wrong_session = lf_cmd(3, "local_file.list", lf_list_args(0, 10))
+        .replace("\"session\":\"6\",\"client\"", "\"session\":\"7\",\"client\"")
+    let replies2 = w.dispatch(wrong_session)
+    assert replies2[0].contains("\"refusal\":\"stale_client\"")
+}
+
+test "local_file ops fence replayed request ids" {
+    let w = lf_session()
+    let cmd = lf_cmd(3, "local_file.list", lf_list_args(0, 10))
+    let first = w.dispatch(cmd)
+    assert first[0].contains("\"status\":\"applied\"")
+    let dup = w.dispatch(cmd)
+    assert dup[0].contains("duplicate_request")
+}
+
+test "local_file ops require hello and attach first" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let replies = w.dispatch(lf_cmd(1, "local_file.list", lf_list_args(0, 10)))
+    assert replies[0].contains("\"error\":\"not_ready\"")
+}
+
+// ---------------------------------------------------------------------------
+// Begin and verified
+// ---------------------------------------------------------------------------
+
+test "local_file.begin mints a ticket and verified links the file without events" {
+    let w = lf_session()
+    let begun = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    assert begun.len() == 1
+    assert begun[0].contains("\"status\":\"applied\"")
+    assert begun[0].contains("\"change\":null")
+    assert begun[0].contains("\"file_id\":\"11\"")
+    assert begun[0].contains("\"verification\":{\"session\":\"6\",\"serial\":\"1\"}")
+    // Nothing is linked before verification (D31).
+    assert w.device_catalog.owner(.File(11)).is_none()
+    let verified = w.dispatch(lf_cmd(4, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert verified.len() == 1
+    assert verified[0].contains("\"file_id\":\"11\"")
+    assert verified[0].contains("\"linked\":true")
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+    // No wire events: every reply is a single result envelope.
+    let list = w.dispatch(lf_cmd(5, "local_file.list", lf_list_args(0, 10)))
+    assert list.len() == 1
+    assert list[0].contains("\"total\":\"1\"")
+    assert list[0].contains("\"rows\":[{\"file_id\":\"11\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}]")
+}
+
+test "local_file.begin refuses non-track items with invalid_item" {
+    let w = lf_session()
+    let album = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "album", 42)))
+    assert album[0].contains("\"refusal\":\"invalid_item\"")
+    let video = w.dispatch(lf_cmd(4, "local_file.begin", lf_begin_args(11, "video", 42)))
+    assert video[0].contains("\"refusal\":\"invalid_item\"")
+    let book = w.dispatch(lf_cmd(5, "local_file.begin", lf_begin_args(11, "book", 42)))
+    assert book[0].contains("\"refusal\":\"invalid_item\"")
+    // Nothing was registered by the refused commands.
+    let list = w.dispatch(lf_cmd(6, "local_file.list", lf_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+    assert list[0].contains("\"revision\":\"0\"")
+}
+
+test "local_file.begin retires the previous candidate for the same file" {
+    let w = lf_session()
+    let first = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    assert first[0].contains("\"serial\":\"1\"")
+    let second = w.dispatch(lf_cmd(4, "local_file.begin", lf_begin_args(11, "track", 42)))
+    assert second[0].contains("\"serial\":\"2\"")
+    // The retired ticket is stale; the current one verifies.
+    let stale = w.dispatch(lf_cmd(5, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert stale[0].contains("\"refusal\":\"stale_verification\"")
+    let ok = w.dispatch(lf_cmd(6, "local_file.verified", lf_verified_args(11, 6, 2)))
+    assert ok[0].contains("\"linked\":true")
+}
+
+test "local_file.verified fences stale and foreign tickets" {
+    let w = lf_session()
+    let _ = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    // Unknown file ID.
+    let unknown = w.dispatch(lf_cmd(4, "local_file.verified", lf_verified_args(99, 6, 1)))
+    assert unknown[0].contains("\"refusal\":\"stale_verification\"")
+    // Wrong serial.
+    let wrong_serial = w.dispatch(lf_cmd(5, "local_file.verified", lf_verified_args(11, 6, 7)))
+    assert wrong_serial[0].contains("\"refusal\":\"stale_verification\"")
+    // Foreign session scope.
+    let foreign = w.dispatch(lf_cmd(6, "local_file.verified", lf_verified_args(11, 99, 1)))
+    assert foreign[0].contains("\"refusal\":\"stale_verification\"")
+    // The current ticket still verifies.
+    let ok = w.dispatch(lf_cmd(7, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert ok[0].contains("\"linked\":true")
+    // Replaying the consumed ticket is stale.
+    let replay = w.dispatch(lf_cmd(8, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert replay[0].contains("\"refusal\":\"stale_verification\"")
+}
+
+test "local_file.verified refuses a source conflict and preserves the owner" {
+    let w = lf_session()
+    let other: vehicoule.Item = .Track(vehicoule.Recording { id: 77 })
+    w.device_catalog.link(other, .File(11))?
+    let _ = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    let conflict = w.dispatch(lf_cmd(4, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert conflict[0].contains("\"refusal\":\"source_conflict\"")
+    // The current owner is preserved and the pending ticket survives, so the
+    // host can resolve the conflict and retry while it is still pending.
+    assert w.device_catalog.owner(.File(11)) == .Some(other)
+    w.device_catalog.unlink(.File(11))
+    let retry = w.dispatch(lf_cmd(5, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert retry[0].contains("\"linked\":true")
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+}
+
+// ---------------------------------------------------------------------------
+// Revoke and remove
+// ---------------------------------------------------------------------------
+
+test "local_file.revoke unlinks, drops pending and repeats idempotently" {
+    let w = lf_session()
+    let _ = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    let _ = w.dispatch(lf_cmd(4, "local_file.verified", lf_verified_args(11, 6, 1)))
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+    let revoked = w.dispatch(lf_cmd(5, "local_file.revoke", lf_id_args(11)))
+    assert revoked.len() == 1
+    assert revoked[0].contains("\"status\":\"applied\"")
+    assert revoked[0].contains("\"file_id\":\"11\"")
+    assert w.device_catalog.owner(.File(11)).is_none()
+    let list = w.dispatch(lf_cmd(6, "local_file.list", lf_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+    assert list[0].contains("\"revision\":\"3\"")
+    // Repeating the revoke on the now-unknown file is an idempotent noop:
+    // same value reply, no revision bump.
+    let repeat = w.dispatch(lf_cmd(7, "local_file.revoke", lf_id_args(11)))
+    assert repeat[0].contains("\"status\":\"applied\"")
+    assert repeat[0].contains("\"file_id\":\"11\"")
+    let still = w.dispatch(lf_cmd(8, "local_file.list", lf_list_args(0, 10)))
+    assert still[0].contains("\"revision\":\"3\"")
+    // remove is the core alias of revoke.
+    let _ = w.dispatch(lf_cmd(9, "local_file.begin", lf_begin_args(12, "track", 43)))
+    let _ = w.dispatch(lf_cmd(10, "local_file.verified", lf_verified_args(12, 6, 2)))
+    let removed = w.dispatch(lf_cmd(11, "local_file.remove", lf_id_args(12)))
+    assert removed[0].contains("\"file_id\":\"12\"")
+    assert w.device_catalog.owner(.File(12)).is_none()
+}
+
+test "local_file.revoke drops a pending verification" {
+    let w = lf_session()
+    let _ = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    let _ = w.dispatch(lf_cmd(4, "local_file.revoke", lf_id_args(11)))
+    // The dropped ticket can never verify.
+    let stale = w.dispatch(lf_cmd(5, "local_file.verified", lf_verified_args(11, 6, 1)))
+    assert stale[0].contains("\"refusal\":\"stale_verification\"")
+    assert w.device_catalog.owner(.File(11)).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Restore
+// ---------------------------------------------------------------------------
+
+test "local_file.restore re-registers a host-verified copy and repeats idempotently" {
+    let w = lf_session()
+    let restored = w.dispatch(lf_cmd(3, "local_file.restore", lf_restore_args(11, "track", 42)))
+    assert restored.len() == 1
+    assert restored[0].contains("\"status\":\"applied\"")
+    assert restored[0].contains("\"file_id\":\"11\"")
+    assert restored[0].contains("\"linked\":true")
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+    let list = w.dispatch(lf_cmd(4, "local_file.list", lf_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"1\"")
+    assert list[0].contains("\"revision\":\"1\"")
+    // Re-restoring the same link is an idempotent noop: same reply, no bump.
+    let repeat = w.dispatch(lf_cmd(5, "local_file.restore", lf_restore_args(11, "track", 42)))
+    assert repeat[0].contains("\"linked\":true")
+    let again = w.dispatch(lf_cmd(6, "local_file.list", lf_list_args(0, 10)))
+    assert again[0].contains("\"revision\":\"1\"")
+}
+
+test "local_file.restore refuses a conflicting owner before any mutation" {
+    let w = lf_session()
+    let other: vehicoule.Item = .Track(vehicoule.Recording { id: 77 })
+    w.device_catalog.link(other, .File(11))?
+    let conflict = w.dispatch(lf_cmd(3, "local_file.restore", lf_restore_args(11, "track", 42)))
+    assert conflict[0].contains("\"refusal\":\"source_conflict\"")
+    assert w.device_catalog.owner(.File(11)) == .Some(other)
+    // Nothing was registered: the list stays empty at revision 0.
+    let list = w.dispatch(lf_cmd(4, "local_file.list", lf_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"0\"")
+    assert list[0].contains("\"revision\":\"0\"")
+    // Non-track items refuse.
+    let album = w.dispatch(lf_cmd(5, "local_file.restore", lf_restore_args(12, "album", 42)))
+    assert album[0].contains("\"refusal\":\"invalid_item\"")
+}
+
+test "local_file.restore relinks a revoked file and fences a different item" {
+    let w = lf_session()
+    let _ = w.dispatch(lf_cmd(3, "local_file.restore", lf_restore_args(11, "track", 42)))
+    let _ = w.dispatch(lf_cmd(4, "local_file.revoke", lf_id_args(11)))
+    assert w.device_catalog.owner(.File(11)).is_none()
+    // Cold-start style re-registration relinks the same file and item.
+    let restored = w.dispatch(lf_cmd(5, "local_file.restore", lf_restore_args(11, "track", 42)))
+    assert restored[0].contains("\"linked\":true")
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 42 })
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+    // Restoring under a different item refuses while the link is live.
+    let conflict = w.dispatch(lf_cmd(6, "local_file.restore", lf_restore_args(11, "track", 77)))
+    assert conflict[0].contains("\"refusal\":\"source_conflict\"")
+    assert w.device_catalog.owner(.File(11)) == .Some(item)
+}
+
+// ---------------------------------------------------------------------------
+// Revision fencing and list paging
+// ---------------------------------------------------------------------------
+
+test "local_file.list fences stale revisions across mutations" {
+    let w = lf_session()
+    let page = w.dispatch(lf_cmd(3, "local_file.list", lf_list_args(0, 10)))
+    assert page[0].contains("\"revision\":\"0\"")
+    let _ = w.dispatch(lf_cmd(4, "local_file.begin", lf_begin_args(11, "track", 42)))
+    // begin mutated the registry: revision 0 continuations refuse.
+    let stale = w.dispatch(lf_cmd(5, "local_file.list", lf_list_rev_args(0, 10, 0)))
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+    let _ = w.dispatch(lf_cmd(6, "local_file.verified", lf_verified_args(11, 6, 1)))
+    let fresh = w.dispatch(lf_cmd(7, "local_file.list", lf_list_rev_args(0, 10, 2)))
+    assert fresh[0].contains("\"status\":\"applied\"")
+    assert fresh[0].contains("\"revision\":\"2\"")
+    assert fresh[0].contains("\"total\":\"1\"")
+}
+
+test "local_file.list pages bounded rows in ascending file ID order" {
+    let w = lf_session()
+    // Link out of ascending order: 30, 10, 20.
+    let _ = w.dispatch(lf_cmd(3, "local_file.restore", lf_restore_args(30, "track", 40)))
+    let _ = w.dispatch(lf_cmd(4, "local_file.restore", lf_restore_args(10, "track", 10)))
+    let _ = w.dispatch(lf_cmd(5, "local_file.restore", lf_restore_args(20, "track", 20)))
+    let page1 = w.dispatch(lf_cmd(6, "local_file.list", lf_list_args(0, 2)))
+    assert page1[0].contains("\"total\":\"3\"")
+    assert page1[0].contains("\"has_more\":true")
+    assert page1[0].contains("\"revision\":\"3\"")
+    assert page1[0].contains("\"file_id\":\"10\"") && page1[0].contains("\"file_id\":\"20\"")
+    assert lf_find(page1[0], "\"file_id\":\"30\"") == std.u64.MAX
+    assert lf_find(page1[0], "\"file_id\":\"10\"") < lf_find(page1[0], "\"file_id\":\"20\"")
+    // The revision-fenced continuation returns exactly the remaining row.
+    let page2 = w.dispatch(lf_cmd(7, "local_file.list", lf_list_rev_args(2, 2, 3)))
+    assert page2[0].contains("\"status\":\"applied\"")
+    assert page2[0].contains("\"has_more\":false")
+    assert page2[0].contains("\"file_id\":\"30\"")
+    assert lf_find(page2[0], "\"file_id\":\"10\"") == std.u64.MAX
+    assert lf_find(page2[0], "\"file_id\":\"20\"") == std.u64.MAX
+    // Limits cap at MAX_BROWSE_PAGE (128); rows carry the item identity.
+    let capped = w.dispatch(lf_cmd(8, "local_file.list", lf_list_args(0, 1000)))
+    assert capped[0].contains("\"has_more\":false")
+    assert capped[0].contains("\"total\":\"3\"")
+    assert capped[0].contains("\"item\":{\"kind\":\"track\",\"id\":\"10\"}")
+    assert lf_find(capped[0], "\"file_id\":\"10\"") < lf_find(capped[0], "\"file_id\":\"20\"")
+    assert lf_find(capped[0], "\"file_id\":\"20\"") < lf_find(capped[0], "\"file_id\":\"30\"")
+}
+
+test "local_file.list drops stale entries whose catalog link is gone" {
+    let w = lf_session()
+    let _ = w.dispatch(lf_cmd(3, "local_file.begin", lf_begin_args(11, "track", 42)))
+    let _ = w.dispatch(lf_cmd(4, "local_file.verified", lf_verified_args(11, 6, 1)))
+    let list = w.dispatch(lf_cmd(5, "local_file.list", lf_list_args(0, 10)))
+    assert list[0].contains("\"total\":\"1\"")
+    assert list[0].contains("\"revision\":\"2\"")
+    // Simulate a host-side unlink outside the registry: the next list drops
+    // the stale entry and advances the revision so continuations re-read.
+    w.device_catalog.unlink(.File(11))
+    let dropped = w.dispatch(lf_cmd(6, "local_file.list", lf_list_args(0, 10)))
+    assert dropped[0].contains("\"total\":\"0\"")
+    assert dropped[0].contains("\"revision\":\"3\"")
+    // The stale entry is gone from the registry: a second read is clean and
+    // does not advance the revision again.
+    let clean = w.dispatch(lf_cmd(7, "local_file.list", lf_list_args(0, 10)))
+    assert clean[0].contains("\"revision\":\"3\"")
+    // A continuation fenced on the pre-drop revision now refuses.
+    let stale = w.dispatch(lf_cmd(8, "local_file.list", lf_list_rev_args(0, 10, 2)))
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+}

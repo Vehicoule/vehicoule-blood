@@ -1,0 +1,99 @@
+namespace rendercheck
+
+priv fn ev(kind: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0u32, a, b, t_ns }
+}
+
+priv fn sample(light: bool) -> Sample {
+    Sample { android: true, light, french: true, cover: ui.ImageId { raw: 1 }, frame: ui.ImageId.external(ui.ExternalSlot { raw: 1 }) }
+}
+
+priv fn switch_xy(w: ui.Scene<Msg>) -> (i32, i32) {
+    let id = ui.key("edge").child("viewport").child("probe").child("bar").child("switch")
+    let .Some(r) = w.rect_of(id) else { return (0, 0) }
+    (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
+}
+
+test "android route touch on switch toggles theme from both initial states" {
+    for light in [true, false] {
+        let app = sample(light)
+        let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step(app, mut sh, ui.OutlineText {})
+        let (cx, cy) = switch_xy(w)
+        assert cx != 0 && cy != 0
+        ui.android.route(mut w, mut app, ev(ui.engine.EV_DOWN, cx, cy, 1000u64))
+        ui.android.route(mut w, mut app, ev(ui.engine.EV_UP, cx, cy, 2000u64))
+        assert app.light == !light
+    }
+}
+
+test "android route cancel on switch prevents toggle" {
+    let app = sample(true)
+    let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let (cx, cy) = switch_xy(w)
+    assert cx != 0 && cy != 0
+    ui.android.route(mut w, mut app, ev(ui.engine.EV_DOWN, cx, cy, 1000u64))
+    ui.android.route(mut w, mut app, ev(ui.engine.EV_RESIZE, 6400, 12800, 1500u64))
+    ui.android.route(mut w, mut app, ev(ui.engine.EV_UP, cx, cy, 2000u64))
+    assert app.light
+}
+
+// Access.speak replaces non-ASCII bytes with '?'. Compare the UTF-8 bytes
+// passed to the host, including accents and the minus sign.
+priv fn wire_text(bytes: [u8], at: u32, len: u32, expected: str) -> bool {
+    let want: [u8] = expected
+    let start = at.to_u64()
+    if want.len != len.to_u64() || start + want.len > bytes.len { return false }
+    for i in 0..want.len {
+        if bytes[start + i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn visible_control(w: ui.Scene<Msg>, id: ui.Id, label: str, action: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.android.visible(w, mut nodes)
+    let bytes = ui.engine.SemTree.name_bytes(w.a11y.curr)
+    for node in nodes {
+        if node.id == id.bits {
+            return node.w > 0.0 && node.h > 0.0
+                && wire_text(bytes, node.label_at, node.label_len, label)
+                && wire_text(bytes, node.value_at, node.value_len, action)
+        }
+    }
+    false
+}
+
+// Exercise the wire format on both sides of the Android callback. The pinned
+// NativeActivity still drops the nodes before an accessibility service sees them.
+test "android exposes localized visible controls and routes semantic presses" {
+    let app = sample(false)
+    let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let bar = ui.key("edge").child("viewport").child("probe").child("bar")
+    let language = bar.child("language")
+    let size = bar.child("size")
+    let theme = bar.child("switch")
+    assert visible_control(w, language, "EN", "Passer en anglais")
+    assert visible_control(w, size, "A+", "Agrandir le texte")
+    assert visible_control(w, theme, "Zinc", "Activer le thème Zinc")
+    for id in [language, size, theme] {
+        let press = ui.engine.HostEvent {
+            kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_PRESS,
+            a: id.bits.to_u32().to_i32(), b: (id.bits >> 32u64).to_u32().to_i32(), t_ns: 1000
+        }
+        ui.android.route(mut w, mut app, press)
+        let _ = w.step(app, mut sh, ui.OutlineText {})
+    }
+    assert !app.french && app.large && app.light
+    assert visible_control(w, language, "FR", "Switch to French")
+    assert visible_control(w, size, "A−", "Decrease text size")
+    assert visible_control(w, theme, "Graphite", "Use Graphite theme")
+}

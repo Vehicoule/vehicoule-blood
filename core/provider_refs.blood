@@ -1,0 +1,109 @@
+namespace vehicoule
+
+/// Explicit one-to-one bindings between the opaque identities of the pinned
+/// plugin contract and device-local catalog entry IDs. Plugin IDs are the
+/// signed catalog `id` strings (contract §6, e.g. "org.vehicoule.ytm") and
+/// media IDs the plugin-scoped stable `providerId` strings (contract §5,
+/// e.g. a YTM videoId); both are opaque and possibly nonnumeric. Entry IDs
+/// are the device-local vehicoule.Provider id and the entry of
+/// vehicoule.Source.Stream.
+///
+/// Nothing is inferred: a binding exists only after an explicit bind call,
+/// opaque IDs compare as exact strings, and the plugin and media families
+/// stay independent. A conflicting bind fails without changing the registry;
+/// rebinding the same pair is a no-op.
+pub struct ProviderRefs {
+    priv plugins: Map<str, Provider>
+    priv providers: Map<Provider, str>
+    priv media: Map<PluginMedia, u64>
+    priv entries: Map<PluginEntry, str>
+}
+
+/// One opaque media ID under the plugin ID that scopes it.
+@derive(Eq, Hash)
+priv struct PluginMedia {
+    priv plugin: str
+    priv media: str
+}
+
+/// One stream entry under the plugin ID that scopes it.
+@derive(Eq, Hash)
+priv struct PluginEntry {
+    priv plugin: str
+    priv entry: u64
+}
+
+/// A bind conflicts with an existing different binding; the registry is
+/// unchanged. The variant names the side that already has a partner and
+/// `existing` names that partner.
+@derive(Eq)
+pub enum BindConflict {
+    /// The plugin ID already names another provider entry.
+    PluginBound { existing: Provider }
+    /// The provider entry already names another plugin ID.
+    ProviderBound { existing: str }
+    /// The plugin-scoped media ID already names another stream entry.
+    MediaBound { existing: u64 }
+    /// The stream entry already names another media ID under this plugin.
+    EntryBound { existing: str }
+}
+
+pub fn ProviderRefs.new() -> ProviderRefs {
+    ProviderRefs { plugins: Map.new(), providers: Map.new(), media: Map.new(), entries: Map.new() }
+}
+
+/// Bind an opaque plugin ID to an existing provider entry, in both
+/// directions. The same pair is a no-op; a plugin ID or entry already bound
+/// to a different partner fails with BindConflict and changes nothing.
+pub fn ProviderRefs.bind_provider(mut refs: ProviderRefs, move plugin: str, provider: Provider) fails { BindConflict } {
+    if refs.plugins.lookup(plugin) is .Some(existing) {
+        if existing != provider { fail .PluginBound { existing } }
+        return
+    }
+    if refs.providers.lookup(provider) is .Some(existing) {
+        if existing != plugin { fail .ProviderBound { existing } }
+        return
+    }
+    refs.providers.insert(provider, plugin.clone())
+    refs.plugins.insert(move plugin, provider)
+}
+
+/// The provider entry bound to a plugin ID, or .None.
+pub fn ProviderRefs.provider_for(refs: ProviderRefs, plugin: str) -> Option<Provider> {
+    refs.plugins.lookup(plugin)
+}
+
+/// The plugin ID bound to a provider entry, or .None.
+pub fn ProviderRefs.plugin_for(refs: ProviderRefs, provider: Provider) -> Option<str> {
+    refs.providers.lookup(provider)
+}
+
+/// Bind a plugin-scoped opaque media ID to an existing stream entry, in both
+/// directions. The same pair is a no-op; a media ID or entry already bound to
+/// a different partner under this plugin fails with BindConflict and changes
+/// nothing. Media IDs and entries are scoped per plugin, so another plugin
+/// binds the same strings and numbers independently.
+pub fn ProviderRefs.bind_media(mut refs: ProviderRefs, move plugin: str, move media: str, entry: u64) fails { BindConflict } {
+    let media_key = PluginMedia { plugin: plugin.clone(), media: media.clone() }
+    if refs.media.lookup(media_key) is .Some(existing) {
+        if existing != entry { fail .MediaBound { existing } }
+        return
+    }
+    let entry_key = PluginEntry { plugin: move plugin, entry }
+    if refs.entries.lookup(entry_key) is .Some(existing) {
+        if existing != media { fail .EntryBound { existing } }
+        return
+    }
+    refs.entries.insert(move entry_key, move media)
+    refs.media.insert(move media_key, entry)
+}
+
+/// The stream entry bound to a media ID under a plugin ID, or .None.
+pub fn ProviderRefs.entry_for(refs: ProviderRefs, plugin: str, media: str) -> Option<u64> {
+    refs.media.lookup(PluginMedia { plugin: plugin.clone(), media: media.clone() })
+}
+
+/// The media ID bound to a stream entry under a plugin ID, or .None.
+pub fn ProviderRefs.media_for(refs: ProviderRefs, plugin: str, entry: u64) -> Option<str> {
+    refs.entries.lookup(PluginEntry { plugin: plugin.clone(), entry })
+}

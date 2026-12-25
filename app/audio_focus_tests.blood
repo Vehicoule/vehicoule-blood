@@ -1,0 +1,183 @@
+namespace app
+
+/// Mint a fresh load through the application, like a host play request (D13).
+priv fn mint_load(mut app: Application, recording: u64) -> vehicoule.Load fails { vehicoule.QueueExhausted, NotFound } {
+    let entry = app.enqueue(vehicoule.Recording { id: recording })?
+    let .Some(playback) = app.play_music(entry) else { fail NotFound {} }
+    playback.load
+}
+
+test "transient loss pauses and the gain resumes the same load" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    assert focus.state() == .Idle
+    assert focus.load().is_none()
+    assert focus.apply(.Begin { load: a }) == .None
+    assert focus.state() == .Buffering { load: a }
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.state() == .Playing { load: a }
+    assert focus.apply(.Lost { load: a, kind: .Transient }) == .Pause
+    assert focus.state() == .Paused { load: a }
+    // A duck request cannot override an interruption.
+    assert focus.apply(.Lost { load: a, kind: .Duck }) == .None
+    assert focus.state() == .Paused { load: a }
+    assert focus.apply(.Gained { load: a }) == .Resume
+    assert focus.state() == .Playing { load: a }
+    assert focus.load() == .Some(a)
+    // The backend confirms the start; the state already accounts for it.
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.state() == .Playing { load: a }
+}
+
+test "permanent loss stops the load and a later gain never resumes it" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    let _ = focus.apply(.Begin { load: a })
+    let _ = focus.apply(.Started { load: a })
+    assert focus.apply(.Lost { load: a, kind: .Permanent }) == .Stop
+    assert focus.state() == .Halted { load: a }
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+    // A late start callback from the released backend is ignored.
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+    assert focus.apply(.Retire { load: a }) == .None
+    assert focus.state() == .Idle
+}
+
+test "ducking lowers the gain and the gain restores it" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(3))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    let _ = focus.apply(.Begin { load: a })
+    let _ = focus.apply(.Started { load: a })
+    assert focus.apply(.Lost { load: a, kind: .Duck }) == .Duck
+    assert focus.state() == .Ducked { load: a }
+    // A repeated ducking loss is silent.
+    assert focus.apply(.Lost { load: a, kind: .Duck }) == .None
+    assert focus.state() == .Ducked { load: a }
+    assert focus.apply(.Gained { load: a }) == .Restore
+    assert focus.state() == .Playing { load: a }
+    // A manual pause while ducked also blocks any later automatic resume.
+    assert focus.apply(.Lost { load: a, kind: .Duck }) == .Duck
+    assert focus.apply(.ManualPause { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+}
+
+test "a manual pause prevents the automatic resume on gain" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(4))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    let _ = focus.apply(.Begin { load: a })
+    let _ = focus.apply(.Started { load: a })
+    assert focus.apply(.Lost { load: a, kind: .Transient }) == .Pause
+    assert focus.apply(.ManualPause { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.state() == .Halted { load: a }
+    // A manual pause while playing blocks a later gain just the same.
+    let b = mint_load(mut app, 2)?
+    let _ = focus.apply(.Begin { load: b })
+    let _ = focus.apply(.Started { load: b })
+    assert focus.apply(.ManualPause { load: b }) == .None
+    assert focus.state() == .Halted { load: b }
+    assert focus.apply(.Gained { load: b }) == .None
+    assert focus.state() == .Halted { load: b }
+}
+
+test "an interruption during buffering keeps the load from starting" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(5))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    assert focus.apply(.Begin { load: a }) == .None
+    // A transient loss while buffering pauses before any audio started.
+    assert focus.apply(.Lost { load: a, kind: .Transient }) == .Pause
+    assert focus.state() == .Paused { load: a }
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.state() == .Paused { load: a }
+    assert focus.apply(.Gained { load: a }) == .Resume
+    assert focus.state() == .Playing { load: a }
+    assert focus.apply(.Started { load: a }) == .None
+    // A permanent loss while buffering stops the load before it starts.
+    let b = mint_load(mut app, 2)?
+    let _ = focus.apply(.Begin { load: b })
+    assert focus.apply(.Lost { load: b, kind: .Permanent }) == .Stop
+    assert focus.state() == .Halted { load: b }
+    assert focus.apply(.Started { load: b }) == .None
+    assert focus.apply(.Gained { load: b }) == .None
+    assert focus.state() == .Halted { load: b }
+    // A ducking loss while buffering starts the load at reduced gain.
+    let c = mint_load(mut app, 3)?
+    let _ = focus.apply(.Begin { load: c })
+    assert focus.apply(.Lost { load: c, kind: .Duck }) == .Duck
+    assert focus.state() == .Ducked { load: c }
+    assert focus.apply(.Started { load: c }) == .None
+    assert focus.state() == .Ducked { load: c }
+    assert focus.apply(.Gained { load: c }) == .Restore
+    assert focus.state() == .Playing { load: c }
+}
+
+test "a stale gain after a replacement changes nothing" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6))
+    let a = mint_load(mut app, 1)?
+    let b = mint_load(mut app, 2)?
+    let focus = AudioFocus.new()
+    let _ = focus.apply(.Begin { load: a })
+    let _ = focus.apply(.Started { load: a })
+    assert focus.apply(.Lost { load: a, kind: .Transient }) == .Pause
+    assert focus.state() == .Paused { load: a }
+    // The user picks another track: a fresh load replaces the paused one.
+    assert focus.apply(.Begin { load: b }) == .None
+    assert focus.state() == .Buffering { load: b }
+    // Late events for the replaced load are fenced by load identity.
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.apply(.Lost { load: a, kind: .Permanent }) == .None
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.apply(.ManualPause { load: a }) == .None
+    assert focus.apply(.Retire { load: a }) == .None
+    assert focus.state() == .Buffering { load: b }
+    // The new load holds focus; a gain for it is silent too.
+    assert focus.apply(.Gained { load: b }) == .None
+    assert focus.apply(.Started { load: b }) == .None
+    assert focus.state() == .Playing { load: b }
+}
+
+test "retired loads and repeated inputs are silent" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(7))
+    let a = mint_load(mut app, 1)?
+    let focus = AudioFocus.new()
+    // Events before any load are silent.
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.apply(.Lost { load: a, kind: .Transient }) == .None
+    assert focus.apply(.Started { load: a }) == .None
+    assert focus.apply(.ManualPause { load: a }) == .None
+    assert focus.apply(.Retire { load: a }) == .None
+    assert focus.state() == .Idle
+    let _ = focus.apply(.Begin { load: a })
+    let _ = focus.apply(.Started { load: a })
+    // A repeated Begin for the current load does not reset it.
+    assert focus.apply(.Begin { load: a }) == .None
+    assert focus.state() == .Playing { load: a }
+    // Retire forgets the load; its late events stay silent.
+    assert focus.apply(.Retire { load: a }) == .None
+    assert focus.state() == .Idle
+    assert focus.load().is_none()
+    assert focus.apply(.Gained { load: a }) == .None
+    assert focus.apply(.Lost { load: a, kind: .Duck }) == .None
+    assert focus.state() == .Idle
+}
+
+test "permanent loss while interrupted cancels automatic resume" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(34))
+    let load = mint_load(mut model, 1)?
+    let focus = AudioFocus.new()
+    let _ = focus.apply(.Begin { load })
+    assert focus.apply(.Lost { load, kind: .Transient }) == .Pause
+    assert focus.apply(.Lost { load, kind: .Permanent }) == .Stop
+    assert focus.apply(.Gained { load }) == .None
+    assert focus.state() == .Halted { load }
+}

@@ -1,0 +1,295 @@
+namespace app
+
+priv fn provider_lyrics_app(session: u64, track_id: u64) -> Application fails { vehicoule.QueueExhausted, NotFound } {
+    let sessions = vehicoule.Sessions.new(session)
+    let entry = sessions.enqueue(vehicoule.Recording { id: track_id })?
+    if sessions.play_music(entry).is_none() { fail NotFound {} }
+    Application.new(vehicoule.Library.new(), move sessions)
+}
+
+priv fn lrclib_provider(id: u64) -> vehicoule.Provider {
+    vehicoule.Provider { id }
+}
+
+/// Clouds record with synthetic data: synced and plain lyrics,
+/// LF line ends, no word sync.
+priv fn lrclib_synced_payload() -> str {
+    "{\"providerId\":\"19080\",\"trackName\":\"Clouds\",\"artistName\":\"Example\",\"albumName\":\"Sky\",\"durationMs\":232000,\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"Silver clouds\",\"syncedLyrics\":\"[00:00.05] Silver clouds\\n[00:06.51] Over the rooftops\\n\"}"
+}
+
+/// Pluie-shaped record carrying enhanced-LRC word tags and CRLF line
+/// ends, with the fixture's hasWordSync flag set.
+priv fn lrclib_word_sync_payload() -> str {
+    "{\"providerId\":\"1022169\",\"trackName\":\"Pluie\",\"artistName\":\"Example\",\"albumName\":\"Météo\",\"durationMs\":232000,\"instrumental\":false,\"hasWordSync\":true,\"plainLyrics\":\"Lève-toi quand il pleut\",\"syncedLyrics\":\"[00:14.88] <00:14.88>Lève-<00:15.13>toi <00:15.26>quand <00:15.54>il <00:15.65>pleut\\r\\n[00:16.50] Le matin arrive\\r\\n\"}"
+}
+
+/// The fixture's Pluie shape: hasWordSync set but no word tags inside
+/// syncedLyrics, CRLF line ends. Word timings live in lyricsfile, which the
+/// contract does not carry, so no word entries may appear.
+priv fn lrclib_crlf_payload() -> str {
+    "{\"providerId\":\"1022169\",\"trackName\":\"Pluie\",\"artistName\":\"Example\",\"durationMs\":232000,\"instrumental\":false,\"hasWordSync\":true,\"plainLyrics\":null,\"syncedLyrics\":\"[00:14.88] Lève-toi quand il pleut\\r\\n[00:16.50] Le matin arrive\\r\\n\"}"
+}
+
+/// The fixture's Time record: instrumental with null lyric fields.
+priv fn lrclib_instrumental_payload() -> str {
+    "{\"providerId\":\"1042070\",\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"Inception (Music from the Motion Picture)\",\"durationMs\":232000,\"instrumental\":true,\"hasWordSync\":false,\"plainLyrics\":null,\"syncedLyrics\":null}"
+}
+
+priv fn lrclib_plain_payload() -> str {
+    "{\"providerId\":\"7\",\"trackName\":\"Plain Song\",\"artistName\":\"Artist\",\"durationMs\":232000,\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"line one\\nline two\",\"syncedLyrics\":null}"
+}
+
+/// No lyric fields and no instrumental marker; optional keys are absent.
+priv fn lrclib_missing_payload() -> str {
+    "{\"providerId\":\"8\",\"trackName\":\"No Lyrics\",\"artistName\":\"Artist\",\"instrumental\":false,\"plainLyrics\":null,\"syncedLyrics\":null}"
+}
+
+priv fn lrclib_blank_payload() -> str {
+    "{\"providerId\":\"9\",\"trackName\":\"Blank\",\"artistName\":\"Artist\",\"instrumental\":false,\"plainLyrics\":\"   \",\"syncedLyrics\":\"\\n  \"}"
+}
+
+test "parse_provider_lyrics classifies each guest output shape" {
+    let synced = parse_provider_lyrics(lrclib_synced_payload())?
+    let .Synced { timeline, word_sync } = synced else { fail NotFound {} }
+    assert !word_sync
+    assert timeline.lines().len() == 2
+    let .Some(first) = timeline.line_at(50) else { fail NotFound {} }
+    assert first.text == "Silver clouds"
+
+    let worded = parse_provider_lyrics(lrclib_word_sync_payload())?
+    let .Synced { timeline: worded_timeline, word_sync: flagged } = worded else { fail NotFound {} }
+    assert flagged
+    let .Some(line) = worded_timeline.line_at(14880) else { fail NotFound {} }
+    assert line.text == "Lève-toi quand il pleut"
+    assert line.words.len() == 5
+    let .Some(word) = worded_timeline.word_at(15650) else { fail NotFound {} }
+    assert word.text == "pleut"
+
+    assert parse_provider_lyrics(lrclib_instrumental_payload())? == .Instrumental
+    let plain = parse_provider_lyrics(lrclib_plain_payload())?
+    let .Unsynced { text } = plain else { fail NotFound {} }
+    assert text == "line one\nline two"
+    assert parse_provider_lyrics(lrclib_missing_payload())? == .Missing
+    assert parse_provider_lyrics(lrclib_blank_payload())? == .Missing
+    // An absent hasWordSync key claims no word sync.
+    let minimal = parse_provider_lyrics("{\"instrumental\":false,\"syncedLyrics\":\"[00:01]hi\"}")?
+    let .Synced { word_sync: absent_flag, .. } = minimal else { fail NotFound {} }
+    assert !absent_flag
+}
+
+/// True when the payload fails with std.json.Bad specifically; an oversized
+/// synced source propagates instead.
+priv fn provider_lyrics_bad(payload: str) -> bool fails { vehicoule.LrcTooLarge } {
+    let _ = try {
+        parse_provider_lyrics(payload)?
+    } catch {
+        std.json.Bad { .. } => return true
+        _ => ?
+    }
+    false
+}
+
+test "malformed payloads fail with std.json.Bad" {
+    let garbage = provider_lyrics_bad("not json")?
+    let wrong_type = provider_lyrics_bad("{\"instrumental\":\"yes\"}")?
+    let empty = provider_lyrics_bad("")?
+    assert garbage && wrong_type && empty
+    assert provider_lyrics_bad("{}")?
+    assert provider_lyrics_bad("{\"instrumental\":true}{}")?
+    assert provider_lyrics_bad("{\"instrumental\":true,\"instrumental\":false}")?
+}
+
+test "a synced payload applies the timeline with the word-sync flag" {
+    let app = provider_lyrics_app(1, 1)?
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let reply = app.receive_provider_lyrics(mut coordinator, request, provider, lrclib_synced_payload())?
+    let .Applied { load, word_sync } = reply else { fail NotFound {} }
+    assert load == request.load
+    assert !word_sync
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(6510) else { fail NotFound {} }
+    assert line.text == "Over the rooftops"
+    assert coordinator.current().is_none()
+}
+
+test "enhanced word tags survive into the applied timeline" {
+    let app = provider_lyrics_app(2, 2)?
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let reply = app.receive_provider_lyrics(mut coordinator, request, provider, lrclib_word_sync_payload())?
+    let .Applied { word_sync, .. } = reply else { fail NotFound {} }
+    assert word_sync
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(14880) else { fail NotFound {} }
+    assert line.text == "Lève-toi quand il pleut"
+    assert line.words.len() == 5
+    let .Some(word) = timeline.word_at(15650) else { fail NotFound {} }
+    assert word.text == "pleut"
+    let .Some(word) = timeline.word_at(14880) else { fail NotFound {} }
+    assert word.text == "Lève-"
+    // CRLF line ends parse like the fixture records them.
+    let .Some(second) = timeline.line_at(16500) else { fail NotFound {} }
+    assert second.text == "Le matin arrive"
+}
+
+test "the fixture word-sync flag never invents word entries" {
+    let app = provider_lyrics_app(3, 3)?
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let reply = app.receive_provider_lyrics(mut coordinator, request, provider, lrclib_crlf_payload())?
+    let .Applied { word_sync, .. } = reply else { fail NotFound {} }
+    assert word_sync
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(14880) else { fail NotFound {} }
+    assert line.text == "Lève-toi quand il pleut"
+    // hasWordSync is true but syncedLyrics carries no word tags: the flag is
+    // preserved and no word timings are fabricated.
+    assert line.words.is_empty()
+    assert timeline.word_at(15000).is_none()
+}
+
+test "an instrumental payload stops the chain with no lyrics" {
+    let app = provider_lyrics_app(4, 4)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let _ = app.receive_lrc(request.load, "[00:01]old")?
+    assert app.lyrics().is_some()
+    let reply = app.receive_provider_lyrics(mut coordinator, request, provider, lrclib_instrumental_payload())?
+    let .Instrumental { load } = reply else { fail NotFound {} }
+    assert load == request.load
+    assert app.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "a plain-only payload stops the chain as unsynced without inventing timings" {
+    let app = provider_lyrics_app(5, 5)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let _ = app.receive_lrc(request.load, "[00:01]old")?
+    assert app.lyrics().is_some()
+    let reply = app.receive_provider_lyrics(mut coordinator, request, provider, lrclib_plain_payload())?
+    let .Unsynced { load, text } = reply else { fail NotFound {} }
+    assert load == request.load
+    assert text == "line one\nline two"
+    // No timeline is built from plain text.
+    assert app.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "missing and blank lyric fields advance the chain as unavailable" {
+    let app = provider_lyrics_app(6, 6)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    let first = app.receive_provider_lyrics(mut coordinator, request, a, lrclib_missing_payload())?
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    let second = app.receive_provider_lyrics(mut coordinator, next_request, b, lrclib_blank_payload())?
+    let .Ended { load, failure } = second else { fail NotFound {} }
+    assert load == request.load
+    assert failure == .Unavailable
+    assert app.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "oversized synced lyrics advance the chain as unavailable" {
+    let app = provider_lyrics_app(7, 7)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let big = std.text.repeat("[00:01]x\\n", 30000)
+    assert big.len() > vehicoule.MAX_SOURCE_BYTES
+    let payload = "{\"instrumental\":false,\"syncedLyrics\":\"$big\"}"
+    let first = app.receive_provider_lyrics(mut coordinator, request, a, payload)?
+    let .Fetch { request: next_request, provider: next } = first else { fail NotFound {} }
+    assert next == b
+    let second = app.receive_provider_lyrics(mut coordinator, next_request, b, lrclib_synced_payload())?
+    assert second == .Applied { load: request.load, word_sync: false }
+}
+
+test "stale and unexpected callbacks are ignored before decoding" {
+    let app = provider_lyrics_app(8, 8)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    // A cancelled request never decodes its payload: malformed JSON would
+    // fail the test if the guard did not run first.
+    assert coordinator.cancel(request)
+    assert app.receive_provider_lyrics(mut coordinator, request, a, "not json")? == .Ignored
+    // A provider that is not awaited is ignored, and the chain stays live.
+    let .Some(.Fetch { request: live, provider: awaited }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert app.receive_provider_lyrics(mut coordinator, live, b, lrclib_synced_payload())? == .Ignored
+    assert app.lyrics().is_none()
+    assert coordinator.is_current(live)
+    assert app.receive_provider_lyrics(mut coordinator, live, awaited, lrclib_synced_payload())? == .Applied { load: live.load, word_sync: false }
+}
+
+test "a stale load retires the request and ignores the payload" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(9))
+    let entry = model.enqueue(vehicoule.Recording { id: 9 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = coordinator.begin(first.load, [a]) else { fail NotFound {} }
+    let .Some(second) = model.play_music(entry) else { fail NotFound {} }
+    assert first.load != second.load
+    assert model.receive_provider_lyrics(mut coordinator, request, provider, lrclib_synced_payload())? == .Ignored
+    assert model.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "paused or video playback ignores provider payloads" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(10))
+    let entry = model.enqueue(vehicoule.Recording { id: 10 })?
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(song) = model.play_music(entry) else { fail NotFound {} }
+    let .Some(.Fetch { request, provider }) = model.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    assert model.pause(song.load)
+    assert model.receive_provider_lyrics(mut coordinator, request, provider, lrclib_synced_payload())? == .Ignored
+    assert coordinator.current().is_none()
+    // Video playback retires the request the same way.
+    let .Some(song) = model.play_music(entry) else { fail NotFound {} }
+    let .Some(.Fetch { request: video_request, provider: video_provider }) = model.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let .Some(_) = model.play_video(vehicoule.Cut { id: 1 }) else { fail NotFound {} }
+    assert model.receive_provider_lyrics(mut coordinator, video_request, video_provider, lrclib_synced_payload())? == .Ignored
+    assert model.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "a superseded request cannot apply its payload" {
+    let app = provider_lyrics_app(11, 11)?
+    let a = lrclib_provider(1)
+    let b = lrclib_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request: old_request, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let .Some(.Fetch { request: new_request, provider: next }) = app.begin_lyrics(mut coordinator, [b]) else { fail NotFound {} }
+    assert next == b
+    assert app.receive_provider_lyrics(mut coordinator, old_request, a, lrclib_synced_payload())? == .Ignored
+    assert app.lyrics().is_none()
+    assert app.receive_provider_lyrics(mut coordinator, new_request, b, lrclib_synced_payload())? == .Applied { load: new_request.load, word_sync: false }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(50) else { fail NotFound {} }
+    assert line.text == "Silver clouds"
+}
+
+test "a malformed payload on a current request fails with std.json.Bad" {
+    let app = provider_lyrics_app(12, 12)?
+    let a = lrclib_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let result = try app.receive_provider_lyrics(mut coordinator, request, provider, "not json")
+    assert result.is_err()
+}

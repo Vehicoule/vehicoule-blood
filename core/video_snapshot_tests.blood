@@ -1,0 +1,216 @@
+namespace vehicoule
+
+priv fn rich_video_catalog() -> VideoCatalog {
+    let catalog = VideoCatalog.new()
+    let ordered_film = Film { id: 10 }
+    let empty_film = Film { id: 11 }
+    let unknown_film = Film { id: 12 }
+    assert catalog.put_film(ordered_film)
+    assert catalog.put_film(empty_film)
+    assert catalog.put_film(unknown_film)
+    assert catalog.set_film_cuts(ordered_film, [Cut { id: 102 }, Cut { id: 101 }])
+    assert catalog.set_film_cuts(empty_film, [])
+
+    let series = Series { id: 20 }
+    let empty_series = Series { id: 21 }
+    let other_series = Series { id: 22 }
+    assert catalog.put_series(series)
+    assert catalog.put_series(empty_series)
+    assert catalog.put_series(other_series)
+    let empty_season = Season { id: 30 }
+    let unknown_season = Season { id: 31 }
+    let ordered_season = Season { id: 32 }
+    assert catalog.put_season(series, unknown_season)
+    assert catalog.put_season(series, empty_season)
+    assert catalog.put_season(other_series, ordered_season)
+    assert catalog.set_episodes(empty_season, [])
+
+    let unknown_episode = Episode { id: 40 }
+    let empty_episode = Episode { id: 41 }
+    let ordered_episode = Episode { id: 42 }
+    assert catalog.set_episodes(ordered_season, [ordered_episode, unknown_episode, empty_episode])
+    assert catalog.set_episode_cuts(ordered_episode, [Cut { id: 502 }, Cut { id: 501 }])
+    assert catalog.set_episode_cuts(empty_episode, [])
+    catalog
+}
+
+priv fn reject_video_snapshot(data: str) {
+    assert (try VideoCatalog.decode(data)).is_err()
+}
+
+test "video snapshot round-trips an empty catalog deterministically" {
+    let catalog = VideoCatalog.new()
+    let expected = "{\"version\":1,\"films\":[],\"series\":[]}"
+    assert catalog.encode() == expected
+    assert catalog.encode() == expected
+    let restored = VideoCatalog.decode(expected)?
+    assert restored.encode() == expected
+}
+
+test "video snapshot encoding preserves insertion order and unknown versus empty lists" {
+    let catalog = VideoCatalog.new()
+    assert catalog.put_film(Film { id: 2 })
+    assert catalog.put_film(Film { id: 1 })
+    assert catalog.set_film_cuts(Film { id: 2 }, [])
+    assert catalog.put_series(Series { id: 4 })
+    assert catalog.put_series(Series { id: 3 })
+    assert catalog.put_season(Series { id: 4 }, Season { id: 8 })
+    assert catalog.set_episodes(Season { id: 8 }, [])
+    let expected = "{\"version\":1,\"films\":[{\"id\":2,\"cuts\":[]},{\"id\":1,\"cuts\":null}],\"series\":[{\"id\":4,\"seasons\":[{\"id\":8,\"episodes\":[]}]},{\"id\":3,\"seasons\":[]}]}"
+    assert catalog.encode() == expected
+    let restored = VideoCatalog.decode(expected)?
+    assert restored.encode() == expected
+    assert restored.film_cuts(Film { id: 1 }).is_none()
+    let .Some(film_cuts) = restored.film_cuts(Film { id: 2 }) else { fail NotFound {} }
+    assert film_cuts.is_empty()
+    assert restored.episodes(Season { id: 8 }) is .Some(items) && items.is_empty()
+}
+
+test "video snapshot round-trip preserves nested order, lists and ownership indexes" {
+    let catalog = rich_video_catalog()
+    let data = catalog.encode()
+    let restored = VideoCatalog.decode(data)?
+    assert restored.encode() == data
+
+    assert restored.film_cuts(Film { id: 12 }).is_none()
+    let .Some(empty_film_cuts) = restored.film_cuts(Film { id: 11 }) else { fail NotFound {} }
+    assert empty_film_cuts.is_empty()
+    let .Some(film_cuts) = restored.film_cuts(Film { id: 10 }) else { fail NotFound {} }
+    assert film_cuts.len() == 2 && film_cuts[0] == Cut { id: 102 } && film_cuts[1] == Cut { id: 101 }
+
+    let .Some(seasons) = restored.seasons(Series { id: 20 }) else { fail NotFound {} }
+    assert seasons.len() == 2 && seasons[0] == Season { id: 31 } && seasons[1] == Season { id: 30 }
+    assert restored.seasons(Series { id: 21 }).is_none()
+    assert restored.episodes(Season { id: 31 }).is_none()
+    let .Some(empty_episodes) = restored.episodes(Season { id: 30 }) else { fail NotFound {} }
+    assert empty_episodes.is_empty()
+    let .Some(episodes) = restored.episodes(Season { id: 32 }) else { fail NotFound {} }
+    assert episodes.len() == 3
+    assert episodes[0] == Episode { id: 42 } && episodes[1] == Episode { id: 40 } && episodes[2] == Episode { id: 41 }
+
+    assert restored.episode_cuts(Episode { id: 40 }).is_none()
+    let .Some(empty_cuts) = restored.episode_cuts(Episode { id: 41 }) else { fail NotFound {} }
+    assert empty_cuts.is_empty()
+    let .Some(episode_cuts) = restored.episode_cuts(Episode { id: 42 }) else { fail NotFound {} }
+    assert episode_cuts.len() == 2 && episode_cuts[0] == Cut { id: 502 } && episode_cuts[1] == Cut { id: 501 }
+
+    assert restored.season_series(Season { id: 31 }) == .Some(Series { id: 20 })
+    assert restored.season_series(Season { id: 32 }) == .Some(Series { id: 22 })
+    assert restored.episode_season(Episode { id: 42 }) == .Some(Season { id: 32 })
+    assert restored.cut_owner(Cut { id: 101 }) == .Some(.Film(Film { id: 10 }))
+    assert restored.cut_owner(Cut { id: 501 }) == .Some(.Episode(Episode { id: 42 }))
+    assert restored.cut_owner(Cut { id: 999 }).is_none()
+}
+
+test "video snapshot restore rebuilds indexes used by public mutations" {
+    let restored = VideoCatalog.decode(rich_video_catalog().encode())?
+    assert !restored.put_film(Film { id: 10 })
+    assert !restored.put_series(Series { id: 20 })
+    assert !restored.put_season(Series { id: 22 }, Season { id: 31 })
+    assert restored.put_season(Series { id: 20 }, Season { id: 33 })
+    assert restored.set_episodes(Season { id: 31 }, [Episode { id: 43 }])
+    assert restored.set_episode_cuts(Episode { id: 43 }, [Cut { id: 503 }])
+    assert !restored.set_episode_cuts(Episode { id: 43 }, [Cut { id: 503 }, Cut { id: 101 }])
+    let .Some(cuts) = restored.episode_cuts(Episode { id: 43 }) else { fail NotFound {} }
+    assert cuts.len() == 1 && cuts[0] == Cut { id: 503 }
+    assert restored.cut_owner(Cut { id: 101 }) == .Some(.Film(Film { id: 10 }))
+    assert restored.set_film_cuts(Film { id: 12 }, [Cut { id: 504 }])
+    assert restored.cut_owner(Cut { id: 504 }) == .Some(.Film(Film { id: 12 }))
+}
+
+test "video snapshot keeps numeric IDs independent across identity types" {
+    let catalog = VideoCatalog.new()
+    assert catalog.put_film(Film { id: 1 })
+    assert catalog.put_series(Series { id: 1 })
+    assert catalog.put_season(Series { id: 1 }, Season { id: 1 })
+    assert catalog.set_episodes(Season { id: 1 }, [Episode { id: 1 }])
+    assert catalog.set_film_cuts(Film { id: 1 }, [Cut { id: 1 }])
+    assert catalog.set_episode_cuts(Episode { id: 1 }, [])
+    let restored = VideoCatalog.decode(catalog.encode())?
+    assert restored.encode() == catalog.encode()
+    assert restored.season_series(Season { id: 1 }) == .Some(Series { id: 1 })
+    assert restored.episode_season(Episode { id: 1 }) == .Some(Season { id: 1 })
+    assert restored.cut_owner(Cut { id: 1 }) == .Some(.Film(Film { id: 1 }))
+}
+
+test "video snapshot decoder treats absent optional lists as unknown" {
+    let data = "{\"version\":1,\"films\":[{\"id\":1}],\"series\":[{\"id\":2,\"seasons\":[{\"id\":3}]}]}"
+    let catalog = VideoCatalog.decode(data)?
+    assert catalog.film_cuts(Film { id: 1 }).is_none()
+    assert catalog.episodes(Season { id: 3 }).is_none()
+    assert catalog.encode() == "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":null}],\"series\":[{\"id\":2,\"seasons\":[{\"id\":3,\"episodes\":null}]}]}"
+}
+
+test "video snapshot decoder rejects malformed JSON, versions and unknown fields" {
+    let valid = "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":[2]}],\"series\":[{\"id\":3,\"seasons\":[{\"id\":4,\"episodes\":[{\"id\":5,\"cuts\":[6]}]}]}]}"
+    assert (try VideoCatalog.decode(valid)).is_ok()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        "${valid} {}",
+        valid.replace("\"version\":1", "\"version\":0"),
+        valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        valid.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        valid.replace("{\"id\":1,", "{\"id\":1,\"extra\":true,"),
+        valid.replace("{\"id\":3,", "{\"id\":3,\"extra\":true,"),
+        valid.replace("{\"id\":4,", "{\"id\":4,\"extra\":true,"),
+        valid.replace("{\"id\":5,", "{\"id\":5,\"extra\":true,"),
+        valid.replace("{\"id\":5,", "{\"id\":5,\"id\":5,")
+    ] {
+        reject_video_snapshot(bad)
+    }
+}
+
+test "video snapshot decoder rejects missing required fields and wrong types" {
+    for bad in [
+        "{\"version\":1,\"films\":[]}",
+        "{\"version\":1,\"series\":[]}",
+        "{\"films\":[],\"series\":[]}",
+        "{\"version\":1,\"films\":null,\"series\":[]}",
+        "{\"version\":1,\"films\":[],\"series\":null}",
+        "{\"version\":1,\"films\":[{\"cuts\":null}],\"series\":[]}",
+        "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":{}}],\"series\":[]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":null}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"episodes\":null}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":{}}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"cuts\":null}]}]}]}"
+    ] {
+        reject_video_snapshot(bad)
+    }
+}
+
+test "video snapshot decoder rejects duplicate film, series and season IDs" {
+    for bad in [
+        "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":null},{\"id\":1,\"cuts\":null}],\"series\":[]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[]},{\"id\":1,\"seasons\":[]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":null},{\"id\":2,\"episodes\":null}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":3,\"episodes\":null}]},{\"id\":2,\"seasons\":[{\"id\":3,\"episodes\":null}]}]}"
+    ] {
+        reject_video_snapshot(bad)
+    }
+}
+
+test "video snapshot decoder rejects duplicate episodes and episode ownership" {
+    for bad in [
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":3,\"cuts\":null},{\"id\":3,\"cuts\":null}]}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":4,\"cuts\":null}]},{\"id\":3,\"episodes\":[{\"id\":4,\"cuts\":null}]}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":5,\"cuts\":null}]}]},{\"id\":2,\"seasons\":[{\"id\":3,\"episodes\":[{\"id\":5,\"cuts\":null}]}]}]}"
+    ] {
+        reject_video_snapshot(bad)
+    }
+}
+
+test "video snapshot decoder rejects duplicate cuts and cut ownership" {
+    for bad in [
+        "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":[2,2]}],\"series\":[]}",
+        "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":[2]},{\"id\":2,\"cuts\":[2]}],\"series\":[]}",
+        "{\"version\":1,\"films\":[{\"id\":1,\"cuts\":[2]}],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":3,\"cuts\":[2]}]}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":3,\"cuts\":[4]},{\"id\":4,\"cuts\":[4]}]}]}]}",
+        "{\"version\":1,\"films\":[],\"series\":[{\"id\":1,\"seasons\":[{\"id\":2,\"episodes\":[{\"id\":3,\"cuts\":[5,5]}]}]}]}"
+    ] {
+        reject_video_snapshot(bad)
+    }
+}

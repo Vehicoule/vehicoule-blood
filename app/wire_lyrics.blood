@@ -1,0 +1,114 @@
+namespace app
+
+// Bounded, chunked lyrics.project for API v1 (Wave 6).
+//
+// The host pushes lyrics for the current active music load as ordered UTF-8
+// chunks. Each command carries one chunk, so the wire decoder stays at
+// MAX_WIRE_COMMAND_BYTES per command while a transfer can total
+// MAX_WIRE_LYRICS_BYTES. The session stages chunks for exactly one load and
+// format until the final chunk arrives, then applies the assembled text
+// through LyricsProjection with a single host-validated source.
+//
+// Args: {load:{session,serial}, text, format:"synced"|"plain",
+//        start:"<utf8 byte offset>", final:bool}
+// Reply value: {lyrics_status:"pending"|"synced"|"plain"|"unavailable",
+//               received_bytes:"<decimal>"}
+//
+// The op is read-only for the wire event stream and for checkpoints: every
+// reply carries a null change, no event is emitted, no seq is consumed, and
+// the durable bridge classifies the op as non-mutating so the checkpoint is
+// never written. The raw lyrics text is never echoed.
+//
+// Refusals: stale_load when the chunk does not target the current active
+// music load, stale_request when a chunk does not continue the staged
+// transfer (wrong offset, missing staging, or a load/format change
+// mid-transfer), and lyrics_too_large when a chunk would push the transfer
+// past MAX_WIRE_LYRICS_BYTES.
+
+/// Total UTF-8 byte bound for one lyrics.project transfer. Matches
+/// MAX_PLAIN_BYTES and vehicoule.MAX_SOURCE_BYTES so both formats stay
+/// inside the projection's own budgets.
+pub const MAX_WIRE_LYRICS_BYTES: u64 = 262144
+
+/// The single host-validated lyrics source for wire lyrics.project. The op
+/// carries no provider id: the host validates the source out of band, and
+/// the projection chain runs with exactly this one provider so the begin
+/// step and the receive step always agree on the awaited source.
+pub const WIRE_LYRICS_SOURCE_ID: u64 = 1
+
+/// Chunks staged for one in-flight lyrics.project transfer. Bound to a
+/// single load and format; discarded when the final chunk arrives.
+priv struct WireLyricsStaging {
+    priv load: WireLoad
+    priv format: WireLyricsFormat
+    priv text: str
+    priv received: u64
+}
+
+/// Apply one lyrics.project chunk against the session. The caller has already
+/// enforced the envelope, session match, request-id dedupe, ready gate and
+/// the attached client generation.
+pub fn WireSession.dispatch_lyrics_project(mut w: WireSession, id: u64, s: u64, args: WireLyricsProject) -> Vec<str> {
+    // The chunk must target the current active music load.
+    let .Some(active) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+    if active.playing is .Video { return [wire_refused(id, s, .StaleLoad)] }
+    let current = WireLoad { session: s, serial: active.load.serial_number() }
+    if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+
+    // Ordered chunks: start 0 resets the transfer; any other start must
+    // continue the staged bytes for the same load and format exactly.
+    if args.start == 0 {
+        w.lyrics_staging = .Some(WireLyricsStaging {
+            load: args.load, format: args.format, text: "", received: 0
+        })
+    }
+    let taken = std.mem.take(mut w.lyrics_staging)
+    let .Some(staging) = taken else { return [wire_refused(id, s, .StaleRequest)] }
+    if staging.load != args.load || staging.format != args.format {
+        w.lyrics_staging = .Some(move staging)
+        return [wire_refused(id, s, .StaleRequest)]
+    }
+    if staging.received != args.start {
+        w.lyrics_staging = .Some(move staging)
+        return [wire_refused(id, s, .StaleRequest)]
+    }
+    if args.text.len() > MAX_WIRE_LYRICS_BYTES - staging.received {
+        w.lyrics_staging = .Some(move staging)
+        return [wire_refused(id, s, .LyricsTooLarge)]
+    }
+    staging.text.push(args.text)
+    staging.received += args.text.len()
+    let total = staging.received
+
+    if !args.final {
+        w.lyrics_staging = .Some(move staging)
+        return [wire_lyrics_project(id, s, "pending", total)]
+    }
+
+    // Final chunk: the staging is discarded and the assembled text is applied
+    // through the projection with the single host-validated source. The
+    // settled projection state for the active load becomes the reply status.
+    let format = staging.format
+    let provider = vehicoule.Provider { id: WIRE_LYRICS_SOURCE_ID }
+    let projection = std.mem.replace(mut w.lyrics_projection, LyricsProjection.new())
+    let status = "unavailable"
+    let pending_request: Option<LyricsRequest> = match projection.begin(w.model, [provider]) {
+        .Some(.Fetch { request, .. }) => .Some(request)
+        _ => .None
+    }
+    if pending_request is .Some(req) {
+        if format == .Synced {
+            let _ = projection.receive_synced(mut w.model, req, provider, staging.text)
+        } else {
+            let text = std.mem.take(mut staging.text)
+            let _ = projection.receive_plain(mut w.model, req, provider, move text)
+        }
+        status = match projection.project(w.model) {
+            .Some(.Synced { .. }) => "synced"
+            .Some(.Plain { .. }) => "plain"
+            _ => "unavailable"
+        }
+    }
+    w.lyrics_projection = move projection
+    [wire_lyrics_project(id, s, status, total)]
+}

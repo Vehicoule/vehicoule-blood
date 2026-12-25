@@ -1,0 +1,92 @@
+namespace vehicoule
+
+priv fn video_at(cut: u64, ms: u64) -> PortableProgress { .Video { cut: Cut { id: cut }, ms: ms } }
+
+priv fn passage_at(edition: u64, section: u64, offset: u64) -> PortableProgress {
+    .Passage { edition: Edition { id: edition }, passage: Passage { section: section, offset: offset } }
+}
+
+priv fn page_at(edition: u64, layout: u64, page: u64) -> PortableProgress {
+    .Page { layout: Layout { edition: Edition { id: edition }, id: layout }, page: page }
+}
+
+test "equal edits resolve to the shared value" {
+    let base = video_at(1, 100)
+    let edited = video_at(1, 250)
+    assert merge_progress(.Some(base), .Some(edited), .Some(edited)) == .Resolved { progress: .Some(edited) }
+    assert merge_progress(.Some(base), .Some(base), .Some(base)) == .Resolved { progress: .Some(base) }
+    assert merge_progress(.Some(base), .None, .None) == .Resolved { progress: .None }
+    assert merge_progress(.None, .None, .None) == .Resolved { progress: .None }
+}
+
+test "a unilateral change resolves to the changed side" {
+    let base = video_at(1, 100)
+    assert merge_progress(.Some(base), .Some(video_at(1, 250)), .Some(base)) == .Resolved { progress: .Some(video_at(1, 250)) }
+    assert merge_progress(.Some(base), .Some(base), .Some(video_at(1, 250))) == .Resolved { progress: .Some(video_at(1, 250)) }
+    assert merge_progress(.None, .None, .Some(video_at(2, 10))) == .Resolved { progress: .Some(video_at(2, 10)) }
+    assert merge_progress(.None, .Some(passage_at(1, 0, 5)), .None) == .Resolved { progress: .Some(passage_at(1, 0, 5)) }
+}
+
+test "divergent edits to one slot conflict" {
+    let base = passage_at(1, 0, 10)
+    assert merge_progress(.Some(base), .Some(passage_at(1, 0, 20)), .Some(passage_at(1, 1, 0))) == .Conflict
+    assert merge_progress(.Some(base), .Some(passage_at(1, 0, 20)), .Some(passage_at(1, 0, 30))) == .Conflict
+    let page_base = page_at(1, 10, 3)
+    assert merge_progress(.Some(page_base), .Some(page_at(1, 10, 5)), .Some(page_at(1, 10, 9))) == .Conflict
+    assert merge_progress(.None, .Some(video_at(1, 10)), .Some(video_at(1, 20))) == .Conflict
+}
+
+test "a rewind is a valid edit and no position order breaks a tie" {
+    let base = video_at(1, 100)
+    assert merge_progress(.Some(base), .Some(video_at(1, 30)), .Some(base)) == .Resolved { progress: .Some(video_at(1, 30)) }
+    assert merge_progress(.Some(base), .Some(video_at(1, 30)), .Some(video_at(1, 300))) == .Conflict
+    assert merge_progress(.Some(base), .Some(video_at(1, 300)), .Some(video_at(1, 30))) == .Conflict
+    assert merge_progress(.Some(base), .Some(video_at(1, 30)), .Some(video_at(1, 60))) == .Conflict
+}
+
+test "an explicit clear survives an unchanged side" {
+    let base = video_at(1, 100)
+    assert merge_progress(.Some(base), .None, .Some(base)) == .Resolved { progress: .None }
+    assert merge_progress(.Some(base), .Some(base), .None) == .Resolved { progress: .None }
+    assert merge_progress(.Some(base), .None, .Some(video_at(1, 250))) == .Conflict
+    assert merge_progress(.Some(base), .Some(video_at(1, 250)), .None) == .Conflict
+    let page_base = page_at(1, 10, 3)
+    assert merge_progress(.Some(page_base), .None, .Some(page_base)) == .Resolved { progress: .None }
+}
+
+test "separate cuts, editions and layouts never merge across slots" {
+    assert video_at(1, 100) != video_at(2, 100)
+    assert video_at(1, 100).slot() != video_at(2, 100).slot()
+    assert passage_at(1, 0, 5).slot() != passage_at(2, 0, 5).slot()
+    assert page_at(1, 10, 3).slot() != page_at(1, 11, 3).slot()
+    assert page_at(1, 10, 3).slot() != passage_at(1, 0, 3).slot()
+    assert merge_progress(.Some(video_at(1, 100)), .Some(video_at(1, 100)), .Some(video_at(2, 100))) == .Conflict
+    assert merge_progress(.Some(video_at(1, 100)), .Some(video_at(2, 50)), .Some(video_at(2, 50))) == .Conflict
+}
+
+test "slot ignores the position but keeps the cut, edition or layout" {
+    assert video_at(1, 100).slot() == .Video { cut: Cut { id: 1 } }
+    assert video_at(1, 999).slot() == .Video { cut: Cut { id: 1 } }
+    assert passage_at(3, 1, 2).slot() == .Passage { edition: Edition { id: 3 } }
+    assert passage_at(3, 9, 9).slot() == .Passage { edition: Edition { id: 3 } }
+    assert page_at(3, 7, 4).slot() == .Page { layout: Layout { edition: Edition { id: 3 }, id: 7 } }
+}
+
+test "reading passages and pages merge by the same rules" {
+    let base = passage_at(1, 0, 10)
+    assert merge_progress(.Some(base), .Some(base), .Some(passage_at(1, 2, 40))) == .Resolved { progress: .Some(passage_at(1, 2, 40)) }
+    assert merge_progress(.Some(base), .Some(passage_at(1, 2, 40)), .Some(passage_at(1, 2, 40))) == .Resolved { progress: .Some(passage_at(1, 2, 40)) }
+    let page_base = page_at(1, 10, 3)
+    assert merge_progress(.Some(page_base), .Some(page_base), .Some(page_at(1, 10, 8))) == .Resolved { progress: .Some(page_at(1, 10, 8)) }
+    assert merge_progress(.Some(page_base), .Some(page_at(1, 10, 1)), .Some(page_base)) == .Resolved { progress: .Some(page_at(1, 10, 1)) }
+}
+
+test "the outcome does not depend on which side is left or right" {
+    let base = video_at(1, 100)
+    let forward = video_at(1, 250)
+    let rewind = video_at(1, 40)
+    assert merge_progress(.Some(base), .Some(forward), .Some(rewind)) == merge_progress(.Some(base), .Some(rewind), .Some(forward))
+    assert merge_progress(.Some(base), .Some(forward), .Some(base)) == merge_progress(.Some(base), .Some(base), .Some(forward))
+    assert merge_progress(.Some(base), .None, .Some(forward)) == merge_progress(.Some(base), .Some(forward), .None)
+    assert merge_progress(.Some(base), .None, .Some(base)) == merge_progress(.Some(base), .Some(base), .None)
+}

@@ -1,0 +1,108 @@
+namespace rendercheck
+
+priv const LIST_ROWS: u64 = 10000
+priv const LIST_ROW_PT: f32 = 24.0
+priv const LIST_VIEW_PT: f32 = 480.0
+priv const LIST_OVER_PT: f32 = 48.0
+priv const LIST_CAP: u64 = 10064
+/// Upper bound on realized rows and total decl nodes; viewport shows ~20 rows + overscan.
+priv const LIST_BOUND: u64 = 64
+
+@derive(Copy, Eq)
+priv enum ListMsg { Noop }
+
+priv struct ListApp {
+    list: ui.VList
+}
+
+priv fn list_make_app() -> ListApp {
+    let hs: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..LIST_ROWS {
+        hs.push(ui.engine.units(LIST_ROW_PT))
+        heads.push(false)
+    }
+    ListApp { list: ui.VList.from(LIST_CAP, 64, hs, heads, LIST_VIEW_PT, LIST_OVER_PT) }
+}
+
+priv fn list_draw(s: ListApp, mut v: ui.View<ListMsg>) {
+    let at = s.list.shown()
+    v.col("list_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.list("list_rows", ui.Box { w: .Fill, h: .Fixed(LIST_VIEW_PT) }, at, |mut v| {
+            for r in at.first..at.end {
+                v.item(r, "row", ui.Font.body())
+            }
+        })
+    }
+}
+
+priv fn list_on(mut _s: ListApp, move _msg: ListMsg, move cmds: ui.Cmds<ListMsg>) -> ui.Cmds<ListMsg> {
+    cmds
+}
+
+/// Total nodes in the current frame's declaration (containers + realized rows).
+priv fn list_node_count(w: ui.Scene<ListMsg>) -> u64 {
+    w.slab.v.decl.len()
+}
+
+test "virtual list realizes a small bounded window of 10000 rows at the top" {
+    let app = list_make_app()
+    let w = ui.Scene.open<ListMsg>(64, 800.0, LIST_VIEW_PT)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    w.prefer(.Instant)
+
+    let k1 = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert !(k1 is .Idle)
+
+    let at = app.list.shown()
+    assert at.count == LIST_ROWS
+    assert at.first == 0u64
+    let realized = at.end - at.first
+    assert realized > 0u64 && realized <= LIST_BOUND
+    assert list_node_count(w) <= LIST_BOUND
+
+    // Settled: no pending work on a second step with no changes.
+    let k2 = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert k2 is .Idle
+}
+
+test "virtual list keeps a bounded stable window after scrolling near the end" {
+    let app = list_make_app()
+    let w = ui.Scene.open<ListMsg>(64, 800.0, LIST_VIEW_PT)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    w.prefer(.Instant)
+
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+
+    // Scroll to the maximum offset: the viewport sits on the last rows.
+    let total_pt = LIST_ROW_PT * LIST_ROWS.to_f32()
+    let max_off = total_pt - LIST_VIEW_PT
+    assert app.list.scroll_to(ui.engine.units(max_off))
+    w.invalidate()
+
+    let k1 = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert !(k1 is .Idle)
+
+    let at1 = app.list.shown()
+    assert at1.count == LIST_ROWS
+    assert at1.end == LIST_ROWS
+    assert at1.first >= LIST_ROWS - 100u64
+    let realized1 = at1.end - at1.first
+    assert realized1 > 0u64 && realized1 <= LIST_BOUND
+    let nodes1 = list_node_count(w)
+    assert nodes1 <= LIST_BOUND
+
+    // Stable: a second step with no changes yields the same window and node count, and idle.
+    let k2 = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert k2 is .Idle
+    let at2 = app.list.shown()
+    assert at2.first == at1.first && at2.end == at1.end
+    assert list_node_count(w) == nodes1
+
+    // A tick input with no motion also settles to idle with the same window.
+    w.input_with(mut app, ui.Input.Tick { now_ns: 16_000_000u64 }, list_draw, list_on)
+    let k3 = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert k3 is .Idle
+    let at3 = app.list.shown()
+    assert at3.first == at1.first && at3.end == at1.end
+}

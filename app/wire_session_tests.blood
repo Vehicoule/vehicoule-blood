@@ -1,0 +1,900 @@
+namespace app
+
+test "dispatch requires negotiation and does not let a foreign session consume request ids" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let attach = "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+    assert w.dispatch(attach)[0].contains("not_ready")
+    let hello = attach.replace("attach", "hello").replace("\"1\"", "\"2\"")
+    assert w.dispatch(hello.replace("\"6\"", "\"7\""))[0].contains("stale_client")
+    assert w.dispatch(hello)[0].contains("applied")
+    assert w.dispatch(hello)[0].contains("duplicate_request")
+    assert w.dispatch(attach.replace("\"1\"", "\"3\""))[0].contains("\"generation\":\"1\"")
+}
+
+test "only current backend confirmation emits a position event" {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let entry = w.model.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(p) = w.model.play_music(entry) else { assert false; return }
+    let .Some(first) = w.model.seek(p.load, 12) else { assert false; return }
+    let .Some(second) = w.model.seek(p.load, 34) else { assert false; return }
+    assert w.confirm(first, 12).is_none()
+    let .Some(event) = w.confirm(second, 35) else { assert false; return }
+    assert event.contains("\"seq\":\"1\"") && event.contains("\"seek_serial\":\"2\"")
+    assert w.confirm(second, 36).is_none()
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.position_ms == 35
+}
+
+// Build a command envelope for the wired session (session id 6, client generation 1).
+priv fn wired_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn wired_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn wired_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+/// Set up a wired session: hello + attach, returning the session ready for client commands.
+priv fn wired_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(wired_hello(1))
+    let _ = w.dispatch(wired_attach(2))
+    w
+}
+
+test "save.set applies saved and unsaved changes with matching events" {
+    let w = wired_session()
+    let save_cmd = wired_cmd(3, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}")
+    let replies = w.dispatch(save_cmd)
+    assert replies.len() == 2
+    assert replies[0].contains("\"status\":\"applied\"")
+    assert replies[0].contains("\"change\":{\"kind\":\"saved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}")
+    assert replies[1].contains("\"kind\":\"event\"")
+    assert replies[1].contains("\"seq\":\"1\"")
+    assert replies[1].contains("\"change\":{\"kind\":\"saved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}")
+
+    // Repeated save is a no-op with no event.
+    let repeat = w.dispatch(wired_cmd(4, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert repeat.len() == 1
+    assert repeat[0].contains("\"change\":null")
+
+    // Unsave emits an unsaved change and event.
+    let unsave = w.dispatch(wired_cmd(5, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}"))
+    assert unsave.len() == 2
+    assert unsave[0].contains("\"change\":{\"kind\":\"unsaved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}")
+    assert unsave[1].contains("\"seq\":\"2\"")
+    assert unsave[1].contains("\"change\":{\"kind\":\"unsaved\",\"item\":{\"kind\":\"track\",\"id\":\"42\"}}")
+
+    // Repeated unsave is a no-op.
+    let repeat_unsave = w.dispatch(wired_cmd(6, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}"))
+    assert repeat_unsave.len() == 1
+    assert repeat_unsave[0].contains("\"change\":null")
+}
+
+test "save.set refuses stale client and preserves playback on unsave" {
+    let w = wired_session()
+    let entry = w.model.enqueue(vehicoule.Recording { id: 42 })?
+    let .Some(p) = w.model.play_music(entry) else { assert false; return }
+    let _ = w.model.position(p.load, 5000)
+    let _ = w.model.set_favorite(.Track(vehicoule.Recording { id: 42 }), true)
+    let _ = w.model.save(.Track(vehicoule.Recording { id: 42 }))
+
+    // D30: unsave while playing leaves active load, favorite, and position intact.
+    let unsave = w.dispatch(wired_cmd(3, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}"))
+    assert unsave.len() == 2
+    assert unsave[0].contains("\"kind\":\"unsaved\"")
+    let .Some(after) = w.model.active() else { assert false; return }
+    assert after.load == p.load
+    assert after.position_ms == 5000
+    assert w.model.is_favorite(.Track(vehicoule.Recording { id: 42 }))
+
+    // Stale client is refused.
+    let stale = wired_cmd(4, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}")
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    assert w.dispatch(stale)[0].contains("stale_client")
+}
+
+test "playback.play without entry uses selection and allocates a fresh load" {
+    let w = wired_session()
+
+    // No selection yet: stale_load.
+    let no_sel = w.dispatch(wired_cmd(3, "playback.play", "{}"))
+    assert no_sel.len() == 1
+    assert no_sel[0].contains("stale_load")
+
+    // Enqueue, play, then pause to set a selection without active playback.
+    let entry = w.model.enqueue(vehicoule.Recording { id: 42 })?
+    let .Some(p) = w.model.play_music(entry) else { assert false; return }
+    assert w.model.pause(p.load)
+    assert w.model.active().is_none()
+    assert w.model.selected() == .Some(entry)
+
+    // playback.play with no entry uses the selected entry and allocates a fresh load.
+    let play = w.dispatch(wired_cmd(4, "playback.play", "{}"))
+    assert play.len() == 2
+    assert play[0].contains("\"status\":\"applied\"")
+    assert play[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":{\"kind\":\"track\",\"id\":\"42\"}")
+    assert play[0].contains("\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"")
+    assert play[1].contains("\"kind\":\"event\"")
+    assert play[1].contains("\"seq\":\"1\"")
+    assert play[1].contains("\"change\":{\"kind\":\"playback\"")
+
+    // The new load differs from the retired one.
+    let .Some(now) = w.model.active() else { assert false; return }
+    assert now.load != p.load
+}
+
+test "playback.play with entry looks up the exact queue occurrence" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 1 })?
+    let _ = w.model.enqueue(vehicoule.Recording { id: 2 })?
+
+    // Entry not in queue: stale_load.
+    let missing = w.dispatch(wired_cmd(3, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"99\"}}"))
+    assert missing.len() == 1
+    assert missing[0].contains("stale_load")
+
+    // Wrong session: stale_load.
+    let wrong_session = w.dispatch(wired_cmd(4, "playback.play", "{\"entry\":{\"session\":\"99\",\"serial\":\"1\"}}"))
+    assert wrong_session.len() == 1
+    assert wrong_session[0].contains("stale_load")
+
+    // Valid entry: applied with event.
+    let play = w.dispatch(wired_cmd(5, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    assert play.len() == 2
+    assert play[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+    assert play[1].contains("\"seq\":\"1\"")
+
+    // Duplicate occurrences are distinct: play the first occurrence of the same track.
+    let _ = w.model.enqueue(vehicoule.Recording { id: 2 })?
+    let play_dup = w.dispatch(wired_cmd(6, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"}}"))
+    assert play_dup.len() == 2
+    assert play_dup[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+    assert play_dup[1].contains("\"seq\":\"2\"")
+}
+
+test "playback.pause retires the load and rejects stale load" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 42 })?
+    let play = w.dispatch(wired_cmd(3, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+
+    // Extract the load serial from the play result.
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Pause with wrong load: stale_load.
+    let wrong = w.dispatch(wired_cmd(4, "playback.pause", "{\"load\":{\"session\":\"6\",\"serial\":\"999\"}}"))
+    assert wrong.len() == 1
+    assert wrong[0].contains("stale_load")
+
+    // Pause with correct load: applied with null playing/active + event.
+    let pause_args = "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"
+    let pause = w.dispatch(wired_cmd(5, "playback.pause", pause_args))
+    assert pause.len() == 2
+    assert pause[0].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+    assert pause[1].contains("\"seq\":\"2\"")
+    assert pause[1].contains("\"change\":{\"kind\":\"playback\",\"playing\":null,\"active\":null}")
+    assert w.model.active().is_none()
+
+    // Pause again with the retired load: stale_load.
+    let stale = w.dispatch(wired_cmd(6, "playback.pause", pause_args))
+    assert stale.len() == 1
+    assert stale[0].contains("stale_load")
+}
+
+test "playback.next and previous walk the queue with boundary noop" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 1 })?
+    let _ = w.model.enqueue(vehicoule.Recording { id: 2 })?
+    let _ = w.model.enqueue(vehicoule.Recording { id: 3 })?
+
+    // Start playing the first entry.
+    let play = w.dispatch(wired_cmd(3, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Next walks to the second entry.
+    let next_args = "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"
+    let next = w.dispatch(wired_cmd(4, "playback.next", next_args))
+    assert next.len() == 2
+    assert next[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+    assert next[1].contains("\"seq\":\"2\"")
+
+    // Next again walks to the third entry.
+    let .Some(active2) = w.model.active() else { assert false; return }
+    let serial2 = active2.load.serial_number()
+    let next2 = w.dispatch(wired_cmd(5, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial2}\"}}"))
+    assert next2.len() == 2
+    assert next2[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"3\"}")
+    assert next2[1].contains("\"seq\":\"3\"")
+
+    // At the boundary (repeat off): noop, no event, active load preserved.
+    let .Some(active3) = w.model.active() else { assert false; return }
+    let serial3 = active3.load.serial_number()
+    let boundary = w.dispatch(wired_cmd(6, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial3}\"}}"))
+    assert boundary.len() == 1
+    assert boundary[0].contains("\"change\":null")
+    let .Some(still) = w.model.active() else { assert false; return }
+    assert still.load == active3.load
+
+    // Previous walks back.
+    let prev = w.dispatch(wired_cmd(7, "playback.previous", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial3}\"}}"))
+    assert prev.len() == 2
+    assert prev[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"2\"}")
+    assert prev[1].contains("\"seq\":\"4\"")
+}
+
+test "playback.next and previous wrap with repeat all and handle duplicates" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 1 })?
+    let _ = w.model.enqueue(vehicoule.Recording { id: 1 })?
+    let _ = w.model.set_repeat(.All)
+
+    // Play the first occurrence.
+    let play = w.dispatch(wired_cmd(3, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Next walks to the duplicate occurrence (same track, different entry).
+    let next = w.dispatch(wired_cmd(4, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert next.len() == 2
+    assert next[0].contains("\"playing\":{\"kind\":\"track\",\"id\":\"1\"}")
+    let .Some(active2) = w.model.active() else { assert false; return }
+    assert active2.load != active.load
+
+    // Next at the end wraps to the first occurrence (Repeat.All).
+    let serial2 = active2.load.serial_number()
+    let wrap = w.dispatch(wired_cmd(5, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial2}\"}}"))
+    assert wrap.len() == 2
+    let .Some(active3) = w.model.active() else { assert false; return }
+    assert active3.load != active2.load
+
+    // Previous at the start wraps to the last occurrence (Repeat.All).
+    let serial3 = active3.load.serial_number()
+    let wrap_back = w.dispatch(wired_cmd(6, "playback.previous", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial3}\"}}"))
+    assert wrap_back.len() == 2
+}
+
+test "playback.next and previous refuse stale load and stale client" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 1 })?
+    let play = w.dispatch(wired_cmd(3, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+
+    // Wrong load: stale_load.
+    let wrong = w.dispatch(wired_cmd(4, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"999\"}}"))
+    assert wrong.len() == 1
+    assert wrong[0].contains("stale_load")
+
+    // Stale client: stale_client.
+    let stale_client = wired_cmd(5, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}")
+        .replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+    assert w.dispatch(stale_client)[0].contains("stale_client")
+
+    // No active playback: stale_load.
+    let _ = w.model.pause(active.load)
+    let no_active = w.dispatch(wired_cmd(6, "playback.next", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert no_active.len() == 1
+    assert no_active[0].contains("stale_load")
+}
+
+test "seq is strictly monotonic across mixed favorite save and playback events" {
+    let w = wired_session()
+    let _ = w.model.enqueue(vehicoule.Recording { id: 42 })?
+
+    // favorite.set → seq 1
+    let fav = w.dispatch(wired_cmd(3, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert fav.len() == 2
+    assert fav[1].contains("\"seq\":\"1\"")
+
+    // save.set → seq 2
+    let save = w.dispatch(wired_cmd(4, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert save.len() == 2
+    assert save[1].contains("\"seq\":\"2\"")
+
+    // playback.play → seq 3
+    let play = w.dispatch(wired_cmd(5, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert play.len() == 2
+    assert play[1].contains("\"seq\":\"3\"")
+
+    // playback.pause → seq 4
+    let .Some(active) = w.model.active() else { assert false; return }
+    let serial = active.load.serial_number()
+    let pause = w.dispatch(wired_cmd(6, "playback.pause", "{\"load\":{\"session\":\"6\",\"serial\":\"${serial}\"}}"))
+    assert pause.len() == 2
+    assert pause[1].contains("\"seq\":\"4\"")
+
+    // save.set (unsave) → seq 5
+    let unsave = w.dispatch(wired_cmd(7, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}"))
+    assert unsave.len() == 2
+    assert unsave[1].contains("\"seq\":\"5\"")
+}
+
+test "queue.enqueue mints distinct occurrences for duplicate recordings" {
+    let w = wired_session()
+    let first = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    assert first.len() == 2
+    assert first[0].contains("\"status\":\"applied\"")
+    assert first[0].contains("\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"queue_len\":\"1\"}")
+    assert first[1].contains("\"kind\":\"event\"")
+    assert first[1].contains("\"seq\":\"1\"")
+    assert first[1].contains("\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"queue_len\":\"1\"}")
+
+    // The same recording again mints a distinct occurrence with its own serial.
+    let second = w.dispatch(wired_cmd(4, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    assert second.len() == 2
+    assert second[0].contains("\"entry\":{\"session\":\"6\",\"serial\":\"2\"}")
+    assert second[0].contains("\"queue_len\":\"2\"")
+    assert second[1].contains("\"seq\":\"2\"")
+    assert w.model.queue().len() == 2
+}
+
+test "queue.list reports occurrences selected and active without consuming seq" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(wired_cmd(4, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let _ = w.dispatch(wired_cmd(5, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let play = w.dispatch(wired_cmd(6, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    assert play.len() == 2
+
+    // One reply, no event: entries keep duplicate occurrences distinct.
+    let list = w.dispatch(wired_cmd(7, "queue.list", "{}"))
+    assert list.len() == 1
+    assert list[0].contains("\"status\":\"applied\"")
+    assert list[0].contains("\"change\":null")
+    assert list[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"},{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\"}]")
+    assert list[0].contains("\"selected\":{\"session\":\"6\",\"serial\":\"2\"}")
+    assert list[0].contains("\"active\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"position_ms\":\"0\"}")
+
+    // queue.list emitted no event and consumed no seq: the next change is seq 5.
+    let fav = w.dispatch(wired_cmd(8, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert fav.len() == 2
+    assert fav[1].contains("\"seq\":\"5\"")
+}
+
+test "queue.list on an empty queue reports null selected and active" {
+    let w = wired_session()
+    let list = w.dispatch(wired_cmd(3, "queue.list", "{}"))
+    assert list.len() == 1
+    assert list[0].contains("\"entries\":[]")
+    assert list[0].contains("\"selected\":null")
+    assert list[0].contains("\"active\":null")
+}
+
+test "queue.remove deletes only the targeted duplicate occurrence" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(wired_cmd(4, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(wired_cmd(5, "queue.enqueue", "{\"track_id\":\"42\"}"))
+
+    // Missing and foreign occurrences are refused as stale_load.
+    let missing = w.dispatch(wired_cmd(6, "queue.remove", "{\"entry\":{\"session\":\"6\",\"serial\":\"99\"}}"))
+    assert missing.len() == 1
+    assert missing[0].contains("stale_load")
+    let foreign = w.dispatch(wired_cmd(7, "queue.remove", "{\"entry\":{\"session\":\"99\",\"serial\":\"1\"}}"))
+    assert foreign.len() == 1
+    assert foreign[0].contains("stale_load")
+
+    // Removing the middle duplicate leaves the other two occurrences intact.
+    let removed = w.dispatch(wired_cmd(8, "queue.remove", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    assert removed.len() == 2
+    assert removed[0].contains("\"change\":{\"kind\":\"removed\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"queue_len\":\"2\"}")
+    assert removed[1].contains("\"seq\":\"4\"")
+    assert removed[1].contains("\"change\":{\"kind\":\"removed\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"queue_len\":\"2\"}")
+
+    // The remaining duplicates keep their distinct identities.
+    let list = w.dispatch(wired_cmd(9, "queue.list", "{}"))
+    assert list[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\"}]")
+
+    // The removed occurrence stays refused.
+    let again = w.dispatch(wired_cmd(10, "queue.remove", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    assert again.len() == 1
+    assert again[0].contains("stale_load")
+}
+
+test "queue.enqueue reports not_ready when the queue serial is exhausted" {
+    let data = "{\"version\":1,\"last_entry\":18446744073709551614,\"tracks\":[],\"shuffled\":false,\"original\":[],\"repeat\":\"off\",\"selected\":0,\"music_ms\":0,\"videos\":[],\"passages\":[],\"pages\":[]}"
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(data, 6)?))
+    let _ = w.dispatch(wired_hello(1))
+    let _ = w.dispatch(wired_attach(2))
+    let replies = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    assert replies.len() == 1
+    assert replies[0].contains("\"kind\":\"error\"")
+    assert replies[0].contains("\"error\":\"not_ready\"")
+}
+
+test "library.saved_page pages saved items with revision and favorite flags" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    let _ = w.dispatch(wired_cmd(4, "save.set", "{\"item\":{\"kind\":\"album\",\"id\":\"7\"},\"value\":true}"))
+    let _ = w.dispatch(wired_cmd(5, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+
+    // First page: one row, has_more, and the current revision as a decimal string.
+    let first = w.dispatch(wired_cmd(6, "library.saved_page", "{\"start\":\"0\",\"limit\":\"1\"}"))
+    assert first.len() == 1
+    assert first[0].contains("\"status\":\"applied\"")
+    assert first[0].contains("\"change\":null")
+    assert first[0].contains("\"revision\":\"3\"")
+    assert first[0].contains("\"total\":\"2\"")
+    assert first[0].contains("\"has_more\":true")
+    assert first[0].contains("\"rows\":[{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"favorite\":true}]")
+
+    // Second page continues in stable order without has_more.
+    let second = w.dispatch(wired_cmd(7, "library.saved_page", "{\"start\":\"1\",\"limit\":\"1\"}"))
+    assert second.len() == 1
+    assert second[0].contains("\"has_more\":false")
+    assert second[0].contains("\"rows\":[{\"item\":{\"kind\":\"album\",\"id\":\"7\"},\"favorite\":false}]")
+
+    // A matching revision continues the read.
+    let continued = w.dispatch(wired_cmd(8, "library.saved_page", "{\"start\":\"1\",\"limit\":\"1\",\"revision\":\"3\"}"))
+    assert continued.len() == 1
+    assert continued[0].contains("\"status\":\"applied\"")
+    assert continued[0].contains("\"revision\":\"3\"")
+
+    // saved_page reads emit no event and consume no seq: the next change is seq 4.
+    let fav = w.dispatch(wired_cmd(9, "favorite.set", "{\"item\":{\"kind\":\"book\",\"id\":\"5\"},\"value\":true}"))
+    assert fav.len() == 2
+    assert fav[1].contains("\"seq\":\"4\"")
+}
+
+test "library.saved_page refuses a stale revision after save.set mutates the library" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    let page = w.dispatch(wired_cmd(4, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\"}"))
+    assert page[0].contains("\"revision\":\"1\"")
+    assert page[0].contains("\"total\":\"1\"")
+
+    // A save.set mutation bumps the generation; the old revision is refused.
+    let _ = w.dispatch(wired_cmd(5, "save.set", "{\"item\":{\"kind\":\"album\",\"id\":\"7\"},\"value\":true}"))
+    let stale = w.dispatch(wired_cmd(6, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"1\"}"))
+    assert stale.len() == 1
+    assert stale[0].contains("\"status\":\"refused\"")
+    assert stale[0].contains("\"refusal\":\"stale_revision\"")
+
+    // The current revision reads the mutated library fine.
+    let fresh = w.dispatch(wired_cmd(7, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\",\"revision\":\"2\"}"))
+    assert fresh.len() == 1
+    assert fresh[0].contains("\"status\":\"applied\"")
+    assert fresh[0].contains("\"total\":\"2\"")
+}
+
+test "library.saved_page caps the page at MAX_BROWSE_PAGE" {
+    let w = wired_session()
+    for i in 0..(MAX_BROWSE_PAGE + 10) {
+        let _ = w.model.save(.Album(i))
+    }
+    let first = w.dispatch(wired_cmd(3, "library.saved_page", "{\"start\":\"0\",\"limit\":\"1000\"}"))
+    assert first.len() == 1
+    assert first[0].contains("\"total\":\"138\"")
+    assert first[0].contains("\"has_more\":true")
+    assert first[0].split("\"favorite\":").len() == MAX_BROWSE_PAGE + 1
+
+    // The remaining rows fit on the next page without has_more.
+    let rest = w.dispatch(wired_cmd(4, "library.saved_page", "{\"start\":\"128\",\"limit\":\"1000\"}"))
+    assert rest[0].contains("\"has_more\":false")
+    assert rest[0].split("\"favorite\":").len() == 11
+}
+
+test "queue and saved_page ops refuse a stale client" {
+    let w = wired_session()
+    let cases: Vec<str> = [
+        wired_cmd(3, "queue.list", "{}"),
+        wired_cmd(4, "queue.enqueue", "{\"track_id\":\"42\"}"),
+        wired_cmd(5, "queue.remove", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"),
+        wired_cmd(6, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\"}")
+    ]
+    for cmd in cases {
+        let stale = cmd.replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+        let replies = w.dispatch(stale)
+        assert replies.len() == 1
+        assert replies[0].contains("stale_client")
+    }
+}
+
+test "playlist.create and playlist.list allocate fresh IDs trim names and refuse blanks" {
+    let w = wired_session()
+
+    // Empty list emits no event and consumes no seq.
+    let empty = w.dispatch(wired_cmd(3, "playlist.list", "{}"))
+    assert empty.len() == 1
+    assert empty[0].contains("\"change\":null")
+    assert empty[0].contains("\"playlists\":[]")
+
+    // Blank and whitespace-only names are refused as invalid_name without mutating state.
+    let blank = w.dispatch(wired_cmd(4, "playlist.create", "{\"name\":\"\"}"))
+    assert blank.len() == 1 && blank[0].contains("\"refusal\":\"invalid_name\"")
+    let ws = w.dispatch(wired_cmd(5, "playlist.create", "{\"name\":\"   \\t\\n \"}"))
+    assert ws.len() == 1 && ws[0].contains("\"refusal\":\"invalid_name\"")
+
+    // Creating a playlist mints fresh ID 1, revision 1, trims the name, and emits seq 1.
+    let created = w.dispatch(wired_cmd(6, "playlist.create", "{\"name\":\"  Road Trip  \"}"))
+    assert created.len() == 2
+    assert created[0].contains("\"change\":{\"kind\":\"playlist_created\",\"playlist\":\"1\",\"name\":\"Road Trip\",\"revision\":\"1\"}")
+    assert created[1].contains("\"seq\":\"1\"")
+    assert created[1].contains("\"change\":{\"kind\":\"playlist_created\",\"playlist\":\"1\",\"name\":\"Road Trip\",\"revision\":\"1\"}")
+
+    // Creating a second playlist skips pre-existing IDs in the model.
+    let _ = w.model.create_playlist(vehicoule.Playlist { id: 10 }, "Imported")
+    let second = w.dispatch(wired_cmd(7, "playlist.create", "{\"name\":\"Night\"}"))
+    assert second.len() == 2
+    assert second[0].contains("\"playlist\":\"11\"")
+    assert second[1].contains("\"seq\":\"2\"")
+
+    let listed = w.dispatch(wired_cmd(8, "playlist.list", "{}"))
+    assert listed.len() == 1
+    assert listed[0].contains("{\"id\":\"1\",\"name\":\"Road Trip\",\"revision\":\"1\",\"count\":\"0\"}")
+    assert listed[0].contains("{\"id\":\"10\",\"name\":\"Imported\",\"revision\":\"2\",\"count\":\"0\"}")
+    assert listed[0].contains("{\"id\":\"11\",\"name\":\"Night\",\"revision\":\"3\",\"count\":\"0\"}")
+}
+
+test "playlist.add playlist.page playlist.move and playlist.remove preserve duplicate occurrences" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "playlist.create", "{\"name\":\"Mix\"}"))
+
+    // Add track 42 twice and track 7 once, advancing revision each time (1 -> 2 -> 3 -> 4).
+    let a1 = w.dispatch(wired_cmd(4, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"1\"}"))
+    assert a1.len() == 2
+    assert a1[0].contains("\"change\":{\"kind\":\"playlist_added\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"revision\":\"2\"}")
+    assert a1[1].contains("\"seq\":\"2\"")
+
+    let a2 = w.dispatch(wired_cmd(5, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"2\"}"))
+    assert a2.len() == 2
+    assert a2[0].contains("\"entry\":{\"session\":\"6\",\"serial\":\"2\"}")
+    assert a2[0].contains("\"track_id\":\"42\",\"revision\":\"3\"")
+
+    let a3 = w.dispatch(wired_cmd(6, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"7\",\"revision\":\"3\"}"))
+    assert a3.len() == 2
+    assert a3[0].contains("\"entry\":{\"session\":\"6\",\"serial\":\"3\"}")
+    assert a3[0].contains("\"track_id\":\"7\",\"revision\":\"4\"")
+
+    // playlist.page paginates with revision guard and emits no event.
+    let page1 = w.dispatch(wired_cmd(7, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"4\",\"start\":\"0\",\"limit\":\"2\"}"))
+    assert page1.len() == 1
+    assert page1[0].contains("\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"42\"}]")
+    assert page1[0].contains("\"total\":\"3\",\"has_more\":true")
+
+    let page2 = w.dispatch(wired_cmd(8, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"4\",\"start\":\"2\",\"limit\":\"2\"}"))
+    assert page2.len() == 1
+    assert page2[0].contains("\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"7\"}]")
+    assert page2[0].contains("\"total\":\"3\",\"has_more\":false")
+
+    // Move duplicate serial 2 before serial 1 (rev 4 -> 5).
+    let mv1 = w.dispatch(wired_cmd(9, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"4\"}"))
+    assert mv1.len() == 2
+    assert mv1[0].contains("\"change\":{\"kind\":\"playlist_moved\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"5\"}")
+    assert mv1[1].contains("\"seq\":\"5\"")
+
+    // Move serial 2 to the end using omitted before (rev 5 -> 6).
+    let mv2 = w.dispatch(wired_cmd(10, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"revision\":\"5\"}"))
+    assert mv2.len() == 2
+    assert mv2[0].contains("\"before\":null,\"revision\":\"6\"")
+
+    // Already at end with explicit null before: no-op, no event, revision stays 6.
+    let noop = w.dispatch(wired_cmd(11, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"before\":null,\"revision\":\"6\"}"))
+    assert noop.len() == 1 && noop[0].contains("\"change\":null")
+
+    // Remove only serial 1; duplicate serial 2 remains intact (rev 6 -> 7).
+    let rem = w.dispatch(wired_cmd(12, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"6\"}"))
+    assert rem.len() == 2
+    assert rem[0].contains("\"change\":{\"kind\":\"playlist_removed\",\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"7\"}")
+    assert rem[1].contains("\"seq\":\"7\"")
+
+    // Page at rev 7 confirms order [serial 3 (track 7), serial 2 (track 42)].
+    let after = w.dispatch(wired_cmd(13, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"7\",\"start\":\"0\",\"limit\":\"10\"}"))
+    assert after.len() == 1
+    assert after[0].contains("\"rows\":[{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"7\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"42\"}]")
+    assert after[0].contains("\"total\":\"2\",\"has_more\":false")
+}
+
+test "playlist.rename handles success noop blank name and concurrent stale revisions" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "playlist.create", "{\"name\":\"Mix\"}"))
+    let _ = w.dispatch(wired_cmd(4, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"1\"}"))
+    let _ = w.dispatch(wired_cmd(5, "playlist.create", "{\"name\":\"Other\"}"))
+    let _ = w.dispatch(wired_cmd(6, "playlist.add", "{\"playlist\":\"2\",\"track_id\":\"9\",\"revision\":\"3\"}"))
+
+    // Playlist 1 is at revision 2; playlist 2 is at revision 4.
+    // Unchanged rename (including whitespace) is a no-op and preserves revision 2.
+    let same = w.dispatch(wired_cmd(7, "playlist.rename", "{\"playlist\":\"1\",\"name\":\" Mix \",\"revision\":\"2\"}"))
+    assert same.len() == 1 && same[0].contains("\"change\":null")
+
+    // Blank name is refused as invalid_name and preserves revision 2.
+    let blank = w.dispatch(wired_cmd(8, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"   \",\"revision\":\"2\"}"))
+    assert blank.len() == 1 && blank[0].contains("\"refusal\":\"invalid_name\"")
+
+    // Editor A renames playlist 1 at shared revision 2 -> succeeds (revision 5).
+    let renamed = w.dispatch(wired_cmd(9, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"Evening\",\"revision\":\"2\"}"))
+    assert renamed.len() == 2
+    assert renamed[0].contains("\"change\":{\"kind\":\"playlist_renamed\",\"playlist\":\"1\",\"name\":\"Evening\",\"revision\":\"5\"}")
+
+    // Editor B still holding revision 2 is refused stale_revision on every checked op.
+    assert w.dispatch(wired_cmd(10, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"Race\",\"revision\":\"2\"}"))[0].contains("\"refusal\":\"stale_revision\"")
+    assert w.dispatch(wired_cmd(11, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"8\",\"revision\":\"2\"}"))[0].contains("\"refusal\":\"stale_revision\"")
+    assert w.dispatch(wired_cmd(12, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"2\"}"))[0].contains("\"refusal\":\"stale_revision\"")
+    assert w.dispatch(wired_cmd(13, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"2\"}"))[0].contains("\"refusal\":\"stale_revision\"")
+    assert w.dispatch(wired_cmd(14, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"2\",\"start\":\"0\",\"limit\":\"10\"}"))[0].contains("\"refusal\":\"stale_revision\"")
+
+    // Missing playlist refusals across all playlist ops.
+    assert w.dispatch(wired_cmd(15, "playlist.page", "{\"playlist\":\"99\",\"revision\":\"1\",\"start\":\"0\",\"limit\":\"10\"}"))[0].contains("\"refusal\":\"missing_playlist\"")
+    assert w.dispatch(wired_cmd(16, "playlist.rename", "{\"playlist\":\"99\",\"name\":\"Ghost\",\"revision\":\"1\"}"))[0].contains("\"refusal\":\"missing_playlist\"")
+    assert w.dispatch(wired_cmd(17, "playlist.add", "{\"playlist\":\"99\",\"track_id\":\"1\",\"revision\":\"1\"}"))[0].contains("\"refusal\":\"missing_playlist\"")
+    assert w.dispatch(wired_cmd(18, "playlist.remove", "{\"playlist\":\"99\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"))[0].contains("\"refusal\":\"missing_playlist\"")
+    assert w.dispatch(wired_cmd(19, "playlist.move", "{\"playlist\":\"99\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"))[0].contains("\"refusal\":\"missing_playlist\"")
+
+    // Missing occurrence refusals: foreign playlist entry, wrong session, unknown serial.
+    assert w.dispatch(wired_cmd(20, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"revision\":\"5\"}"))[0].contains("\"refusal\":\"missing_occurrence\"")
+    assert w.dispatch(wired_cmd(21, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"99\",\"serial\":\"1\"},\"revision\":\"5\"}"))[0].contains("\"refusal\":\"missing_occurrence\"")
+    assert w.dispatch(wired_cmd(22, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":{\"session\":\"6\",\"serial\":\"2\"},\"revision\":\"5\"}"))[0].contains("\"refusal\":\"missing_occurrence\"")
+    assert w.dispatch(wired_cmd(23, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"99\",\"serial\":\"1\"},\"revision\":\"5\"}"))[0].contains("\"refusal\":\"missing_occurrence\"")
+}
+
+test "playlist.add reports not_running when entry serials are exhausted" {
+    let source = vehicoule.Library.new()
+    let p = vehicoule.Playlist { id: 1 }
+    assert source.create_playlist(p, "Mix")
+    let data = source.encode().replace("\"serial\":0", "\"serial\":18446744073709551614")
+    let w = WireSession.new(Application.new(vehicoule.Library.decode(data)?, vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(wired_hello(1))
+    let _ = w.dispatch(wired_attach(2))
+    let replies = w.dispatch(wired_cmd(3, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"0\"}"))
+    assert replies.len() == 1
+    assert replies[0].contains("\"kind\":\"error\"")
+    assert replies[0].contains("\"error\":\"not_running\"")
+}
+
+test "queue.move reorders duplicates preserving active playback and refuses stale entries" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(wired_cmd(4, "queue.enqueue", "{\"track_id\":\"7\"}"))
+    let _ = w.dispatch(wired_cmd(5, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    let _ = w.dispatch(wired_cmd(6, "playback.play", "{\"entry\":{\"session\":\"6\",\"serial\":\"2\"}}"))
+    let .Some(before_play) = w.model.active() else { assert false; return }
+
+    // Missing/foreign entry or before anchor refused as stale_load.
+    assert w.dispatch(wired_cmd(7, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"99\"}}"))[0].contains("\"refusal\":\"stale_load\"")
+    assert w.dispatch(wired_cmd(8, "queue.move", "{\"entry\":{\"session\":\"99\",\"serial\":\"1\"}}"))[0].contains("\"refusal\":\"stale_load\"")
+    assert w.dispatch(wired_cmd(9, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"before\":{\"session\":\"6\",\"serial\":\"99\"}}"))[0].contains("\"refusal\":\"stale_load\"")
+
+    // Move duplicate serial 3 before serial 1.
+    let mv1 = w.dispatch(wired_cmd(10, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert mv1.len() == 2
+    assert mv1[0].contains("\"change\":{\"kind\":\"queue_moved\",\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"}}")
+    assert mv1[1].contains("\"seq\":\"5\"")
+
+    // Active playback load is untouched.
+    assert w.model.active() == .Some(before_play)
+
+    // No-op move (serial 3 is already right before serial 1): change null, no event.
+    let noop = w.dispatch(wired_cmd(11, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":{\"session\":\"6\",\"serial\":\"1\"}}"))
+    assert noop.len() == 1 && noop[0].contains("\"change\":null")
+
+    // Move serial 3 to end using explicit null.
+    let mv2 = w.dispatch(wired_cmd(12, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"before\":null}"))
+    assert mv2.len() == 2
+    assert mv2[0].contains("\"before\":null")
+    assert mv2[1].contains("\"seq\":\"6\"")
+
+    // Already at end with omitted before: no-op.
+    let noop2 = w.dispatch(wired_cmd(13, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"3\"}}"))
+    assert noop2.len() == 1 && noop2[0].contains("\"change\":null")
+
+    let list = w.dispatch(wired_cmd(14, "queue.list", "{}"))
+    assert list[0].contains("\"entries\":[{\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"6\",\"serial\":\"2\"},\"track_id\":\"7\"},{\"entry\":{\"session\":\"6\",\"serial\":\"3\"},\"track_id\":\"42\"}]")
+}
+
+test "queue.mode updates shuffle and repeat with noop suppression" {
+    let w = wired_session()
+    let _ = w.dispatch(wired_cmd(3, "queue.enqueue", "{\"track_id\":\"1\"}"))
+    let _ = w.dispatch(wired_cmd(4, "queue.enqueue", "{\"track_id\":\"2\"}"))
+
+    // Setting already-default mode is a no-op with no event.
+    let noop = w.dispatch(wired_cmd(5, "queue.mode", "{\"shuffle\":false,\"repeat\":\"off\"}"))
+    assert noop.len() == 1 && noop[0].contains("\"change\":null")
+
+    // Update repeat only.
+    let rep = w.dispatch(wired_cmd(6, "queue.mode", "{\"repeat\":\"all\"}"))
+    assert rep.len() == 2
+    assert rep[0].contains("\"change\":{\"kind\":\"queue_mode\",\"shuffle\":false,\"repeat\":\"all\"}")
+    assert rep[1].contains("\"seq\":\"3\"")
+    assert w.model.repeat() == .All && !w.model.shuffled()
+
+    // Update shuffle only.
+    let shuf = w.dispatch(wired_cmd(7, "queue.mode", "{\"shuffle\":true}"))
+    assert shuf.len() == 2
+    assert shuf[0].contains("\"change\":{\"kind\":\"queue_mode\",\"shuffle\":true,\"repeat\":\"all\"}")
+    assert shuf[1].contains("\"seq\":\"4\"")
+    assert w.model.shuffled() && w.model.repeat() == .All
+
+    // Repeating same shuffle is a no-op.
+    let same = w.dispatch(wired_cmd(8, "queue.mode", "{\"shuffle\":true}"))
+    assert same.len() == 1 && same[0].contains("\"change\":null")
+
+    // Update both at once (only repeat changes from all -> one, shuffle false -> true->false).
+    let both = w.dispatch(wired_cmd(9, "queue.mode", "{\"shuffle\":false,\"repeat\":\"one\"}"))
+    assert both.len() == 2
+    assert both[0].contains("\"change\":{\"kind\":\"queue_mode\",\"shuffle\":false,\"repeat\":\"one\"}")
+    assert both[1].contains("\"seq\":\"5\"")
+    assert !w.model.shuffled() && w.model.repeat() == .One
+}
+
+test "bookmark.add bookmark.list and bookmark.remove manage passage and page bookmarks" {
+    let w = wired_session()
+
+    // Empty list emits no event.
+    let empty = w.dispatch(wired_cmd(3, "bookmark.list", "{}"))
+    assert empty.len() == 1 && empty[0].contains("\"bookmarks\":[]")
+
+    // Blank/whitespace name refused as invalid_name.
+    assert w.dispatch(wired_cmd(4, "bookmark.add", "{\"id\":\"1\",\"name\":\"   \",\"edition\":\"7\",\"page\":\"0\"}"))[0].contains("\"refusal\":\"invalid_name\"")
+
+    // Add passage bookmark on edition 7.
+    let add1 = w.dispatch(wired_cmd(5, "bookmark.add", "{\"id\":\"1\",\"name\":\" Intro \",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))
+    assert add1.len() == 2
+    assert add1[0].contains("\"change\":{\"kind\":\"bookmark_added\",\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\"}")
+    assert add1[1].contains("\"seq\":\"1\"")
+
+    // Duplicate ID refused as stale_revision without replacing the original bookmark.
+    let dup = w.dispatch(wired_cmd(6, "bookmark.add", "{\"id\":\"1\",\"name\":\"Other\",\"edition\":\"8\",\"page\":\"5\"}"))
+    assert dup.len() == 1 && dup[0].contains("\"refusal\":\"stale_revision\"")
+
+    // Add page bookmark on edition 8.
+    let add2 = w.dispatch(wired_cmd(7, "bookmark.add", "{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"page\":\"5\"}"))
+    assert add2.len() == 2
+    assert add2[0].contains("\"change\":{\"kind\":\"bookmark_added\",\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\"}")
+    assert add2[1].contains("\"seq\":\"2\"")
+
+    // List all bookmarks (insertion order, omitted irrelevant coordinate fields).
+    let all = w.dispatch(wired_cmd(8, "bookmark.list", "{}"))
+    assert all.len() == 1
+    assert all[0].contains("\"bookmarks\":[{\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\",\"kind\":\"passage\",\"section\":\"2\",\"offset\":\"14\"},{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"kind\":\"page\",\"page\":\"5\"}]")
+
+    // List filtered by edition 8.
+    let ed8 = w.dispatch(wired_cmd(9, "bookmark.list", "{\"edition\":\"8\"}"))
+    assert ed8.len() == 1
+    assert ed8[0].contains("\"bookmarks\":[{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"kind\":\"page\",\"page\":\"5\"}]")
+
+    // Removing absent bookmark is a no-op with no event.
+    let absent = w.dispatch(wired_cmd(10, "bookmark.remove", "{\"id\":\"99\"}"))
+    assert absent.len() == 1 && absent[0].contains("\"change\":null")
+
+    // Removing existing bookmark emits bookmark_removed with seq 3 (list consumed no seq).
+    let rem = w.dispatch(wired_cmd(11, "bookmark.remove", "{\"id\":\"1\"}"))
+    assert rem.len() == 2
+    assert rem[0].contains("\"change\":{\"kind\":\"bookmark_removed\",\"id\":\"1\"}")
+    assert rem[1].contains("\"seq\":\"3\"")
+
+    // Removing again is a no-op.
+    let again = w.dispatch(wired_cmd(12, "bookmark.remove", "{\"id\":\"1\"}"))
+    assert again.len() == 1 && again[0].contains("\"change\":null")
+
+    let remaining = w.dispatch(wired_cmd(13, "bookmark.list", "{}"))
+    assert remaining[0].contains("\"bookmarks\":[{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"kind\":\"page\",\"page\":\"5\"}]")
+}
+
+test "playlist queue move/mode and bookmark ops refuse a stale client" {
+    let w = wired_session()
+    let cases: Vec<str> = [
+        wired_cmd(3, "playlist.list", "{}"),
+        wired_cmd(4, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"1\",\"start\":\"0\",\"limit\":\"10\"}"),
+        wired_cmd(5, "playlist.create", "{\"name\":\"Mix\"}"),
+        wired_cmd(6, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"New\",\"revision\":\"1\"}"),
+        wired_cmd(7, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"1\"}"),
+        wired_cmd(8, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"),
+        wired_cmd(9, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"revision\":\"1\"}"),
+        wired_cmd(10, "queue.move", "{\"entry\":{\"session\":\"6\",\"serial\":\"1\"}}"),
+        wired_cmd(11, "queue.mode", "{\"shuffle\":true}"),
+        wired_cmd(12, "bookmark.list", "{}"),
+        wired_cmd(13, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"0\"}"),
+        wired_cmd(14, "bookmark.remove", "{\"id\":\"1\"}"),
+        wired_cmd(15, "settings.get", "{}"),
+        wired_cmd(16, "settings.set", "{\"language\":\"fr\"}")
+    ]
+    for cmd in cases {
+        let stale = cmd.replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+        let replies = w.dispatch(stale)
+        assert replies.len() == 1
+        assert replies[0].contains("stale_client")
+    }
+}
+
+test "settings.get returns restored settings and settings.set applies atomic updates and no-ops" {
+    let initial = vehicoule.DeviceSettings.new()
+    assert initial.set_region("DE")
+    initial.set_disabled(vehicoule.Provider { id: 9 }, true)
+    let w = WireSession.new(Application.restore_with_settings(
+        vehicoule.Library.new(), vehicoule.Sessions.new(6), vehicoule.Metadata.new(), move initial
+    ))
+    let _ = w.dispatch(wired_hello(1))
+    let _ = w.dispatch(wired_attach(2))
+
+    // Read-only settings.get reflects restored settings and emits no event.
+    let got = w.dispatch(wired_cmd(3, "settings.get", "{}"))
+    assert got.len() == 1
+    assert got[0] == "{\"v\":1,\"kind\":\"result\",\"id\":\"3\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}}"
+
+    // No-op when setting already-effective values: null change, no event.
+    let noop1 = w.dispatch(wired_cmd(4, "settings.set", "{\"language\":\"en\",\"theme\":\"system\",\"region\":\"DE\",\"provider_id\":\"9\",\"disabled\":true}"))
+    assert noop1.len() == 1 && noop1[0].contains("\"change\":null")
+
+    // Update language only.
+    let lang = w.dispatch(wired_cmd(5, "settings.set", "{\"language\":\"pt-BR\"}"))
+    assert lang.len() == 2
+    assert lang[0].contains("\"change\":{\"kind\":\"settings\",\"language\":\"pt-BR\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}")
+    assert lang[1] == "{\"v\":1,\"kind\":\"event\",\"session\":\"6\",\"seq\":\"1\",\"change\":{\"kind\":\"settings\",\"language\":\"pt-BR\",\"theme\":\"system\",\"region\":\"DE\",\"disabled_providers\":[\"9\"]}}"
+
+    // Update theme only.
+    let theme = w.dispatch(wired_cmd(6, "settings.set", "{\"theme\":\"zinc\"}"))
+    assert theme.len() == 2
+    assert theme[0].contains("\"theme\":\"zinc\"")
+    assert theme[1].contains("\"seq\":\"2\"")
+
+    // Update region only.
+    let reg = w.dispatch(wired_cmd(7, "settings.set", "{\"region\":\"world\"}"))
+    assert reg.len() == 2
+    assert reg[0].contains("\"region\":\"world\"")
+    assert reg[1].contains("\"seq\":\"3\"")
+
+    // Provider opt-out adds provider 2 (sorted before 9) and clearing 9 leaves ["2"].
+    let dis2 = w.dispatch(wired_cmd(8, "settings.set", "{\"provider_id\":\"2\",\"disabled\":true}"))
+    assert dis2.len() == 2
+    assert dis2[0].contains("\"disabled_providers\":[\"2\",\"9\"]")
+    assert dis2[1].contains("\"seq\":\"4\"")
+
+    let en9 = w.dispatch(wired_cmd(9, "settings.set", "{\"provider_id\":\"9\",\"disabled\":false}"))
+    assert en9.len() == 2
+    assert en9[0].contains("\"disabled_providers\":[\"2\"]")
+    assert en9[1].contains("\"seq\":\"5\"")
+
+    // Repeating same opt-out is a no-op.
+    let noop2 = w.dispatch(wired_cmd(10, "settings.set", "{\"provider_id\":\"9\",\"disabled\":false}"))
+    assert noop2.len() == 1 && noop2[0].contains("\"change\":null")
+
+    // Combined atomic update changes all four fields in one event.
+    let combo = w.dispatch(wired_cmd(11, "settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"5\",\"disabled\":true}"))
+    assert combo.len() == 2
+    assert combo[0].contains("\"change\":{\"kind\":\"settings\",\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\",\"5\"]}")
+    assert combo[1].contains("\"seq\":\"6\"")
+
+    let final_get = w.dispatch(wired_cmd(12, "settings.get", "{}"))
+    assert final_get.len() == 1
+    assert final_get[0].contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\",\"5\"]}")
+}
+
+test "settings.set refuses invalid language or region atomically without partial mutation" {
+    let w = wired_session()
+
+    // Invalid language combined with valid theme, region and provider opt-out mutates nothing.
+    let bad_lang = w.dispatch(wired_cmd(3, "settings.set", "{\"language\":\"fr--CA\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"2\",\"disabled\":true}"))
+    assert bad_lang.len() == 1 && bad_lang[0].contains("\"refusal\":\"invalid_setting\"")
+
+    // Invalid region combined with valid language, theme and provider opt-out mutates nothing.
+    let bad_reg = w.dispatch(wired_cmd(4, "settings.set", "{\"language\":\"fr\",\"theme\":\"zinc\",\"region\":\"fr\",\"provider_id\":\"2\",\"disabled\":true}"))
+    assert bad_reg.len() == 1 && bad_reg[0].contains("\"refusal\":\"invalid_setting\"")
+
+    // Settings remain completely untouched at defaults, and next valid edit gets seq 1.
+    let check = w.dispatch(wired_cmd(5, "settings.get", "{}"))
+    assert check[0].contains("\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"world\",\"disabled_providers\":[]}")
+
+    let ok = w.dispatch(wired_cmd(6, "settings.set", "{\"region\":\"JP\"}"))
+    assert ok.len() == 2 && ok[1].contains("\"seq\":\"1\"")
+
+    // Malformed args produce protocol error without mutating settings.
+    let empty = w.dispatch(wired_cmd(7, "settings.set", "{}"))
+    assert empty.len() == 1 && empty[0].contains("\"error\":\"malformed\"")
+    let half = w.dispatch(wired_cmd(8, "settings.set", "{\"provider_id\":\"2\"}"))
+    assert half.len() == 1 && half[0].contains("\"error\":\"malformed\"")
+    let unknown = w.dispatch(wired_cmd(9, "settings.set", "{\"region\":\"US\",\"extra\":1}"))
+    assert unknown.len() == 1 && unknown[0].contains("\"error\":\"unknown_field\"")
+    assert w.model.settings_view().r#region() == "JP"
+}
+
+

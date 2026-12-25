@@ -1,0 +1,1056 @@
+namespace app
+
+/// Maximum items returned by one history.recent reply, matching the new
+/// app-checkpoint retention default so one read can drain a fresh history.
+pub const MAX_WIRE_HISTORY_RECENT: u64 = 200
+
+/// One command stream and one host-owned application per session.
+pub struct WireSession {
+    pub model: Application
+    priv ready: bool
+    priv last: Option<u64>
+    priv seq: u64
+    priv next_playlist_id: u64
+    // Session-local MRU search history (Wave-4). Deliberately not snapshotted:
+    // WireSession has no encode/decode format today and the bridge checkpoint
+    // persists only the Application model, so no existing snapshot bytes change.
+    // Hosts that want it durable persist the search_history_list reply.
+    priv search_history: vehicoule.SearchHistory
+    // Domain-specific snapshot revisions for bounded page continuations.
+    // Each counter increments only when its domain is mutated through the
+    // wire, so an unrelated mutation never invalidates a page read.
+    priv queue_revision: u64
+    priv playlist_dir_revision: u64
+    priv bookmark_revision: u64
+    // Wave-6 lyrics state: the projection that applies finalized lyrics and
+    // the one-load chunk staging for lyrics.project. Session-local like
+    // search_history: WireSession has no snapshot format, so no existing
+    // checkpoint bytes change.
+    priv lyrics_projection: LyricsProjection
+    priv lyrics_staging: Option<WireLyricsStaging>
+    // Wave-6 download state (app/wire_downloads.blood): the session-local job
+    // registry and the device catalog that observes published copies through
+    // Source.Download links. Session-local like lyrics_projection: live jobs
+    // expire on restart (D59) and no existing checkpoint bytes change.
+    priv downloads: DownloadCoordinator
+    priv device_catalog: vehicoule.Catalog
+    // Fences download.list continuations; increments on every applied download
+    // mutation except progress samples (bytes only, like position samples
+    // never bumping queue_revision).
+    priv download_revision: u64
+    // Wave-6 local file state (app/wire_local_files.blood): the session-local
+    // verification registry observing Source.File links in the shared device
+    // catalog. Session-local like downloads: live verifications expire on
+    // restart (D59) and no existing checkpoint bytes change.
+    priv local_files: LocalFiles
+    // Fences local_file.list continuations; increments on every applied
+    // local_file mutation. No wire events are emitted for local_file.* ops.
+    priv local_file_revision: u64
+}
+
+pub fn WireSession.new(move model: Application) -> WireSession {
+    let session = model.sessions.session_id()
+    WireSession {
+        model: move model, ready: false, last: .None, seq: 0, next_playlist_id: 1,
+        search_history: vehicoule.SearchHistory.new(),
+        queue_revision: 0, playlist_dir_revision: 0, bookmark_revision: 0,
+        lyrics_projection: LyricsProjection.new(), lyrics_staging: .None,
+        downloads: DownloadCoordinator.new(session, MAX_WIRE_DOWNLOAD_ACTIVE),
+        device_catalog: vehicoule.Catalog.for_host(),
+        download_revision: 0,
+        local_files: LocalFiles.new(session),
+        local_file_revision: 0
+    }
+}
+
+priv fn command_id(data: str) -> u64 fails { std.json.Bad, WireDecodeError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(data))
+    let .Some(root) = c.next_doc()? else { fail WireDecodeError.Malformed }
+    wire_u64(wire_required(root, "id")?)?
+}
+
+priv fn wire_domain_item(item: WireItem) -> vehicoule.Item {
+    match item {
+        .Track(id) => .Track(vehicoule.Recording { id })
+        .Album(id) => .Album(id)
+        .Video(id) => .Video(vehicoule.Cut { id })
+        .Book(id) => .Book(vehicoule.Edition { id })
+    }
+}
+
+/// Find the queue occurrence matching a wire entry identity.
+priv fn wire_find_entry(queue: [vehicoule.Entry], session: u64, serial: u64) -> Option<vehicoule.Entry> {
+    for entry in queue {
+        if entry.session_id() == session && entry.serial_number() == serial { return .Some(entry) }
+    }
+    .None
+}
+
+/// Map a paged-read refusal to its wire refusal code.
+priv fn wire_page_refusal(refusal: PageRefusal) -> ReplyRefusal {
+    match refusal {
+        .StaleClient => .StaleClient
+        .StaleRevision => .StaleRevision
+        .MissingPlaylist => .MissingPlaylist
+    }
+}
+
+/// Return the reply first, followed by any immediate change notification.
+pub fn WireSession.dispatch(mut w: WireSession, data: str) -> Vec<str> {
+    let s = w.model.sessions.session_id()
+    // Wave-4 extension ops (app/wire_extensions.blood) route through their own
+    // strict decoder; every other command keeps the core decode path unchanged.
+    let ext_op = wire_ext_op_name(data)
+    if ext_op is .Some(_) {
+        return w.dispatch_extension(data, s)
+    }
+    // Wave-6 download ops (app/wire_downloads.blood) route through their own
+    // strict decoder as well, keeping the core decode path byte-for-byte
+    // unchanged for every existing command.
+    if wire_download_op_name(data) is .Some(_) {
+        return w.dispatch_downloads(data, s)
+    }
+    // Wave-6 local file ops (app/wire_local_files.blood) route through their
+    // own strict decoder as well, keeping the core decode path byte-for-byte
+    // unchanged for every existing command.
+    if wire_local_file_op_name(data) is .Some(_) {
+        return w.dispatch_local_files(data, s)
+    }
+    let cmd = WireCommand.decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if cmd.op == .Hello {
+        w.ready = true
+        return [reply_noop(id, s)]
+    }
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    if cmd.op == .Attach {
+        let a = w.model.attach() catch { AttachmentExhausted { .. } => return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+        return [reply_attachment(id, a)]
+    }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    if cmd.op is .FavoriteSet(args) {
+        let item = wire_domain_item(args.item)
+        if w.model.set_favorite(item, args.value) == .None { return [reply_noop(id, s)] }
+        w.seq += 1
+        return [wire_favorite_changed(id, s, item), reply_favorite_event(s, w.seq, item)]
+    }
+    if cmd.op is .SaveSet(args) {
+        let item = wire_domain_item(args.item)
+        let change = if args.value { w.model.save(item) } else { w.model.unsave(item) }
+        if change == .None { return [reply_noop(id, s)] }
+        let saved = change is .Saved(_)
+        w.seq += 1
+        return [wire_save_changed(id, s, item, saved), wire_save_event(s, w.seq, item, saved)]
+    }
+    if cmd.op is .PlaybackPlay(args) {
+        let target: vehicoule.Entry = if args.entry is .Some(wire_entry) {
+            let .Some(entry) = wire_find_entry(w.model.queue(), wire_entry.session, wire_entry.serial) else {
+                return [wire_refused(id, s, .StaleLoad)]
+            }
+            entry
+        } else {
+            let .Some(entry) = w.model.selected() else { return [wire_refused(id, s, .StaleLoad)] }
+            entry
+        }
+        let .Some(playback) = w.model.play_music(target) else { return [wire_refused(id, s, .StaleLoad)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let serial = playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, serial, playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, serial, playback.position_ms)
+        ]
+    }
+    if cmd.op is .PlaybackPause(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        if !w.model.pause(p.load) { return [wire_refused(id, s, .StaleLoad)] }
+        w.seq += 1
+        return [
+            wire_playback_changed(id, s, .None, s, serial, 0),
+            wire_playback_event(s, w.seq, .None, s, serial, 0)
+        ]
+    }
+    if cmd.op is .PlaybackNext(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(next_playback) = w.model.next(p.load) else { return [reply_noop(id, s)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let new_serial = next_playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, new_serial, next_playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, new_serial, next_playback.position_ms)
+        ]
+    }
+    if cmd.op is .PlaybackPrevious(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(next_playback) = w.model.previous(p.load) else { return [reply_noop(id, s)] }
+        w.seq += 1
+        let playing = w.model.playing_item()
+        let new_serial = next_playback.load.serial_number()
+        return [
+            wire_playback_changed(id, s, playing, s, new_serial, next_playback.position_ms),
+            wire_playback_event(s, w.seq, playing, s, new_serial, next_playback.position_ms)
+        ]
+    }
+    if cmd.op is .PlaybackEnded(args) {
+        let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+        let serial = p.load.serial_number()
+        let current = WireLoad { session: s, serial }
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        return match w.model.ended(p.load) {
+            .Ignored => [reply_noop(id, s)]
+            .Stopped => {
+                w.seq += 1
+                [
+                    wire_playback_changed(id, s, .None, s, serial, 0),
+                    wire_playback_event(s, w.seq, .None, s, serial, 0)
+                ]
+            }
+            .Advanced(playback) => {
+                w.seq += 1
+                let playing = w.model.playing_item()
+                let new_serial = playback.load.serial_number()
+                [
+                    wire_playback_changed(id, s, playing, s, new_serial, playback.position_ms),
+                    wire_playback_event(s, w.seq, playing, s, new_serial, playback.position_ms)
+                ]
+            }
+        }
+    }
+    if cmd.op is .QueueList {
+        return w.dispatch_queue_list(id, s, false)
+    }
+    if cmd.op is .QueueListMode {
+        return w.dispatch_queue_list(id, s, true)
+    }
+    if cmd.op is .QueuePage(args) {
+        return w.dispatch_queue_page(id, s, args)
+    }
+    if cmd.op is .QueueEnqueue(args) {
+        let entry = w.model.enqueue(vehicoule.Recording { id: args.track_id }) catch {
+            vehicoule.QueueExhausted { .. } => return [wire_protocol_error(.Some(id), s, .NotReady, .None)]
+        }
+        w.seq += 1
+        w.queue_revision += 1
+        let queue_len = w.model.queue().len()
+        return [
+            wire_queue_enqueued(id, s, entry.session_id(), entry.serial_number(), args.track_id, queue_len),
+            wire_queue_enqueued_event(s, w.seq, entry.session_id(), entry.serial_number(), args.track_id, queue_len)
+        ]
+    }
+    if cmd.op is .QueueEnqueueMany(args) {
+        let tracks: Vec<vehicoule.Recording> = []
+        for track_id in args.track_ids.view_of() {
+            tracks.push(vehicoule.Recording { id: track_id })
+        }
+        let first = w.model.enqueue_many(tracks.view_of()) catch {
+            vehicoule.QueueExhausted { .. } => return [wire_protocol_error(.Some(id), s, .NotReady, .None)]
+        }
+        let .Some(entry) = first else { return [reply_noop(id, s)] }
+        w.seq += 1
+        w.queue_revision += 1
+        let queue_len = w.model.queue().len()
+        let first_track_id = args.track_ids[0]
+        return [
+            wire_queue_enqueued(id, s, entry.session_id(), entry.serial_number(), first_track_id, queue_len),
+            wire_queue_enqueued_event(s, w.seq, entry.session_id(), entry.serial_number(), first_track_id, queue_len)
+        ]
+    }
+    if cmd.op is .QueueRemove(args) {
+        let .Some(entry) = wire_find_entry(w.model.queue(), args.entry.session, args.entry.serial) else {
+            return [wire_refused(id, s, .StaleLoad)]
+        }
+        if !w.model.remove_queued(entry) { return [reply_noop(id, s)] }
+        w.seq += 1
+        w.queue_revision += 1
+        let queue_len = w.model.queue().len()
+        return [
+            wire_queue_removed(id, s, entry.session_id(), entry.serial_number(), queue_len),
+            wire_queue_removed_event(s, w.seq, entry.session_id(), entry.serial_number(), queue_len)
+        ]
+    }
+    if cmd.op is .QueueMove(args) {
+        return w.dispatch_queue_move(id, s, args)
+    }
+    if cmd.op is .QueueMode(args) {
+        return w.dispatch_queue_mode(id, s, args)
+    }
+    if cmd.op is .LibrarySavedPage(args) {
+        if args.revision is .Some(revision) {
+            if w.model.saved_revision_number() != revision { return [wire_refused(id, s, .StaleRevision)] }
+        }
+        let replies: Vec<str> = match w.model.saved_page(client, args.start, args.limit) {
+            .Ready(page) => [wire_saved_page(id, s, page.revision.generation_number(), page.total, page.has_more, page.rows.view_of())]
+            .Refused(refusal) => [wire_refused(id, s, wire_page_refusal(refusal))]
+        }
+        return replies
+    }
+    if cmd.op is .PlaylistList {
+        return w.dispatch_playlist_list(id, s)
+    }
+    if cmd.op is .PlaylistPage(args) {
+        return w.dispatch_playlist_page(id, s, client, args)
+    }
+    if cmd.op is .PlaylistDirectoryPage(args) {
+        return w.dispatch_playlist_directory_page(id, s, args)
+    }
+    if cmd.op is .PlaylistCreate(args) {
+        return w.dispatch_playlist_create(id, s, args)
+    }
+    if cmd.op is .PlaylistRename(args) {
+        return w.dispatch_playlist_rename(id, s, args)
+    }
+    if cmd.op is .PlaylistAdd(args) {
+        return w.dispatch_playlist_add(id, s, args)
+    }
+    if cmd.op is .PlaylistRemove(args) {
+        return w.dispatch_playlist_remove(id, s, args)
+    }
+    if cmd.op is .PlaylistMove(args) {
+        return w.dispatch_playlist_move(id, s, args)
+    }
+    if cmd.op is .BookmarkList(args) {
+        return w.dispatch_bookmark_list(id, s, args)
+    }
+    if cmd.op is .BookmarkPage(args) {
+        return w.dispatch_bookmark_page(id, s, args)
+    }
+    if cmd.op is .BookmarkAdd(args) {
+        return w.dispatch_bookmark_add(id, s, args)
+    }
+    if cmd.op is .BookmarkRemove(args) {
+        return w.dispatch_bookmark_remove(id, s, args)
+    }
+    if cmd.op is .SettingsGet {
+        return w.dispatch_settings_get(id, s)
+    }
+    if cmd.op is .SettingsSet(args) {
+        return w.dispatch_settings_set(id, s, args)
+    }
+    if cmd.op is .LyricsProject(args) {
+        return w.dispatch_lyrics_project(id, s, args)
+    }
+    let .Some(p) = w.model.active() else { return [wire_refused(id, s, .StaleLoad)] }
+    let serial = p.load.serial_number()
+    let current = WireLoad { session: s, serial }
+    if cmd.op is .Seek(args) {
+        if args.load != current { return [wire_refused(id, s, .StaleLoad)] }
+        let .Some(token) = w.model.seek(p.load, args.target_ms) else { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+        return [wire_seek_accepted(id, s, s, serial, args.target_ms, token.serial)]
+    }
+    let .Position(sample) = cmd.op else { return [wire_protocol_error(.Some(id), s, .UnknownOp, .None)] }
+    if sample.load != current { return [wire_refused(id, s, .StaleLoad)] }
+    let change = if sample.seek_serial is .Some(tag) {
+        let .Some(token) = w.model.confirmed else { return [reply_noop(id, s)] }
+        if token.serial != tag { return [reply_noop(id, s)] }
+        w.model.position_after_seek(token, sample.ms)
+    } else { w.model.position(p.load, sample.ms) }
+    if change == .None { return [reply_noop(id, s)] }
+    w.seq += 1
+    let event = std.json.encode(ReplyPositionEvent {
+        v: 1, kind: "event", session: reply_u64(s), seq: reply_u64(w.seq),
+        change: reply_position_change(s, serial, .None)
+    })
+    [wire_position_applied(id, s, s, serial), move event]
+}
+
+priv fn wire_find_playlist_entry(rows: [vehicoule.PlaylistRow], session: u64, target: WireLoad) -> Option<vehicoule.PlaylistEntry> {
+    if target.session != session { return .None }
+    for row in rows {
+        if row.entry.key() == target.serial { return .Some(row.entry) }
+    }
+    .None
+}
+
+priv fn WireSession.fresh_playlist_id(mut w: WireSession) -> Option<u64> {
+    let candidate = w.next_playlist_id
+    for existing in w.model.playlists() {
+        if existing.id >= candidate {
+            if existing.id == std.u64.MAX { return .None }
+            candidate = existing.id + 1
+        }
+    }
+    if candidate == std.u64.MAX { return .None }
+    w.next_playlist_id = candidate + 1
+    .Some(candidate)
+}
+
+priv fn WireSession.dispatch_playlist_list(w: WireSession, id: u64, s: u64) -> Vec<str> {
+    let summaries: Vec<WirePlaylistSummary> = Vec.new()
+    for playlist in w.model.playlists() {
+        let name = ""
+        if w.model.playlist_name(playlist) is .Some(n) { name.push(n) }
+        let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { 0 }
+        let count = if w.model.tracks(playlist) is .Some(rows) { rows.len() } else { 0 }
+        summaries.push(WirePlaylistSummary { id: playlist.id, name: move name, revision, count })
+    }
+    [wire_playlist_list(id, s, summaries.view_of())]
+}
+
+priv fn WireSession.dispatch_playlist_page(w: WireSession, id: u64, s: u64, client: Client, args: WirePlaylistPage) -> Vec<str> {
+    let playlist = vehicoule.Playlist { id: args.playlist }
+    let .Some(current) = w.model.playlist_revision(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    if current.token_value() != args.revision {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    match w.model.occurrence_page(client, playlist, current, args.start, args.limit) {
+        .Ready(page) => [wire_playlist_page(id, s, page.rows.view_of(), page.total, page.has_more)]
+        .Refused(refusal) => [wire_refused(id, s, wire_page_refusal(refusal))]
+    }
+}
+
+priv fn WireSession.dispatch_playlist_directory_page(w: WireSession, id: u64, s: u64, args: WirePlaylistDirectoryPage) -> Vec<str> {
+    if args.revision is .Some(revision) {
+        if w.playlist_dir_revision != revision { return [wire_refused(id, s, .StaleRevision)] }
+    }
+    let playlists = w.model.playlists()
+    let total = playlists.len()
+    let cap = std.num.min(args.limit, MAX_BROWSE_PAGE)
+    let rows: Vec<WirePlaylistSummary> = Vec.new()
+    let bytes = 0u64
+    let i = args.start
+    while i < total && rows.len() < cap {
+        let playlist = playlists[i]
+        let name = ""
+        if w.model.playlist_name(playlist) is .Some(n) { name.push(n) }
+        let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { 0 }
+        let count = if w.model.tracks(playlist) is .Some(tracks) { tracks.len() } else { 0 }
+        let row = WirePlaylistSummary { id: playlist.id, name: move name, revision, count }
+        let row_bytes = wire_playlist_dir_row_bytes(row)
+        // Always admit at least one row so a single long name still pages.
+        if !rows.is_empty() && bytes + row_bytes > MAX_WIRE_PAGE_ROW_BYTES { break }
+        bytes += row_bytes
+        rows.push(move row)
+        i += 1
+    }
+    let has_more = i < total
+    [wire_playlist_directory_page(id, s, w.playlist_dir_revision, total, has_more, rows.view_of())]
+}
+
+priv fn WireSession.dispatch_playlist_create(mut w: WireSession, id: u64, s: u64, args: WirePlaylistCreate) -> Vec<str> {
+    let trimmed = args.name.trim()
+    if trimmed.is_empty() { return [wire_refused(id, s, .InvalidName)] }
+    let .Some(playlist_id) = w.fresh_playlist_id() else {
+        return [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+    }
+    let playlist = vehicoule.Playlist { id: playlist_id }
+    if w.model.create_playlist(playlist, trimmed.clone()) == .None {
+        return [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+    }
+    let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { 0 }
+    w.seq += 1
+    w.playlist_dir_revision += 1
+    [
+        wire_playlist_created(id, s, playlist_id, trimmed, revision),
+        wire_playlist_created_event(s, w.seq, playlist_id, trimmed, revision)
+    ]
+}
+
+priv fn WireSession.dispatch_playlist_rename(mut w: WireSession, id: u64, s: u64, args: WirePlaylistRename) -> Vec<str> {
+    let playlist = vehicoule.Playlist { id: args.playlist }
+    let .Some(current) = w.model.playlist_revision(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    if current.token_value() != args.revision {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    let trimmed = args.name.trim()
+    match w.model.set_playlist_name_checked(playlist, args.name.clone(), current) {
+        .Success => {
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
+            w.seq += 1
+            w.playlist_dir_revision += 1
+            [
+                wire_playlist_renamed(id, s, args.playlist, trimmed, revision),
+                wire_playlist_renamed_event(s, w.seq, args.playlist, trimmed, revision)
+            ]
+        }
+        .Unchanged => [reply_noop(id, s)]
+        .InvalidName => [wire_refused(id, s, .InvalidName)]
+        .MissingPlaylist => [wire_refused(id, s, .MissingPlaylist)]
+        .Stale => [wire_refused(id, s, .StaleRevision)]
+        .MissingOccurrence => [wire_refused(id, s, .MissingOccurrence)]
+        .Capacity => [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+    }
+}
+
+priv fn WireSession.dispatch_playlist_add(mut w: WireSession, id: u64, s: u64, args: WirePlaylistAdd) -> Vec<str> {
+    let playlist = vehicoule.Playlist { id: args.playlist }
+    let .Some(current) = w.model.playlist_revision(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    if current.token_value() != args.revision {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    match w.model.append_track_checked(playlist, vehicoule.Recording { id: args.track_id }, current) {
+        .Success => {
+            let .Some(rows) = w.model.tracks(playlist) else {
+                return [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+            }
+            if rows.is_empty() { return [wire_protocol_error(.Some(id), s, .NotRunning, .None)] }
+            let entry_serial = rows[rows.len() - 1].entry.key()
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
+            w.seq += 1
+            w.playlist_dir_revision += 1
+            [
+                wire_playlist_added(id, s, args.playlist, s, entry_serial, args.track_id, revision),
+                wire_playlist_added_event(s, w.seq, args.playlist, s, entry_serial, args.track_id, revision)
+            ]
+        }
+        .MissingPlaylist => [wire_refused(id, s, .MissingPlaylist)]
+        .Stale => [wire_refused(id, s, .StaleRevision)]
+        .Capacity => [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+        .Unchanged => [reply_noop(id, s)]
+        .MissingOccurrence => [wire_refused(id, s, .MissingOccurrence)]
+        .InvalidName => [wire_refused(id, s, .InvalidName)]
+    }
+}
+
+priv fn WireSession.dispatch_playlist_remove(mut w: WireSession, id: u64, s: u64, args: WirePlaylistRemove) -> Vec<str> {
+    let playlist = vehicoule.Playlist { id: args.playlist }
+    let .Some(current) = w.model.playlist_revision(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    if current.token_value() != args.revision {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    let .Some(rows) = w.model.tracks(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    let .Some(entry) = wire_find_playlist_entry(rows, s, args.entry) else {
+        return [wire_refused(id, s, .MissingOccurrence)]
+    }
+    match w.model.remove_occurrence_checked(playlist, entry, current) {
+        .Success => {
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
+            w.seq += 1
+            w.playlist_dir_revision += 1
+            [
+                wire_playlist_removed(id, s, args.playlist, args.entry.session, args.entry.serial, revision),
+                wire_playlist_removed_event(s, w.seq, args.playlist, args.entry.session, args.entry.serial, revision)
+            ]
+        }
+        .MissingPlaylist => [wire_refused(id, s, .MissingPlaylist)]
+        .MissingOccurrence => [wire_refused(id, s, .MissingOccurrence)]
+        .Stale => [wire_refused(id, s, .StaleRevision)]
+        .Unchanged => [reply_noop(id, s)]
+        .InvalidName => [wire_refused(id, s, .InvalidName)]
+        .Capacity => [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+    }
+}
+
+priv fn WireSession.dispatch_playlist_move(mut w: WireSession, id: u64, s: u64, args: WirePlaylistMove) -> Vec<str> {
+    let playlist = vehicoule.Playlist { id: args.playlist }
+    let .Some(current) = w.model.playlist_revision(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    if current.token_value() != args.revision {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    let .Some(rows) = w.model.tracks(playlist) else {
+        return [wire_refused(id, s, .MissingPlaylist)]
+    }
+    let .Some(entry) = wire_find_playlist_entry(rows, s, args.entry) else {
+        return [wire_refused(id, s, .MissingOccurrence)]
+    }
+    let before_entry: Option<vehicoule.PlaylistEntry> = match args.before {
+        .None => .None
+        .Some(target) => {
+            let .Some(found) = wire_find_playlist_entry(rows, s, target) else {
+                return [wire_refused(id, s, .MissingOccurrence)]
+            }
+            .Some(found)
+        }
+    }
+    match w.model.move_occurrence_checked(playlist, entry, before_entry, current) {
+        .Success => {
+            let revision = if w.model.playlist_revision(playlist) is .Some(rev) { rev.token_value() } else { current.token_value() }
+            w.seq += 1
+            w.playlist_dir_revision += 1
+            [
+                wire_playlist_moved(id, s, args.playlist, args.entry, args.before, revision),
+                wire_playlist_moved_event(s, w.seq, args.playlist, args.entry, args.before, revision)
+            ]
+        }
+        .Unchanged => [reply_noop(id, s)]
+        .MissingPlaylist => [wire_refused(id, s, .MissingPlaylist)]
+        .MissingOccurrence => [wire_refused(id, s, .MissingOccurrence)]
+        .Stale => [wire_refused(id, s, .StaleRevision)]
+        .InvalidName => [wire_refused(id, s, .InvalidName)]
+        .Capacity => [wire_protocol_error(.Some(id), s, .NotRunning, .None)]
+    }
+}
+
+priv fn WireSession.dispatch_queue_move(mut w: WireSession, id: u64, s: u64, args: WireQueueMove) -> Vec<str> {
+    let .Some(entry) = wire_find_entry(w.model.queue(), args.entry.session, args.entry.serial) else {
+        return [wire_refused(id, s, .StaleLoad)]
+    }
+    let before_entry: Option<vehicoule.Entry> = match args.before {
+        .None => .None
+        .Some(target) => {
+            let .Some(found) = wire_find_entry(w.model.queue(), target.session, target.serial) else {
+                return [wire_refused(id, s, .StaleLoad)]
+            }
+            .Some(found)
+        }
+    }
+    if !w.model.move_queued(entry, before_entry) { return [reply_noop(id, s)] }
+    w.seq += 1
+    w.queue_revision += 1
+    [
+        wire_queue_moved(id, s, args.entry, args.before),
+        wire_queue_moved_event(s, w.seq, args.entry, args.before)
+    ]
+}
+
+/// Byte budget for the rows array within one page reply. The bridge reply cap
+/// is 65,536 bytes (MAX_WIRE_RESPONSE_BYTES in probes/bridge/payload.blood);
+/// this budget leaves room for the result envelope, revision, total and
+/// has_more fields around the rows array.
+priv const MAX_WIRE_PAGE_ROW_BYTES: u64 = 60000
+
+priv fn WireSession.dispatch_queue_page(w: WireSession, id: u64, s: u64, args: WireQueuePage) -> Vec<str> {
+    if args.revision is .Some(revision) {
+        if w.queue_revision != revision { return [wire_refused(id, s, .StaleRevision)] }
+    }
+    let queue = w.model.queue()
+    let total = queue.len()
+    let cap = std.num.min(args.limit, MAX_BROWSE_PAGE)
+    let rows: Vec<WireQueueRow> = Vec.new()
+    let i = args.start
+    while i < total && rows.len() < cap {
+        let entry = queue[i]
+        let .Some(track) = w.model.queued_track(entry) else { i += 1; continue }
+        rows.push(WireQueueRow { session: entry.session_id(), serial: entry.serial_number(), track_id: track.id })
+        i += 1
+    }
+    let has_more = i < total
+    let selected: Option<WireLoad> = match w.model.selected() {
+        .Some(entry) => .Some(WireLoad { session: entry.session_id(), serial: entry.serial_number() })
+        .None => .None
+    }
+    if args.include_mode {
+        return [wire_queue_page_with_mode(id, s, w.queue_revision, total, has_more, rows.view_of(), selected, w.model.active(), w.model.shuffled(), w.model.repeat())]
+    }
+    [wire_queue_page(id, s, w.queue_revision, total, has_more, rows.view_of(), selected, w.model.active())]
+}
+
+priv fn WireSession.dispatch_queue_list(w: WireSession, id: u64, s: u64, include_mode: bool) -> Vec<str> {
+    let rows: Vec<WireQueueRow> = Vec.new()
+    for entry in w.model.queue() {
+        let .Some(track) = w.model.queued_track(entry) else { continue }
+        rows.push(WireQueueRow { session: entry.session_id(), serial: entry.serial_number(), track_id: track.id })
+    }
+    let selected: Option<WireLoad> = match w.model.selected() {
+        .Some(entry) => .Some(WireLoad { session: entry.session_id(), serial: entry.serial_number() })
+        .None => .None
+    }
+    if include_mode {
+        return [wire_queue_list_with_mode(id, s, rows.view_of(), selected, w.model.active(), w.model.shuffled(), w.model.repeat())]
+    }
+    [wire_queue_list(id, s, rows.view_of(), selected, w.model.active())]
+}
+
+priv fn WireSession.dispatch_queue_mode(mut w: WireSession, id: u64, s: u64, args: WireQueueMode) -> Vec<str> {
+    let changed = false
+    if args.shuffle is .Some(enabled) {
+        if w.model.set_shuffle(enabled, s ^ id) { changed = true }
+    }
+    if args.repeat is .Some(mode) {
+        let domain_mode: vehicoule.Repeat = match mode {
+            .Off => .Off
+            .All => .All
+            .One => .One
+        }
+        if w.model.set_repeat(domain_mode) { changed = true }
+    }
+    if !changed { return [reply_noop(id, s)] }
+    w.seq += 1
+    w.queue_revision += 1
+    let shuffle = w.model.shuffled()
+    let repeat = w.model.repeat()
+    [
+        wire_queue_mode(id, s, shuffle, repeat),
+        wire_queue_mode_event(s, w.seq, shuffle, repeat)
+    ]
+}
+
+priv fn WireSession.dispatch_bookmark_list(w: WireSession, id: u64, s: u64, args: WireBookmarkList) -> Vec<str> {
+    let rows: Vec<WireBookmarkRow> = Vec.new()
+    let bookmarks = w.model.bookmarks()
+    for bid in bookmarks.ids() {
+        let .Some(bm) = bookmarks.get(bid) else { continue }
+        match bm.location {
+            .Passage { edition, passage } => {
+                if args.edition is .Some(filter) {
+                    if edition.id != filter { continue }
+                }
+                rows.push(WireBookmarkRow {
+                    id: bid.id,
+                    name: bm.name.clone(),
+                    edition: edition.id,
+                    location: .Passage { section: passage.section, offset: passage.offset }
+                })
+            }
+            .Page { layout, page } => {
+                if args.edition is .Some(filter) {
+                    if layout.edition.id != filter { continue }
+                }
+                let location: WireBookmarkLocation = if layout.id == 0 {
+                    .Page { page }
+                } else {
+                    .PageLayout { page, layout: layout.id }
+                }
+                rows.push(WireBookmarkRow {
+                    id: bid.id,
+                    name: bm.name.clone(),
+                    edition: layout.edition.id,
+                    location
+                })
+            }
+        }
+    }
+    [wire_bookmark_list(id, s, rows.view_of())]
+}
+
+priv fn WireSession.dispatch_bookmark_page(w: WireSession, id: u64, s: u64, args: WireBookmarkPage) -> Vec<str> {
+    if args.revision is .Some(revision) {
+        if w.bookmark_revision != revision { return [wire_refused(id, s, .StaleRevision)] }
+    }
+    // Collect matching rows in stable insertion order, applying the optional
+    // edition filter exactly as bookmark.list does.
+    let matched: Vec<WireBookmarkRow> = Vec.new()
+    let bookmarks = w.model.bookmarks()
+    for bid in bookmarks.ids() {
+        let .Some(bm) = bookmarks.get(bid) else { continue }
+        match bm.location {
+            .Passage { edition, passage } => {
+                if args.edition is .Some(filter) {
+                    if edition.id != filter { continue }
+                }
+                matched.push(WireBookmarkRow {
+                    id: bid.id,
+                    name: bm.name.clone(),
+                    edition: edition.id,
+                    location: .Passage { section: passage.section, offset: passage.offset }
+                })
+            }
+            .Page { layout, page } => {
+                if args.edition is .Some(filter) {
+                    if layout.edition.id != filter { continue }
+                }
+                let location: WireBookmarkLocation = if layout.id == 0 {
+                    .Page { page }
+                } else {
+                    .PageLayout { page, layout: layout.id }
+                }
+                matched.push(WireBookmarkRow {
+                    id: bid.id,
+                    name: bm.name.clone(),
+                    edition: layout.edition.id,
+                    location
+                })
+            }
+        }
+    }
+    let total = matched.len()
+    let cap = std.num.min(args.limit, MAX_BROWSE_PAGE)
+    let rows: Vec<WireBookmarkRow> = Vec.new()
+    let bytes = 0u64
+    let i = args.start
+    while i < total && rows.len() < cap {
+        let source = matched[i]
+        let row = WireBookmarkRow {
+            id: source.id,
+            name: source.name.clone(),
+            edition: source.edition,
+            location: source.location
+        }
+        let row_bytes = wire_bookmark_row_bytes(row)
+        // Always admit at least one row so a single long name still pages.
+        if !rows.is_empty() && bytes + row_bytes > MAX_WIRE_PAGE_ROW_BYTES { break }
+        bytes += row_bytes
+        rows.push(move row)
+        i += 1
+    }
+    let has_more = i < total
+    [wire_bookmark_page(id, s, w.bookmark_revision, total, has_more, rows.view_of())]
+}
+
+priv fn WireSession.dispatch_bookmark_add(mut w: WireSession, id: u64, s: u64, args: WireBookmarkAdd) -> Vec<str> {
+    let trimmed = args.name.trim()
+    if trimmed.is_empty() { return [wire_refused(id, s, .InvalidName)] }
+    let bookmark_id = vehicoule.BookmarkId { id: args.id }
+    if w.model.bookmarks().get(bookmark_id).is_some() {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    let edition = vehicoule.Edition { id: args.edition }
+    let location: vehicoule.BookmarkLocation = match args.location {
+        .Passage { section, offset } => .Passage { edition, passage: vehicoule.Passage { section, offset } }
+        .Page { page } => .Page { layout: vehicoule.Layout { edition, id: 0 }, page }
+        .PageLayout { page, layout } => .Page { layout: vehicoule.Layout { edition, id: layout }, page }
+    }
+    if w.model.add_bookmark(bookmark_id, trimmed.clone(), location) == .None {
+        return [wire_refused(id, s, .StaleRevision)]
+    }
+    w.seq += 1
+    w.bookmark_revision += 1
+    [
+        wire_bookmark_added(id, s, args.id, trimmed, args.edition),
+        wire_bookmark_added_event(s, w.seq, args.id, trimmed, args.edition)
+    ]
+}
+
+priv fn WireSession.dispatch_bookmark_remove(mut w: WireSession, id: u64, s: u64, args: WireBookmarkRemove) -> Vec<str> {
+    let bookmark_id = vehicoule.BookmarkId { id: args.id }
+    if w.model.remove_bookmark(bookmark_id) == .None { return [reply_noop(id, s)] }
+    w.seq += 1
+    w.bookmark_revision += 1
+    [
+        wire_bookmark_removed(id, s, args.id),
+        wire_bookmark_removed_event(s, w.seq, args.id)
+    ]
+}
+
+priv fn WireSession.dispatch_settings_get(w: WireSession, id: u64, s: u64) -> Vec<str> {
+    [wire_settings_get(id, s, w.model.settings_view())]
+}
+
+priv fn WireSession.dispatch_settings_set(mut w: WireSession, id: u64, s: u64, args: WireSettingsSet) -> Vec<str> {
+    if args.language is .Some(lang) {
+        if !vehicoule.DeviceSettings.valid_language(lang) {
+            return [wire_refused(id, s, .InvalidSetting)]
+        }
+    }
+    if args.r#region is .Some(reg) {
+        if !vehicoule.DeviceSettings.valid_region(reg) {
+            return [wire_refused(id, s, .InvalidSetting)]
+        }
+    }
+    let changed = false
+    if args.language is .Some(lang) {
+        if w.model.settings_view().language() != lang {
+            let _ = w.model.set_language(lang.clone())
+            changed = true
+        }
+    }
+    if args.theme is .Some(theme) {
+        let domain_theme: vehicoule.DeviceTheme = match theme {
+            .System => .System
+            .Zinc => .Zinc
+            .Graphite => .Graphite
+        }
+        if w.model.settings_view().theme() != domain_theme {
+            w.model.set_theme(domain_theme)
+            changed = true
+        }
+    }
+    if args.r#region is .Some(reg) {
+        if w.model.settings_view().r#region() != reg {
+            let _ = w.model.set_region(reg.clone())
+            changed = true
+        }
+    }
+    if args.provider is .Some(opt) {
+        let provider = vehicoule.Provider { id: opt.provider_id }
+        if w.model.settings_view().is_disabled(provider) != opt.disabled {
+            w.model.set_provider_disabled(provider, opt.disabled)
+            changed = true
+        }
+    }
+    if !changed { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_settings_changed(id, s, w.model.settings_view()),
+        wire_settings_event(s, w.seq, w.model.settings_view())
+    ]
+}
+
+/// Route one Wave-4 extension command (search history, Explore classification,
+/// local search) through the same envelope checks as core ops: strict decode,
+/// session match, request-id dedupe, ready gate, and attached client. Extension
+/// ops are decoded by app/wire_extensions.blood so the core WireCommand decoder
+/// and all existing commands keep their exact byte-level behavior.
+priv fn WireSession.dispatch_extension(mut w: WireSession, data: str, s: u64) -> Vec<str> {
+    let cmd = wire_ext_decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    if cmd.op is .SearchHistoryRecord(args) { return w.dispatch_search_history_record(id, s, args) }
+    if cmd.op is .SearchHistoryRemove(args) { return w.dispatch_search_history_remove(id, s, args) }
+    if cmd.op is .SearchHistoryClear { return w.dispatch_search_history_clear(id, s) }
+    if cmd.op is .SearchHistoryList { return w.dispatch_search_history_list(id, s) }
+    if cmd.op is .ClassifyExploreShelf(args) { return w.dispatch_classify_explore_shelf(id, s, args) }
+    if cmd.op is .ClassifyExploreButton(args) { return w.dispatch_classify_explore_button(id, s, args) }
+    if cmd.op is .SearchLocal(args) { return w.dispatch_search_local(id, s, args) }
+    [wire_protocol_error(.Some(id), s, .UnknownOp, .None)]
+}
+
+/// Record one query in the session-local search history. Blank or overlong
+/// queries are refused as invalid_name; an ignored record is a no-op.
+priv fn WireSession.dispatch_search_history_record(mut w: WireSession, id: u64, s: u64, args: WireExtQuery) -> Vec<str> {
+    let trimmed = args.query.trim()
+    if trimmed.is_empty() || trimmed.len() > vehicoule.MAX_SEARCH_QUERY_BYTES {
+        return [wire_refused(id, s, .InvalidName)]
+    }
+    if !w.search_history.record(trimmed) { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_recorded", .Some(trimmed.clone())),
+        wire_ext_history_event(s, w.seq, "search_history_recorded", .Some(trimmed))
+    ]
+}
+
+/// Remove every entry matching the query case-insensitively. A blank query is
+/// refused as invalid_name; a query with no match is a no-op.
+priv fn WireSession.dispatch_search_history_remove(mut w: WireSession, id: u64, s: u64, args: WireExtQuery) -> Vec<str> {
+    let trimmed = args.query.trim()
+    if trimmed.is_empty() { return [wire_refused(id, s, .InvalidName)] }
+    if !w.search_history.remove(trimmed) { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_removed", .Some(trimmed.clone())),
+        wire_ext_history_event(s, w.seq, "search_history_removed", .Some(trimmed))
+    ]
+}
+
+/// Drop every retained query. Clearing an already-empty history is a no-op.
+priv fn WireSession.dispatch_search_history_clear(mut w: WireSession, id: u64, s: u64) -> Vec<str> {
+    if !w.search_history.clear() { return [reply_noop(id, s)] }
+    w.seq += 1
+    [
+        wire_ext_history_changed(id, s, "search_history_cleared", .None),
+        wire_ext_history_event(s, w.seq, "search_history_cleared", .None)
+    ]
+}
+
+/// List the session-local search history, most recent first. Read-only: no
+/// event and no seq consumed.
+priv fn WireSession.dispatch_search_history_list(w: WireSession, id: u64, s: u64) -> Vec<str> {
+    let queries: Vec<str> = Vec.new()
+    let entries = w.search_history.entries()
+    for entry in entries.view_of() {
+        queries.push(entry.query.clone())
+    }
+    [wire_ext_history_list(id, s, queries.view_of())]
+}
+
+/// Classify one Explore shelf title into mood, genre, or other. Pure read.
+priv fn WireSession.dispatch_classify_explore_shelf(w: WireSession, id: u64, s: u64, args: WireExtShelfTitle) -> Vec<str> {
+    let _ = w
+    [wire_ext_classified(id, s, classify_shelf_title(args.title))]
+}
+
+/// Classify one Explore navigation button from its label and browse_id. Pure read.
+priv fn WireSession.dispatch_classify_explore_button(w: WireSession, id: u64, s: u64, args: WireExtNavButton) -> Vec<str> {
+    let _ = w
+    [wire_ext_classified(id, s, classify_nav_button(args.label, args.color, args.browse_id, args.params))]
+}
+
+/// Run the scored typo-tolerant local search over host-supplied items. Pure read.
+priv fn WireSession.dispatch_search_local(w: WireSession, id: u64, s: u64, args: WireExtLocalSearch) -> Vec<str> {
+    let _ = w
+    let hits = search_local(args.query, args.kind, args.items.view_of())
+    [wire_ext_search_hits(id, s, hits.view_of())]
+}
+
+/// Dispatch one history.recent command against a host-supplied checkpoint
+/// history. The WireSession owns no history; the durable bridge passes its
+/// checkpoint copy so the read reflects persisted state. The full envelope
+/// validation chain (strict decode, session match, request-id dedupe, ready
+/// gate, attached client) runs exactly as in dispatch. Read-only: the reply
+/// carries a null change and no event is emitted, and no seq is consumed.
+pub fn WireSession.dispatch_history_recent(mut w: WireSession, data: str, history: vehicoule.History) -> Vec<str> {
+    let s = w.model.sessions.session_id()
+    let cmd = WireCommand.decode(data) catch { e => {
+        let id: Option<u64> = if data.len() > MAX_WIRE_COMMAND_BYTES { .None } else {
+            let parsed: Option<u64> = try command_id(data)
+            parsed
+        }
+        let code: ReplyErrorCode = match e {
+            .UnknownField => .UnknownField
+            .UnknownOp => .UnknownOp
+            .UnsupportedVersion => .UnsupportedVersion
+            _ => .Malformed
+        }
+        return [wire_protocol_error(id, s, code, .None)]
+    } }
+    let id = cmd.id
+    if cmd.session != s { return [wire_refused(id, s, .StaleClient)] }
+    if w.last is .Some(n) {
+        if id <= n { return [wire_protocol_error(.Some(id), s, .DuplicateRequest, .None)] }
+    }
+    w.last = .Some(id)
+    if !w.ready || w.seq == std.u64.MAX { return [wire_protocol_error(.Some(id), s, .NotReady, .None)] }
+    let .Some(c) = cmd.client else { return [wire_refused(id, s, .StaleClient)] }
+    let client = Client { session: c.session, generation: c.generation }
+    if !w.model.attached(client) { return [wire_refused(id, s, .StaleClient)] }
+    let .HistoryRecent(args) = cmd.op else {
+        return [wire_protocol_error(.Some(id), s, .UnknownOp, .None)]
+    }
+    let all = history.items()
+    let total = all.len()
+    let cap = std.num.min(args.limit, MAX_WIRE_HISTORY_RECENT)
+    let count = std.num.min(cap, total)
+    let bounded: Vec<vehicoule.Item> = Vec.new()
+    for i in 0..count {
+        bounded.push(all[i])
+    }
+    [wire_history_recent(id, s, total, bounded.view_of())]
+}
+
+pub fn WireSession.confirm(mut w: WireSession, token: Seek, actual_ms: u64) -> Option<str> {
+    if w.seq == std.u64.MAX || !w.model.finish_seek(token, .Some(actual_ms)) { return .None }
+    w.seq += 1
+    let s = w.model.sessions.session_id()
+    .Some(wire_position_event(s, w.seq, s, token.load.serial_number(), token.serial))
+}

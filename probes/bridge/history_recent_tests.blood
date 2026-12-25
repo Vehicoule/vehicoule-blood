@@ -1,0 +1,410 @@
+namespace bridgeprobe
+
+// Tests for the read-only history.recent API v1 operation. The durable bridge
+// intercepts history.recent on checkpoint-backed handles and routes it through
+// WireSession.dispatch_history_recent with the checkpoint history, so the read
+// reflects persisted state. These tests prove: strict decode, read-only
+// classification, empty/restore/privacy behavior, most-recent-first ordering,
+// bounded limits, replay and stale-client fences, no event emission, no
+// persistence side effects, and positive sample visibility.
+
+priv fn hr_cmd(id: u64, session: u64, gen: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn hr_recent_args(limit: u64) -> str {
+    "{\"limit\":\"${limit}\"}"
+}
+
+priv fn hr_position_args(session: u64, serial: u64, ms: u64) -> str {
+    "{\"load\":{\"session\":\"${session}\",\"serial\":\"${serial}\"},\"ms\":\"${ms}\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Detection and classification
+// ---------------------------------------------------------------------------
+
+test "history recent detection identifies only history.recent commands" {
+    assert is_history_recent_command(hr_cmd(1, 6, 1, "history.recent", hr_recent_args(10)))
+    assert !is_history_recent_command(hr_cmd(2, 6, 1, "queue.list", "{}"))
+    assert !is_history_recent_command(hr_cmd(3, 6, 1, "settings.get", "{}"))
+    assert !is_history_recent_command(hr_cmd(4, 6, 1, "position", hr_position_args(6, 1, 1000)))
+    assert !is_history_recent_command("not json")
+    assert !is_history_recent_command("")
+}
+
+test "history recent is classified read-only for persistence" {
+    let cmd = hr_cmd(1, 6, 1, "history.recent", hr_recent_args(10))
+    assert !is_mutating_command(cmd)
+    // Sanity: a mutating op still classifies as mutating.
+    assert is_mutating_command(hr_cmd(2, 6, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))
+}
+
+// ---------------------------------------------------------------------------
+// Strict decode
+// ---------------------------------------------------------------------------
+
+test "history recent decode accepts a valid limit" {
+    let text = hr_cmd(1, 6, 1, "history.recent", hr_recent_args(50))
+    let .Ok(cmd) = try app.WireCommand.decode(text) else { assert false; return }
+    let .HistoryRecent(args) = cmd.op else { assert false; return }
+    assert args.limit == 50
+}
+
+test "history recent decode rejects missing limit" {
+    let text = hr_cmd(1, 6, 1, "history.recent", "{}")
+    let result = try app.WireCommand.decode(text)
+    assert result.is_err()
+}
+
+test "history recent decode rejects unknown fields" {
+    let text = hr_cmd(1, 6, 1, "history.recent", "{\"limit\":\"10\",\"offset\":\"0\"}")
+    let result = try app.WireCommand.decode(text)
+    assert result.is_err()
+}
+
+test "history recent decode rejects non-string limit" {
+    let text = hr_cmd(1, 6, 1, "history.recent", "{\"limit\":10}")
+    let result = try app.WireCommand.decode(text)
+    assert result.is_err()
+}
+
+test "history recent decode rejects negative limit" {
+    let text = hr_cmd(1, 6, 1, "history.recent", "{\"limit\":\"-1\"}")
+    let result = try app.WireCommand.decode(text)
+    assert result.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Empty history on a fresh app checkpoint
+// ---------------------------------------------------------------------------
+
+test "history recent returns empty on a fresh app checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-empty-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(80, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 80)?
+        let reply = bridge_send_ok(h, hr_cmd(3, 80, 1, "history.recent", hr_recent_args(50)))?
+        assert reply.contains("\"status\":\"applied\"")
+        assert reply.contains("\"change\":null")
+        assert reply.contains("\"total\":\"0\"")
+        assert reply.contains("\"items\":[]")
+        // Read-only: exactly one envelope, no event.
+        assert !reply.contains("\"kind\":\"event\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positive sample flow: record then read back
+// ---------------------------------------------------------------------------
+
+test "history recent returns recorded items most-recent-first after positive samples" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-positive-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(81, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 81)?
+
+        // Enqueue and play track 101, then advance the position to record.
+        let _ = bridge_send_ok(h, hr_cmd(3, 81, 1, "queue.enqueue", "{\"track_id\":\"101\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(4, 81, 1, "playback.play", "{\"entry\":{\"session\":\"81\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(5, 81, 1, "position", hr_position_args(81, 1, 15000)))?
+
+        // Enqueue and play track 102 on a fresh load, then advance to record.
+        let _ = bridge_send_ok(h, hr_cmd(6, 81, 1, "queue.enqueue", "{\"track_id\":\"102\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(7, 81, 1, "playback.play", "{\"entry\":{\"session\":\"81\",\"serial\":\"2\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(8, 81, 1, "position", hr_position_args(81, 2, 8000)))?
+
+        // Most recent first: 102 was recorded after 101.
+        let reply = bridge_send_ok(h, hr_cmd(9, 81, 1, "history.recent", hr_recent_args(50)))?
+        assert reply.contains("\"status\":\"applied\"")
+        assert reply.contains("\"total\":\"2\"")
+        assert reply.contains("\"kind\":\"track\"")
+        // 102 appears before 101 in the items array.
+        let idx_102 = reply.find("\"id\":\"102\"") catch { std.NotFound { .. } => return assert false }
+        let idx_101 = reply.find("\"id\":\"101\"") catch { std.NotFound { .. } => return assert false }
+        assert idx_102 < idx_101
+        // Read-only: no event envelope.
+        assert !reply.contains("\"kind\":\"event\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded limit
+// ---------------------------------------------------------------------------
+
+test "history recent respects the requested limit" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-limit-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(82, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 82)?
+
+        // Record three tracks.
+        for i in 0..3 {
+            let track_id = 200 + i
+            let serial = i + 1
+            let _ = bridge_send_ok(h, hr_cmd(10 + i * 3, 82, 1, "queue.enqueue", "{\"track_id\":\"${track_id}\"}"))?
+            let _ = bridge_send_ok(h, hr_cmd(11 + i * 3, 82, 1, "playback.play", "{\"entry\":{\"session\":\"82\",\"serial\":\"${serial}\"}}"))?
+            let _ = bridge_send_ok(h, hr_cmd(12 + i * 3, 82, 1, "position", hr_position_args(82, serial, 1000 + i * 1000)))?
+        }
+
+        // Request only 2 of the 3 recorded items.
+        let reply = bridge_send_ok(h, hr_cmd(30, 82, 1, "history.recent", hr_recent_args(2)))?
+        assert reply.contains("\"total\":\"3\"")
+        // Exactly two items returned: the two most recent (202, 201).
+        assert reply.contains("\"id\":\"202\"")
+        assert reply.contains("\"id\":\"201\"")
+        assert !reply.contains("\"id\":\"200\"")
+        assert wire_close(h)
+    }
+}
+
+test "history recent clamps limit to MAX_WIRE_HISTORY_RECENT" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-clamp-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(83, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 83)?
+
+        // Record one track.
+        let _ = bridge_send_ok(h, hr_cmd(3, 83, 1, "queue.enqueue", "{\"track_id\":\"301\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(4, 83, 1, "playback.play", "{\"entry\":{\"session\":\"83\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(5, 83, 1, "position", hr_position_args(83, 1, 5000)))?
+
+        // A limit far above the cap still succeeds and returns the one item.
+        let reply = bridge_send_ok(h, hr_cmd(6, 83, 1, "history.recent", hr_recent_args(999999)))?
+        assert reply.contains("\"total\":\"1\"")
+        assert reply.contains("\"id\":\"301\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay and stale-client fences
+// ---------------------------------------------------------------------------
+
+test "history recent refuses a stale client generation" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-stale-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(84, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 84)?
+        // Generation 99 was never attached; generation 1 is current.
+        let reply = bridge_send_ok(h, hr_cmd(3, 84, 99, "history.recent", hr_recent_args(10)))?
+        assert reply.contains("\"status\":\"refused\"")
+        assert reply.contains("\"refusal\":\"stale_client\"")
+        assert wire_close(h)
+    }
+}
+
+test "history recent refuses a replayed request id" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-replay-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(85, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 85)?
+        let cmd = hr_cmd(3, 85, 1, "history.recent", hr_recent_args(10))
+        let _ = bridge_send_ok(h, cmd)?
+        // Replaying the same request id is refused as duplicate_request.
+        let reply = bridge_send_ok(h, cmd)?
+        assert reply.contains("\"kind\":\"error\"")
+        assert reply.contains("\"error\":\"duplicate_request\"")
+        assert wire_close(h)
+    }
+}
+
+test "history recent refuses a wrong session" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-session-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(86, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 86)?
+        // Command addressed to session 999 instead of 86.
+        let reply = bridge_send_ok(h, hr_cmd(3, 999, 1, "history.recent", hr_recent_args(10)))?
+        assert reply.contains("\"status\":\"refused\"")
+        assert reply.contains("\"refusal\":\"stale_client\"")
+        assert wire_close(h)
+    }
+}
+
+test "history recent refuses before hello" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-notready-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(87, std.bytes.of_str(db))
+        assert h != 0
+        // No hello: the ready gate refuses the command.
+        let reply = bridge_send_ok(h, hr_cmd(1, 87, 1, "history.recent", hr_recent_args(10)))?
+        assert reply.contains("\"kind\":\"error\"")
+        assert reply.contains("\"error\":\"not_ready\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only: no persistence side effects
+// ---------------------------------------------------------------------------
+
+test "history recent never writes the checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-readonly-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(88, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 88)?
+
+        // Record one sample so the checkpoint has history content.
+        let _ = bridge_send_ok(h, hr_cmd(3, 88, 1, "queue.enqueue", "{\"track_id\":\"401\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(4, 88, 1, "playback.play", "{\"entry\":{\"session\":\"88\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(5, 88, 1, "position", hr_position_args(88, 1, 3000)))?
+
+        // Capture the checkpoint bytes after the mutating commands settle.
+        let before = std.sys.Fs.read(db)?
+
+        // Issue several history.recent reads.
+        let _ = bridge_send_ok(h, hr_cmd(6, 88, 1, "history.recent", hr_recent_args(10)))?
+        let _ = bridge_send_ok(h, hr_cmd(7, 88, 1, "history.recent", hr_recent_args(50)))?
+        let _ = bridge_send_ok(h, hr_cmd(8, 88, 1, "history.recent", hr_recent_args(1)))?
+
+        // The checkpoint file is byte-identical: reads never persist.
+        let after = std.sys.Fs.read(db)?
+        assert before.len() == after.len()
+        for i in 0..before.len() {
+            assert before[i] == after[i]
+        }
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore: cold restart returns persisted history
+// ---------------------------------------------------------------------------
+
+test "history recent returns persisted items after a cold restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-restore-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+
+        // Phase 1: record two tracks and close.
+        let h1 = app_open(89, std.bytes.of_str(db))
+        assert h1 != 0
+        bridge_hello_attach(h1, 89)?
+        let _ = bridge_send_ok(h1, hr_cmd(3, 89, 1, "queue.enqueue", "{\"track_id\":\"501\"}"))?
+        let _ = bridge_send_ok(h1, hr_cmd(4, 89, 1, "playback.play", "{\"entry\":{\"session\":\"89\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h1, hr_cmd(5, 89, 1, "position", hr_position_args(89, 1, 10000)))?
+        let _ = bridge_send_ok(h1, hr_cmd(6, 89, 1, "queue.enqueue", "{\"track_id\":\"502\"}"))?
+        let _ = bridge_send_ok(h1, hr_cmd(7, 89, 1, "playback.play", "{\"entry\":{\"session\":\"89\",\"serial\":\"2\"}}"))?
+        let _ = bridge_send_ok(h1, hr_cmd(8, 89, 1, "position", hr_position_args(89, 2, 4000)))?
+        assert wire_close(h1)
+
+        // Phase 2: cold restart on a fresh session, read the persisted history.
+        let h2 = app_open(90, std.bytes.of_str(db))
+        assert h2 != 0
+        bridge_hello_attach(h2, 90)?
+        let reply = bridge_send_ok(h2, hr_cmd(3, 90, 1, "history.recent", hr_recent_args(50)))?
+        assert reply.contains("\"total\":\"2\"")
+        // Most recent first: 502 was recorded after 501.
+        let idx_502 = reply.find("\"id\":\"502\"") catch { std.NotFound { .. } => return assert false }
+        let idx_501 = reply.find("\"id\":\"501\"") catch { std.NotFound { .. } => return assert false }
+        assert idx_502 < idx_501
+        assert wire_close(h2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy: opt-out history stores no rows
+// ---------------------------------------------------------------------------
+
+test "history recent returns empty when recording is disabled" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-privacy-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(91, std.bytes.of_str(db))
+        assert h != 0
+
+        // Turn off history recording directly on the checkpoint before any
+        // sample is recorded. There is no wire op for this toggle; the host
+        // owns the privacy flag.
+        let disabled = std.hot.try_with_box_mut<WireBridge, bool>(h) { bridge =>
+            let .Some(cp) = std.mem.take(mut bridge.checkpoint) else { return false }
+            let turned_off = cp.history.set_recording(false, 1)
+            bridge.checkpoint = .Some(move cp)
+            turned_off
+        } ?? false
+        assert disabled
+
+        bridge_hello_attach(h, 91)?
+        let _ = bridge_send_ok(h, hr_cmd(3, 91, 1, "queue.enqueue", "{\"track_id\":\"601\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(4, 91, 1, "playback.play", "{\"entry\":{\"session\":\"91\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(5, 91, 1, "position", hr_position_args(91, 1, 7000)))?
+
+        // The sample was accepted for playback but no history row was stored.
+        let reply = bridge_send_ok(h, hr_cmd(6, 91, 1, "history.recent", hr_recent_args(50)))?
+        assert reply.contains("\"total\":\"0\"")
+        assert reply.contains("\"items\":[]")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-durable handles have no checkpoint history
+// ---------------------------------------------------------------------------
+
+test "history recent returns unknown_op on a non-durable handle" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        // shell_open seeds an active load so the op reaches the core dispatch
+        // fallback (unknown_op) instead of the stale_load active-playback gate.
+        let h = shell_open(92)
+        assert h != 0
+        bridge_hello_attach(h, 92)?
+        let reply = bridge_send_ok(h, hr_cmd(3, 92, 1, "history.recent", hr_recent_args(10)))?
+        assert reply.contains("\"kind\":\"error\"")
+        assert reply.contains("\"error\":\"unknown_op\"")
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero limit returns no items but reports the total
+// ---------------------------------------------------------------------------
+
+test "history recent with zero limit returns empty items and the total" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-hr-zero-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(93, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 93)?
+        let _ = bridge_send_ok(h, hr_cmd(3, 93, 1, "queue.enqueue", "{\"track_id\":\"701\"}"))?
+        let _ = bridge_send_ok(h, hr_cmd(4, 93, 1, "playback.play", "{\"entry\":{\"session\":\"93\",\"serial\":\"1\"}}"))?
+        let _ = bridge_send_ok(h, hr_cmd(5, 93, 1, "position", hr_position_args(93, 1, 2000)))?
+
+        let reply = bridge_send_ok(h, hr_cmd(6, 93, 1, "history.recent", hr_recent_args(0)))?
+        assert reply.contains("\"total\":\"1\"")
+        assert reply.contains("\"items\":[]")
+        assert wire_close(h)
+    }
+}

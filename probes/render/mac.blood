@@ -1,0 +1,76 @@
+namespace rendercheck
+
+priv fn capture(light: bool, french: bool, path: str, clip: [u8]) -> u8 needs { ui.WindowHost } {
+    let theme: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let sh = ui.Window.open(368.0, 620.0, "Vehicoule", theme, .Headless {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if !sh.has_cap(ui.CAP_EXTERNAL_TEX) { return 3 }
+    let rgba = cover_rgba()
+    let cover = sh.upload_image(rgba.view_of(), 144, 144)
+    if cover.is_none() { return 4 }
+    defer sh.release_image(cover)
+    let slot = ui.ExternalSlot { raw: 1 }
+    defer sh.clear_external(slot)
+    let app = Sample { light, french, cover, frame: ui.ImageId.external(slot) }
+    let scene = ui.Scene.open<Msg>(48, 368.0, 620.0)
+    // Alternate synthetic endpoints or advance one decoded frame per upload.
+    // Keep the theme fixed so a stale external texture fails the sun check.
+    for i in 0..9 {
+        let index = if clip.len == 0 { (i % 2) * 8 } else { i }
+        if clip.len == 0 {
+            let pixels = sea_at(index.to_u32(), true)
+            if !sh.upload_external(slot, pixels.view_of(), 320, 180, .Bgra8) { return 5 }
+        } else {
+            let start = i * 320 * 180 * 4
+            if !sh.upload_external(slot, clip[start..(start + 320 * 180 * 4)], 320, 180, .Bgra8) { return 5 }
+        }
+        if i > 0 { scene.pending = .Paint }
+        if clip.len > 0 && i == 4 {
+            app.second_cue = true
+            scene.invalidate()
+        }
+        let kind = scene.step_host(app, mut sh)
+        if kind is .Idle { return 6 }
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        let status = verify_pixels(sh, scene, index.to_u32(), light)
+        if status != 0 { return status }
+    }
+    if !sh.screenshot(path) { return 7 }
+    // A real host layout should allocate more vertical space for larger type.
+    let passage = ui.key("probe").child("passage")
+    let .Some(before) = scene.rect_of(passage) else { return 8 }
+    app.large = true
+    scene.invalidate()
+    let kind = scene.step_host(app, mut sh)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let .Some(after) = scene.rect_of(passage) else { return 8 }
+    if after.h <= before.h || after.y + after.h > 620.0 { return 9 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        if (std.sys.Env.var("VEHICOULE_VIDEO") ?? "") == "1" {
+            let size = 9u64 * 320 * 180 * 4
+            let clip = std.sys.Fs.read_regular_bounded_nofollow(".blood/sea.bgra", size) catch { std.sys.IoError { .. } => return 25 }
+            if clip.len() != size { return 25 }
+            return capture(false, true, ".blood/decoded-metal.png", clip.view_of())
+        }
+        let args = std.os.args()
+        if args.contains("--library") {
+            return mac_library(args.contains("--zinc"), !args.contains("--en"), .None, args.contains("--smoke"))
+        }
+        for light in [false, true] {
+            for french in [false, true] {
+                let theme = if light { "zinc" } else { "graphite" }
+                let locale = if french { "fr" } else { "en" }
+                let library = mac_library(light, french, .Some(".blood/library-$theme-$locale.png"), false)
+                if library != 0 { return library }
+                let status = capture(light, french, ".blood/$theme-$locale.png", [])
+                if status != 0 { return status }
+            }
+        }
+        0
+    }
+}

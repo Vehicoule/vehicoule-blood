@@ -1,0 +1,244 @@
+namespace vehicoule
+
+// Walk the usable fallback order through the public resolve API.
+priv fn fallback_order(c: Catalog, item: Item) -> Vec<Source> {
+    let seen: Vec<Source> = []
+    loop {
+        let .Some(source) = c.resolve_excluding(item, seen.view_of()) else { break seen }
+        seen.push(source)
+    }
+}
+
+priv fn expect_source_order(c: Catalog, item: Item, expected: [Source]) {
+    let actual = fallback_order(c, item)
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() { assert actual[i] == expected[i] }
+}
+
+// Expect ReassignConflict naming `want` as the current owner.
+priv fn expect_conflict(mut c: Catalog, source: Source, expected: Item, target: Item, want: Option<Item>) fails { NotStream, ReceiptExhausted } {
+    let _ = c.reassign(source, expected, target) catch {
+        ReassignConflict { existing } => {
+            assert existing == want
+            return
+        }
+        _ => ?,
+    }
+    assert false
+}
+
+// Expect NotStream from a reassignment attempt.
+priv fn expect_not_stream(mut c: Catalog, source: Source, expected: Item, target: Item) fails { ReassignConflict, ReceiptExhausted } {
+    let _ = c.reassign(source, expected, target) catch {
+        NotStream { .. } => return,
+        _ => ?,
+    }
+    assert false
+}
+
+priv fn expect_stale(mut c: Catalog, receipt: Reassignment) {
+    assert (try c.undo(receipt)).is_err()
+}
+
+test "a correction moves a stream and undo restores the original fallback order" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let provider = Provider { id: 1 }
+    let other_provider = Provider { id: 2 }
+    let file: Source = .File(1)
+    let stream: Source = .Stream { provider, entry: 7 }
+    let tail: Source = .File(2)
+    let rival: Source = .Stream { provider: other_provider, entry: 9 }
+    c.link(studio, file)?
+    c.link(studio, stream)?
+    c.link(studio, tail)?
+    c.link(live, rival)?
+    c.set_enabled(provider, true)
+    c.set_enabled(other_provider, true)
+    expect_source_order(c, studio, [file, stream, tail])
+    expect_source_order(c, live, [rival])
+
+    let receipt = c.reassign(stream, studio, live)?
+    assert c.owner(stream) == .Some(live)
+    expect_source_order(c, studio, [file, tail])
+    expect_source_order(c, live, [rival, stream])
+
+    c.undo(receipt)?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [file, stream, tail])
+    expect_source_order(c, live, [rival])
+}
+
+test "a correction refuses a mismatched expected owner and names the current one" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let remaster: Item = .Track(Recording { id: 3 })
+    let provider = Provider { id: 1 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.link(studio, stream)?
+    c.set_enabled(provider, true)
+
+    expect_conflict(mut c, stream, live, remaster, .Some(studio))?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [stream])
+    expect_source_order(c, live, [])
+    expect_source_order(c, remaster, [])
+
+    let stray: Source = .Stream { provider, entry: 8 }
+    expect_conflict(mut c, stray, studio, live, .None)?
+    assert c.owner(stray).is_none()
+}
+
+test "a correction refuses files and downloads" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let file: Source = .File(1)
+    let download: Source = .Download(2)
+    c.link(studio, file)?
+    c.link(studio, download)?
+
+    expect_not_stream(mut c, file, studio, live)?
+    expect_not_stream(mut c, download, studio, live)?
+    assert c.owner(file) == .Some(studio)
+    assert c.owner(download) == .Some(studio)
+    assert c.resolve(studio) == .Some(download)
+    assert c.resolve_excluding(studio, [download]) == .Some(file)
+}
+
+test "a stale receipt is rejected after the source moves back and forth" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let provider = Provider { id: 1 }
+    let file: Source = .File(1)
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.link(studio, file)?
+    c.link(studio, stream)?
+    c.set_enabled(provider, true)
+
+    let first = c.reassign(stream, studio, live)?
+    let second = c.reassign(stream, live, studio)?
+    let third = c.reassign(stream, studio, live)?
+    assert c.owner(stream) == .Some(live)
+
+    expect_stale(mut c, first)
+    expect_stale(mut c, second)
+    assert c.owner(stream) == .Some(live)
+    expect_source_order(c, studio, [file])
+    expect_source_order(c, live, [stream])
+
+    c.undo(third)?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [file, stream])
+    expect_source_order(c, live, [])
+}
+
+test "a stale receipt is rejected after unlink and relink" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let provider = Provider { id: 1 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.link(studio, stream)?
+    c.set_enabled(provider, true)
+
+    let receipt = c.reassign(stream, studio, live)?
+    c.unlink(stream)
+    expect_stale(mut c, receipt)
+    assert c.owner(stream).is_none()
+
+    c.link(studio, stream)?
+    expect_stale(mut c, receipt)
+    assert c.owner(stream) == .Some(studio)
+
+    let again = c.reassign(stream, studio, live)?
+    c.unlink(stream)
+    c.link(live, stream)?
+    expect_stale(mut c, again)
+    assert c.owner(stream) == .Some(live)
+}
+
+test "a correction undo is single-use and restores a removed list" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let provider = Provider { id: 1 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.link(studio, stream)?
+    c.set_enabled(provider, true)
+
+    let receipt = c.reassign(stream, studio, live)?
+    expect_source_order(c, studio, [])
+    expect_source_order(c, live, [stream])
+
+    c.undo(receipt)?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [stream])
+    expect_source_order(c, live, [])
+
+    expect_stale(mut c, receipt)
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [stream])
+}
+
+test "reassigning to the current owner keeps the order and issues a receipt" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let provider = Provider { id: 1 }
+    let other_provider = Provider { id: 2 }
+    let first: Source = .File(1)
+    let stream: Source = .Stream { provider, entry: 7 }
+    let last: Source = .Stream { provider: other_provider, entry: 8 }
+    c.link(studio, first)?
+    c.link(studio, stream)?
+    c.link(studio, last)?
+    c.set_enabled(provider, true)
+    c.set_enabled(other_provider, true)
+
+    let receipt = c.reassign(stream, studio, studio)?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [first, stream, last])
+
+    c.undo(receipt)?
+    assert c.owner(stream) == .Some(studio)
+    expect_source_order(c, studio, [first, stream, last])
+}
+
+test "automatic linking still respects a reassigned owner" {
+    let c = Catalog.new()
+    let studio: Item = .Track(Recording { id: 1 })
+    let live: Item = .Track(Recording { id: 2 })
+    let provider = Provider { id: 1 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    c.link(studio, stream)?
+    c.set_enabled(provider, true)
+
+    let receipt = c.reassign(stream, studio, live)?
+    c.link(live, stream)?
+    assert (try c.link(studio, stream)).is_err()
+    assert c.owner(stream) == .Some(live)
+
+    c.undo(receipt)?
+    c.link(studio, stream)?
+    assert c.owner(stream) == .Some(studio)
+}
+
+test "an unrelated catalogue receipt cannot substitute a different original owner" {
+    let a = Catalog.new()
+    let b = Catalog.new()
+    let stream: Source = .Stream { provider: Provider { id: 1 }, entry: 2 }
+    let one: Item = .Track(Recording { id: 1 })
+    let two: Item = .Track(Recording { id: 2 })
+    let three: Item = .Track(Recording { id: 3 })
+    a.link(one, stream)?
+    b.link(two, stream)?
+    let foreign = a.reassign(stream, one, three)?
+    let local = b.reassign(stream, two, three)?
+    expect_stale(mut b, foreign)
+    assert b.owner(stream) == .Some(three)
+    b.undo(local)?
+    assert b.owner(stream) == .Some(two)
+}

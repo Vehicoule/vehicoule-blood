@@ -1,0 +1,75 @@
+namespace mediaprobe
+
+// Two invocations deliberately share only a checkpoint, never a live load.
+priv fn video(path: str, action: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let dir = std.path.parent(path) catch { NotFound {} => fail bsqlite.Error.Mismatch }
+    let primary = "$dir/primary.mov"
+    let backup = "$dir/backup.mov"
+    let cut = vehicoule.Cut { id: 8 }
+    let video_item: vehicoule.Item = .Video(cut)
+    let alternate = vehicoule.Cut { id: 9 }
+    let primary_missing = !(std.sys.Fs.exists(primary) catch { std.sys.IoError { .. } => fail bsqlite.Error.Io })
+    let backup_present = std.sys.Fs.exists(backup) catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
+    if !primary_missing || !backup_present { fail bsqlite.Error.Mismatch }
+    if action == "resume" {
+        let state = storage.load(path, 2)?
+        let model = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+        if model.active().is_some() || model.video_ms(alternate) != .Some(400) { fail bsqlite.Error.Mismatch }
+        if !model.is_favorite(video_item) || model.items().len() != 1 || model.items()[0] != video_item { fail bsqlite.Error.Mismatch }
+        let catalog = vehicoule.Catalog.for_host()
+        if catalog.resolve(video_item).is_some() { fail bsqlite.Error.Mismatch }
+        let files = app.LocalFiles.new(2)
+        let .Ok(reverified) = try files.begin(2, video_item) else { fail bsqlite.Error.Corrupt }
+        files.verified(mut catalog, reverified) catch { app.StaleVerification {} => fail bsqlite.Error.Mismatch, vehicoule.SourceConflict { .. } => fail bsqlite.Error.Mismatch }
+        if catalog.resolve(video_item) != .Some(.File(2)) { fail bsqlite.Error.Mismatch }
+        let .Some(playback) = model.play_video(cut) else { fail bsqlite.Error.Corrupt }
+        let retry = app.PlaybackRetry.new()
+        let .Some(resolved) = model.begin_source(mut retry, catalog) else { fail bsqlite.Error.Mismatch }
+        if resolved.source != .File(2) || resolved.load != playback.load { fail bsqlite.Error.Mismatch }
+        let ms = playback.position_ms
+        if ms == 0 || ms >= 3000 { fail bsqlite.Error.Mismatch }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("$ms") catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
+        return
+    }
+    let ms = std.num.parse_u64(action) catch { _ => fail bsqlite.Error.Mismatch }
+    if ms == 0 || ms >= 3000 { fail bsqlite.Error.Mismatch }
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let _ = model.save(video_item)
+    let _ = model.set_favorite(video_item, true)
+    let catalog = vehicoule.Catalog.for_host()
+    let files = app.LocalFiles.new(1)
+    for id in 1u64..3u64 {
+        let .Ok(receipt) = try files.begin(id, video_item) else { fail bsqlite.Error.Corrupt }
+        files.verified(mut catalog, receipt) catch { app.StaleVerification {} => fail bsqlite.Error.Mismatch, vehicoule.SourceConflict { .. } => fail bsqlite.Error.Mismatch }
+    }
+    let .Some(old) = model.play_video(alternate) else { fail bsqlite.Error.Corrupt }
+    let _ = model.position(old.load, 400)
+    let .Some(current) = model.play_video(cut) else { fail bsqlite.Error.Corrupt }
+    let retry = app.PlaybackRetry.new()
+    let .Some(first) = model.begin_source(mut retry, catalog) else { fail bsqlite.Error.Mismatch }
+    if first.source != .File(1) || first.load != current.load { fail bsqlite.Error.Mismatch }
+    if model.source_sample(retry, first, .None, ms) != .Position(current.load) { fail bsqlite.Error.Mismatch }
+    if model.position(old.load, 999) != .None { fail bsqlite.Error.Mismatch }
+    files.remove(mut catalog, 1)
+    let .Retry { request, position_ms } = model.source_failed(mut retry, first, .Transient, catalog) else { fail bsqlite.Error.Mismatch }
+    if request.source != .File(2) || request.load == first.load || position_ms != ms { fail bsqlite.Error.Mismatch }
+    if model.source_sample(retry, first, .None, 42) != .None { fail bsqlite.Error.Mismatch }
+    if model.video_ms(cut) != .Some(ms) { fail bsqlite.Error.Mismatch }
+    storage.save(path, model.library_view(), model.sessions_view(), model.metadata_view(),
+        vehicoule.History.new(0), storage.Resources.new())?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    if args[0] == "save" || args[0] == "restore" {
+        provide { Media } { return local_media(args[1], args[0] == "restore") }
+    }
+    match (try video(args[0], args[1])) {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Video checkpoint failed: ${std.text.show(e)}")
+            1
+        }
+    }
+}

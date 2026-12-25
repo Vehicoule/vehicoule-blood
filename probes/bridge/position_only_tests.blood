@@ -1,0 +1,249 @@
+namespace bridgeprobe
+
+// Tests for the position-only save path in dispatch_wire. When a mutating
+// command only advances the playback position (a `position` sample or a
+// confirmed `seek`), the bridge persists through storage.save_sessions_only,
+// a sessions-only SQLite UPDATE that leaves every other domain byte-identical.
+// These tests prove the fast path persists correctly across cold restart,
+// preserves unrelated domains, keeps the existing rollback safeguard, and
+// falls back to the full save when the schema is pre-v5.
+
+priv fn pos_cmd(id: u64, session: u64, gen: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn pos_send(handle: u64, cmd: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    assert dispatch_wire(handle, std.bytes.of_str(cmd)) == 1
+    let wide = ""
+    for _ in 0..8192 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let n = read_wire(handle, mut room)
+    assert n > 0 && n <= 8192
+    std.text.from_utf8(room.slice(0, n))?
+}
+
+/// Send hello + attach and return the attach reply (generation 1).
+priv fn pos_hello_attach(handle: u64, session: u64) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    let _ = pos_send(handle, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"${session}\",\"op\":\"hello\",\"args\":{}}")?
+    pos_send(handle, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"${session}\",\"op\":\"attach\",\"args\":{}}")?
+}
+
+/// A `position` command on a durable handle persists through the sessions-only
+/// UPDATE and survives a cold restart. A `save.set` applied before the
+/// position update must remain intact: the sessions-only UPDATE must not
+/// touch the library column.
+test "position-only save persists position and preserves the library domain across restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-pos-only-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "pos.db")
+
+        // Phase 1 (session 70): open the fixture, save track 42, then send
+        // position updates. The save.set uses the full save path; the
+        // position commands use the sessions-only UPDATE.
+        let h1 = open_checkpoint(70, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 70)?
+        let sv = pos_send(h1, pos_cmd(3, 70, 1, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))?
+        assert sv.contains("\"kind\":\"saved\"")
+        // Untagged position samples omit seek_serial entirely.
+        let p1 = pos_send(h1, pos_cmd(4, 70, 1, "position", "{\"load\":{\"session\":\"70\",\"serial\":\"1\"},\"ms\":\"12345\"}"))?
+        assert p1.contains("\"kind\":\"position\"")
+        let p2 = pos_send(h1, pos_cmd(5, 70, 1, "position", "{\"load\":{\"session\":\"70\",\"serial\":\"1\"},\"ms\":\"23456\"}"))?
+        assert p2.contains("\"kind\":\"position\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 71, cold restart): the position survived via the
+        // sessions-only UPDATE and the saved flag survived untouched.
+        let h2 = open_checkpoint(71, db)
+        assert h2 != 0
+        let att = pos_hello_attach(h2, 71)?
+        assert att.contains("\"position_ms\":\"23456\"")
+        assert att.contains("\"id\":\"42\"")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+        let n2 = wire_device_check(h2, 2, false, mut room)
+        assert n2 > 0
+        let check = std.text.from_utf8(room.slice(0, n2.to_u64()))?
+        assert check.contains("\"saved\":true")
+        assert wire_close(h2)
+    }
+}
+
+/// A `seek` command confirmed in the same dispatch also takes the
+/// sessions-only path. The confirmed position must survive a cold restart.
+test "confirmed seek persists through the sessions-only UPDATE across restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-seek-only-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "seek.db")
+
+        // Phase 1 (session 80): seek to 45000 ms on the active load.
+        let h1 = open_checkpoint(80, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 80)?
+        let sk = pos_send(h1, pos_cmd(3, 80, 1, "seek", "{\"load\":{\"session\":\"80\",\"serial\":\"1\"},\"target_ms\":\"45000\"}"))?
+        assert sk.contains("\"target_ms\":\"45000\"")
+        assert sk.contains("\"seek_serial\":\"1\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 81, cold restart): the sought position survived.
+        let h2 = open_checkpoint(81, db)
+        assert h2 != 0
+        let att = pos_hello_attach(h2, 81)?
+        assert att.contains("\"position_ms\":\"45000\"")
+        assert wire_close(h2)
+    }
+}
+
+/// A damaged checkpoint must still roll back a position-only mutation with
+/// -3, exactly like the full save path. The in-memory position must revert.
+test "position-only save rolls back on a damaged checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-pos-dmg-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "pos_dmg.db")
+
+        // Phase 1 (session 90): establish a known position.
+        let h1 = open_checkpoint(90, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 90)?
+        let _ = pos_send(h1, pos_cmd(3, 90, 1, "position", "{\"load\":{\"session\":\"90\",\"serial\":\"1\"},\"ms\":\"5000\"}"))?
+        assert wire_close(h1)
+
+        // Phase 2 (session 91): damage the file, then a position update must
+        // fail with -3 and roll the in-memory position back to 5000.
+        let h2 = open_checkpoint(91, db)
+        assert h2 != 0
+        let att_before = pos_hello_attach(h2, 91)?
+        assert att_before.contains("\"position_ms\":\"5000\"")
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert wire_send(h2, std.bytes.of_str(pos_cmd(4, 91, 1, "position", "{\"load\":{\"session\":\"91\",\"serial\":\"1\"},\"ms\":\"99999\"}"))) == -3
+        // Reattach: the rolled-back position is the pre-mutation value.
+        let att_after = pos_send(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"91\",\"op\":\"attach\",\"args\":{}}")?
+        assert att_after.contains("\"position_ms\":\"5000\"")
+        assert att_after.contains("\"generation\":\"2\"")
+        assert wire_close(h2)
+        assert open_checkpoint(92, db) == 0
+    }
+}
+
+/// A damaged checkpoint must also roll back a confirmed seek with -3.
+test "confirmed seek rolls back on a damaged checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-seek-dmg-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "seek_dmg.db")
+
+        let h1 = open_checkpoint(95, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 95)?
+        let _ = pos_send(h1, pos_cmd(3, 95, 1, "position", "{\"load\":{\"session\":\"95\",\"serial\":\"1\"},\"ms\":\"3000\"}"))?
+        assert wire_close(h1)
+
+        let h2 = open_checkpoint(96, db)
+        assert h2 != 0
+        let _ = pos_hello_attach(h2, 96)?
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert wire_send(h2, std.bytes.of_str(pos_cmd(4, 96, 1, "seek", "{\"load\":{\"session\":\"96\",\"serial\":\"1\"},\"target_ms\":\"77777\"}"))) == -3
+        let att = pos_send(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"96\",\"op\":\"attach\",\"args\":{}}")?
+        assert att.contains("\"position_ms\":\"3000\"")
+        assert wire_close(h2)
+        assert open_checkpoint(97, db) == 0
+    }
+}
+
+/// Non-position mutating commands (save.set, queue.enqueue, settings.set)
+/// must still use the full save path and persist every domain. This guards
+/// against accidentally routing non-position commands through the
+/// sessions-only UPDATE.
+test "non-position mutating commands still persist every domain through the full save" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-pos-full-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "full.db")
+
+        // Phase 1 (session 100): mix position-only and full-save commands.
+        let h1 = open_checkpoint(100, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 100)?
+        // Full-save command: settings.set changes the resources domain.
+        let st = pos_send(h1, pos_cmd(3, 100, 1, "settings.set", "{\"language\":\"fr\",\"region\":\"FR\"}"))?
+        assert st.contains("\"kind\":\"settings\"")
+        // Position-only command after the settings change.
+        let _ = pos_send(h1, pos_cmd(4, 100, 1, "position", "{\"load\":{\"session\":\"100\",\"serial\":\"1\"},\"ms\":\"11000\"}"))?
+        // Another full-save command: save.set changes the library domain.
+        let sv = pos_send(h1, pos_cmd(5, 100, 1, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))?
+        assert sv.contains("\"kind\":\"saved\"")
+        // Another position-only command after the library change.
+        let _ = pos_send(h1, pos_cmd(6, 100, 1, "position", "{\"load\":{\"session\":\"100\",\"serial\":\"1\"},\"ms\":\"22000\"}"))?
+        assert wire_close(h1)
+
+        // Phase 2 (session 101, cold restart): every domain survived.
+        let h2 = open_checkpoint(101, db)
+        assert h2 != 0
+        let att = pos_hello_attach(h2, 101)?
+        assert att.contains("\"position_ms\":\"22000\"")
+        let sg = pos_send(h2, pos_cmd(4, 101, 1, "settings.get", "{}"))?
+        assert sg.contains("\"language\":\"fr\"")
+        assert sg.contains("\"region\":\"FR\"")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+        let n = wire_device_check(h2, 2, false, mut room)
+        assert n > 0
+        let check = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert check.contains("\"saved\":true")
+        assert check.contains("\"region\":\"FR\"")
+        assert wire_close(h2)
+    }
+}
+
+/// The sessions-only UPDATE must refuse a pre-v5 schema with Unsupported,
+/// and the bridge must fall back to the full save transparently. We simulate
+/// this by downgrading the checkpoint to v4 between sessions, then sending a
+/// position command: the fallback full save migrates back to v5.
+test "position-only save falls back to full save on a pre-v5 schema" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-pos-v4-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "pos_v4.db")
+
+        // Phase 1 (session 110): create a v5 checkpoint with a known position.
+        let h1 = open_checkpoint(110, db)
+        assert h1 != 0
+        let _ = pos_hello_attach(h1, 110)?
+        let _ = pos_send(h1, pos_cmd(3, 110, 1, "position", "{\"load\":{\"session\":\"110\",\"serial\":\"1\"},\"ms\":\"6000\"}"))?
+        assert wire_close(h1)
+
+        // Downgrade the checkpoint file to v4 (eleven columns, no provider_refs).
+        {
+            let conn = bsqlite.Database.open_rw(db) catch { _ => fail bsqlite.Error.Corrupt }
+            defer bsqlite.Database.close(move conn)
+            let _ = conn.exec("CREATE TABLE legacy (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT, metadata TEXT, history TEXT, music TEXT, books TEXT, video TEXT, streams TEXT, settings TEXT)") catch { _ => fail bsqlite.Error.Corrupt }
+            let _ = conn.exec("INSERT INTO legacy SELECT id,4,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state") catch { _ => fail bsqlite.Error.Corrupt }
+            let _ = conn.exec("DROP TABLE vehicoule_state") catch { _ => fail bsqlite.Error.Corrupt }
+            let _ = conn.exec("ALTER TABLE legacy RENAME TO vehicoule_state") catch { _ => fail bsqlite.Error.Corrupt }
+        }
+
+        // Phase 2 (session 111): open the v4 checkpoint, send a position
+        // command. The sessions-only UPDATE refuses with Unsupported and the
+        // bridge falls back to the full save, migrating back to v5.
+        let h2 = open_checkpoint(111, db)
+        assert h2 != 0
+        let att = pos_hello_attach(h2, 111)?
+        assert att.contains("\"position_ms\":\"6000\"")
+        let p = pos_send(h2, pos_cmd(4, 111, 1, "position", "{\"load\":{\"session\":\"111\",\"serial\":\"1\"},\"ms\":\"33000\"}"))?
+        assert p.contains("\"kind\":\"position\"")
+        assert wire_close(h2)
+
+        // Phase 3 (session 112, cold restart): the position survived and the
+        // schema is back at v5 (the fallback full save migrated it).
+        let h3 = open_checkpoint(112, db)
+        assert h3 != 0
+        let att3 = pos_hello_attach(h3, 112)?
+        assert att3.contains("\"position_ms\":\"33000\"")
+        assert wire_close(h3)
+    }
+}

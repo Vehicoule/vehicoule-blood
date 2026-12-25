@@ -1,0 +1,15 @@
+Package {
+    name: "providerprobe"
+    entry: "providerprobe.main"
+    caps: [.Fs, .Clock, .Stdio]
+    deps: [
+        Dep { name: "vehicoule" }
+        Dep { name: "app" }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["live_enabled", "trust_dir", "read_fixture", "session_open", "session_open_trust", "session_activate", "session_reactivate", "session_deactivate", "session_invoke", "session_close", "vc_provider_check", "vc_provider_trust_check"]
+        common: Link { c_sources: ["fixture.c"] }
+    }
+}

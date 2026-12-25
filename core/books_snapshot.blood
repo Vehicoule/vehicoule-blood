@@ -1,0 +1,148 @@
+namespace vehicoule
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotBookWork {
+    id: u64
+    title: str
+    author: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotBookEdition {
+    id: u64
+    work: u64
+    title: str
+    language: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotBookChapter {
+    section: u64
+    title: str
+    byte_len: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotBookChapters {
+    edition: u64
+    rows: Vec<SnapshotBookChapter>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotBookLayout {
+    edition: u64
+    id: u64
+    count: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BooksSnapshot {
+    version: u64
+    works: Vec<SnapshotBookWork>
+    editions: Vec<SnapshotBookEdition>
+    chapters: Vec<SnapshotBookChapters>
+    layouts: Vec<SnapshotBookLayout>
+}
+
+pub struct InvalidBooksSnapshot {}
+
+/// Serialize works, editions, supplied chapter lists and fixed layout counts
+/// in insertion order. A supplied empty chapter list remains distinct from none.
+pub fn Books.encode(b: Books) -> str {
+    let works: Vec<SnapshotBookWork> = []
+    for key in b.works.keys_view() {
+        let .Some(info) = b.works.get_view(key) else { continue }
+        works.push(SnapshotBookWork {
+            id: key.id,
+            title: info.title.clone(),
+            author: info.author.clone()
+        })
+    }
+    let editions: Vec<SnapshotBookEdition> = []
+    for key in b.editions.keys_view() {
+        let .Some(info) = b.editions.get_view(key) else { continue }
+        editions.push(SnapshotBookEdition {
+            id: key.id,
+            work: info.work.id,
+            title: info.title.clone(),
+            language: info.language.clone()
+        })
+    }
+    let chapters: Vec<SnapshotBookChapters> = []
+    for key in b.chapters.keys_view() {
+        let .Some(supplied) = b.chapters.get_view(key) else { continue }
+        let rows: Vec<SnapshotBookChapter> = []
+        for chapter in supplied.view_of() {
+            rows.push(SnapshotBookChapter {
+                section: chapter.section,
+                title: chapter.title.clone(),
+                byte_len: chapter.byte_len
+            })
+        }
+        chapters.push(SnapshotBookChapters { edition: key.id, rows: move rows })
+    }
+    let layouts: Vec<SnapshotBookLayout> = []
+    for key in b.layouts.keys_view() {
+        let .Some(count) = b.layouts.lookup(key) else { continue }
+        layouts.push(SnapshotBookLayout { edition: key.edition.id, id: key.id, count })
+    }
+    std.json.encode(BooksSnapshot {
+        version: 1,
+        works: move works,
+        editions: move editions,
+        chapters: move chapters,
+        layouts: move layouts
+    })
+}
+
+/// Restore a version 1 snapshot. Rejects malformed data, unknown fields,
+/// duplicate IDs or sections, and chapter or layout lists for unknown editions.
+/// Editions may reference an absent work, as they can through the public API.
+pub fn Books.decode(data: str) -> Books fails { InvalidBooksSnapshot } {
+    let snap: BooksSnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidBooksSnapshot {} }
+    if snap.version != 1 { fail InvalidBooksSnapshot {} }
+
+    let books = Books.new()
+    for row in snap.works {
+        if books.works.contains(BookWork { id: row.id }) { fail InvalidBooksSnapshot {} }
+        books.put_work(BookWork { id: row.id }, BookWorkInfo {
+            title: row.title.clone(),
+            author: row.author.clone()
+        })
+    }
+
+    for row in snap.editions {
+        if books.editions.contains(Edition { id: row.id }) { fail InvalidBooksSnapshot {} }
+        books.put_edition(Edition { id: row.id }, EditionInfo {
+            work: BookWork { id: row.work },
+            title: row.title.clone(),
+            language: row.language.clone()
+        })
+    }
+
+    for list in snap.chapters {
+        if books.chapters.contains(Edition { id: list.edition }) { fail InvalidBooksSnapshot {} }
+        let rows: Vec<Chapter> = []
+        for row in list.rows {
+            rows.push(Chapter {
+                section: row.section,
+                title: row.title.clone(),
+                byte_len: row.byte_len
+            })
+        }
+        if !books.set_chapters(Edition { id: list.edition }, move rows) { fail InvalidBooksSnapshot {} }
+    }
+
+    for row in snap.layouts {
+        let layout = Layout { edition: Edition { id: row.edition }, id: row.id }
+        if books.layouts.contains(layout) { fail InvalidBooksSnapshot {} }
+        if !books.set_layout_count(layout, row.count) { fail InvalidBooksSnapshot {} }
+    }
+    move books
+}

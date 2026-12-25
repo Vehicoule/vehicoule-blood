@@ -1,0 +1,216 @@
+namespace vehicoule
+
+priv fn empty_provider_refs_snapshot() -> str {
+    "{\"version\":1,\"providers\":[],\"media\":[]}"
+}
+
+priv fn provider_refs_with_providers(rows: str) -> str {
+    "{\"version\":1,\"providers\":[${rows}],\"media\":[]}"
+}
+
+priv fn provider_refs_with_media(rows: str) -> str {
+    "{\"version\":1,\"providers\":[],\"media\":[${rows}]}"
+}
+
+priv fn provider_refs_decode_rejected(data: str) -> bool {
+    (try ProviderRefs.decode(data)).is_err()
+}
+
+test "provider refs snapshot round-trip preserves opaque IDs and both lookup directions" {
+    let refs = ProviderRefs.new()
+    let ytm = Provider { id: 8 }
+    let quoted = Provider { id: 9 }
+    let empty = Provider { id: 0 }
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_provider(" Quote\" \\ é ", quoted)?
+    refs.bind_provider("", empty)?
+    refs.bind_media("org.vehicoule.ytm", "007", 7)?
+    refs.bind_media("org.vehicoule.ytm", "7", 8)?
+    refs.bind_media(" Quote\" \\ é ", "media\nβ", std.u64.MAX)?
+    refs.bind_media("org.vehicoule.other", "007", 7)?
+
+    let data = refs.encode()?
+    let restored = ProviderRefs.decode(data)?
+    assert restored.encode()? == data
+    assert restored.provider_for("org.vehicoule.ytm") == .Some(ytm)
+    assert restored.plugin_for(ytm) == .Some("org.vehicoule.ytm")
+    assert restored.provider_for(" Quote\" \\ é ") == .Some(quoted)
+    assert restored.plugin_for(quoted) == .Some(" Quote\" \\ é ")
+    assert restored.provider_for("") == .Some(empty)
+    assert restored.plugin_for(empty) == .Some("")
+    assert restored.entry_for("org.vehicoule.ytm", "007") == .Some(7)
+    assert restored.media_for("org.vehicoule.ytm", 7) == .Some("007")
+    assert restored.entry_for("org.vehicoule.ytm", "7") == .Some(8)
+    assert restored.entry_for("org.vehicoule.ytm", "07") == .None
+    assert restored.entry_for(" Quote\" \\ é ", "media\nβ") == .Some(std.u64.MAX)
+    assert restored.media_for(" Quote\" \\ é ", std.u64.MAX) == .Some("media\nβ")
+    assert restored.entry_for("org.vehicoule.other", "007") == .Some(7)
+    assert restored.media_for("org.vehicoule.other", 7) == .Some("007")
+
+    let encoded_again = restored.encode()?
+    let decoded_again = ProviderRefs.decode(encoded_again)?
+    assert decoded_again.encode()? == data
+}
+
+test "provider refs snapshot encoding is deterministic and canonical" {
+    let a = ProviderRefs.new()
+    a.bind_provider("z", Provider { id: 2 })?
+    a.bind_provider("a", Provider { id: 1 })?
+    a.bind_media("z", "b", 2)?
+    a.bind_media("z", "a", 1)?
+    a.bind_media("a", "z", 3)?
+
+    let b = ProviderRefs.new()
+    b.bind_media("a", "z", 3)?
+    b.bind_media("z", "a", 1)?
+    b.bind_media("z", "b", 2)?
+    b.bind_provider("a", Provider { id: 1 })?
+    b.bind_provider("z", Provider { id: 2 })?
+
+    let expected = "{\"version\":1,\"providers\":[{\"plugin\":\"a\",\"provider\":1},{\"plugin\":\"z\",\"provider\":2}],\"media\":[{\"plugin\":\"a\",\"media\":\"z\",\"entry\":3},{\"plugin\":\"z\",\"media\":\"a\",\"entry\":1},{\"plugin\":\"z\",\"media\":\"b\",\"entry\":2}]}"
+    assert a.encode()? == expected
+    assert b.encode()? == expected
+    assert ProviderRefs.new().encode()? == empty_provider_refs_snapshot()
+
+    let noncanonical = "{\"version\":1,\"providers\":[{\"plugin\":\"z\",\"provider\":2},{\"plugin\":\"a\",\"provider\":1}],\"media\":[{\"plugin\":\"z\",\"media\":\"b\",\"entry\":2},{\"plugin\":\"a\",\"media\":\"z\",\"entry\":3},{\"plugin\":\"z\",\"media\":\"a\",\"entry\":1}]}"
+    let restored = ProviderRefs.decode(noncanonical)?
+    assert restored.encode()? == expected
+}
+
+test "provider refs snapshot rejects malformed JSON versions and missing fields" {
+    let valid = empty_provider_refs_snapshot()
+    for bad in [
+        "",
+        "not json",
+        "{}",
+        "[]",
+        "${valid} {}",
+        valid.replace("\"version\":1", "\"version\":0"),
+        valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace("\"version\":1", "\"version\":1.0"),
+        valid.replace("\"version\":1", "\"version\":\"1\""),
+        "{\"version\":1,\"media\":[]}",
+        "{\"version\":1,\"providers\":[]}",
+        "{\"providers\":[],\"media\":[]}",
+        "{\"version\":1,\"providers\":{},\"media\":[]}"
+    ] {
+        assert provider_refs_decode_rejected(bad)
+    }
+}
+
+test "provider refs snapshot rejects unknown and duplicate object fields" {
+    let valid = "{\"version\":1,\"providers\":[{\"plugin\":\"p\",\"provider\":1}],\"media\":[{\"plugin\":\"p\",\"media\":\"m\",\"entry\":2}]}"
+    for bad in [
+        valid.replace("\"version\":1", "\"version\":1,\"extra\":0"),
+        valid.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        valid.replace("{\"plugin\":\"p\",\"provider\"", "{\"plugin\":\"p\",\"extra\":0,\"provider\""),
+        valid.replace("\"provider\":1", "\"provider\":1,\"provider\":1"),
+        valid.replace("{\"plugin\":\"p\",\"media\"", "{\"plugin\":\"p\",\"extra\":0,\"media\""),
+        valid.replace("\"media\":\"m\"", "\"media\":\"m\",\"media\":\"m\"")
+    ] {
+        assert bad != valid
+        assert provider_refs_decode_rejected(bad)
+    }
+}
+
+test "provider refs snapshot rejects duplicate and conflicting provider assignments" {
+    let row = "{\"plugin\":\"p\",\"provider\":1}"
+    for rows in [
+        "${row},${row}",
+        "${row},{\"plugin\":\"p\",\"provider\":2}",
+        "${row},{\"plugin\":\"q\",\"provider\":1}"
+    ] {
+        assert provider_refs_decode_rejected(provider_refs_with_providers(rows))
+    }
+}
+
+test "provider refs snapshot rejects duplicate and conflicting media assignments" {
+    let row = "{\"plugin\":\"p\",\"media\":\"m\",\"entry\":2}"
+    for rows in [
+        "${row},${row}",
+        "${row},{\"plugin\":\"p\",\"media\":\"m\",\"entry\":3}",
+        "${row},{\"plugin\":\"p\",\"media\":\"n\",\"entry\":2}"
+    ] {
+        assert provider_refs_decode_rejected(provider_refs_with_media(rows))
+    }
+}
+
+test "provider refs snapshot decoder enforces ID byte and input byte bounds" {
+    let long_id = std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES + 1)
+    assert provider_refs_decode_rejected(provider_refs_with_providers(
+        "{\"plugin\":\"${long_id}\",\"provider\":1}"
+    ))
+    assert provider_refs_decode_rejected(provider_refs_with_media(
+        "{\"plugin\":\"${long_id}\",\"media\":\"m\",\"entry\":2}"
+    ))
+    assert provider_refs_decode_rejected(provider_refs_with_media(
+        "{\"plugin\":\"p\",\"media\":\"${long_id}\",\"entry\":2}"
+    ))
+    let multibyte = std.text.repeat("é", MAX_PROVIDER_REF_ID_BYTES)
+    assert provider_refs_decode_rejected(provider_refs_with_providers(
+        "{\"plugin\":\"${multibyte}\",\"provider\":1}"
+    ))
+
+    let at_id_limit = std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES)
+    let valid_id = provider_refs_with_providers("{\"plugin\":\"${at_id_limit}\",\"provider\":1}")
+    let restored = ProviderRefs.decode(valid_id)?
+    assert restored.plugin_for(Provider { id: 1 }) == .Some(at_id_limit)
+
+    let valid = empty_provider_refs_snapshot()
+    let padding = MAX_PROVIDER_REFS_SNAPSHOT_BYTES - valid.len()
+    let at_limit = "${valid}${std.text.repeat(" ", padding)}"
+    assert at_limit.len() == MAX_PROVIDER_REFS_SNAPSHOT_BYTES
+    let at_limit_refs = ProviderRefs.decode(at_limit)?
+    assert at_limit_refs.encode()? == valid
+    assert provider_refs_decode_rejected("${valid}${std.text.repeat(" ", padding + 1)}")
+}
+
+test "provider refs snapshot decoder enforces the row bound" {
+    let rows: Vec<str> = []
+    for i in 0..(MAX_PROVIDER_REFS_SNAPSHOT_ROWS + 1) {
+        rows.push("{\"plugin\":\"p${i}\",\"provider\":${i}}")
+    }
+    let overflow = provider_refs_with_providers(std.text.join(rows, ","))
+    assert overflow.len() <= MAX_PROVIDER_REFS_SNAPSHOT_BYTES
+    assert provider_refs_decode_rejected(overflow)
+}
+
+test "provider refs snapshot encoder enforces ID row and output byte bounds" {
+    let long_refs = ProviderRefs.new()
+    long_refs.bind_provider(
+        std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES + 1),
+        Provider { id: 1 }
+    )?
+    assert (try long_refs.encode()).is_err()
+
+    let too_many = ProviderRefs.new()
+    for i in 0..(MAX_PROVIDER_REFS_SNAPSHOT_ROWS + 1) {
+        too_many.bind_provider("p${i}", Provider { id: i })?
+    }
+    assert (try too_many.encode()).is_err()
+
+    let too_large = ProviderRefs.new()
+    let row_count = MAX_PROVIDER_REFS_SNAPSHOT_BYTES / MAX_PROVIDER_REF_ID_BYTES + 1
+    for i in 0..row_count {
+        let suffix = "${i}"
+        let plugin = "${std.text.repeat("x", MAX_PROVIDER_REF_ID_BYTES - 20)}${std.text.repeat("0", 20 - suffix.len())}${suffix}"
+        assert plugin.len() == MAX_PROVIDER_REF_ID_BYTES
+        too_large.bind_provider(move plugin, Provider { id: i })?
+    }
+    assert (try too_large.encode()).is_err()
+}
+
+test "provider refs snapshot supports ten thousand entries per family" {
+    let refs = ProviderRefs.new()
+    for i in 0..10000 {
+        refs.bind_provider("plugin-${i}", Provider { id: i })?
+        refs.bind_media("plugin-${i}", "media-${i}", i)?
+    }
+    let data = refs.encode()?
+    assert data.len() <= MAX_PROVIDER_REFS_SNAPSHOT_BYTES
+    let restored = ProviderRefs.decode(data)?
+    assert restored.encode()? == data
+    assert restored.provider_for("plugin-9999") == .Some(Provider { id: 9999 })
+    assert restored.entry_for("plugin-9999", "media-9999") == .Some(9999)
+    assert restored.media_for("plugin-0", 0) == .Some("media-0")
+}

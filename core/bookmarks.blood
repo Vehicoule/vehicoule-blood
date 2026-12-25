@@ -1,0 +1,70 @@
+namespace vehicoule
+
+/// Caller-supplied stable bookmark identity. Names and locations may change;
+/// the ID never does.
+@derive(Copy, Eq, Hash)
+pub struct BookmarkId { pub id: u64 }
+
+/// Where a bookmark points: a reflowable passage within an edition, or a fixed
+/// page within one layout of an edition. Distinct IDs may share one location;
+/// locations are never merged or deduplicated.
+@derive(Copy, Eq)
+pub enum BookmarkLocation {
+    Passage { edition: Edition, passage: Passage }
+    Page { layout: Layout, page: u64 }
+}
+
+@derive(Eq)
+pub struct Bookmark {
+    pub id: BookmarkId
+    pub name: str
+    pub location: BookmarkLocation
+}
+
+/// Named bookmarks in insertion order, keyed by caller-supplied IDs.
+pub struct Bookmarks {
+    priv by_id: Map<BookmarkId, Bookmark>
+}
+
+pub fn Bookmarks.new() -> Bookmarks { Bookmarks { by_id: Map.new() } }
+
+/// Append a bookmark under `id`. Returns false and changes nothing when the
+/// trimmed name is blank or the ID is already present.
+pub fn Bookmarks.add(mut b: Bookmarks, id: BookmarkId, move name: str, location: BookmarkLocation) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || b.by_id.contains(id) { return false }
+    b.by_id.insert(id, Bookmark { id: id, name: move trimmed, location: location })
+    true
+}
+
+/// Rename a bookmark, keeping its position. Returns false and changes nothing
+/// when the trimmed name is blank, the ID is unknown, or the name is unchanged:
+/// repeating a rename is a no-op.
+pub fn Bookmarks.rename(mut b: Bookmarks, id: BookmarkId, move name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return false }
+    let .Some(current) = b.by_id.get_view(id) else { return false }
+    if current.name == trimmed { return false }
+    let location = current.location
+    b.by_id.insert(id, Bookmark { id: id, name: move trimmed, location: location })
+    true
+}
+
+/// Remove a bookmark. Returns false when the ID is unknown; repeating a remove
+/// is a no-op and the remaining bookmarks keep their relative order.
+pub fn Bookmarks.remove(mut b: Bookmarks, id: BookmarkId) -> bool {
+    if !b.by_id.contains(id) { return false }
+    let _ = b.by_id.shift_remove(id)
+    true
+}
+
+pub fn Bookmarks.get(b: Bookmarks, id: BookmarkId) -> Option<view Bookmark> from { b } {
+    b.by_id.get_view(id)
+}
+
+/// The bookmark IDs in insertion order.
+pub fn Bookmarks.ids(b: Bookmarks) -> [BookmarkId] from { b } {
+    b.by_id.keys_view()
+}
+
+pub fn Bookmarks.len(b: Bookmarks) -> u64 { b.by_id.len() }

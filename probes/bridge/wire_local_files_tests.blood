@@ -1,0 +1,244 @@
+namespace bridgeprobe
+
+// Tests for the API v1 local_file.* ops over the durable wire bridge
+// (app/wire_local_files.blood). These prove: read-only classification for
+// persistence (no checkpoint write, no schema change), the full op surface
+// end to end, every refusal code, verification ticket fencing, restart
+// expiry of live verifications (D59) with restore re-registration, and that
+// the checkpoint file stays byte-identical across every local_file op.
+
+priv fn lf_begin_args(file_id: u64, item_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"item\":{\"kind\":\"track\",\"id\":\"${item_id}\"}}"
+}
+
+priv fn lf_verified_args(file_id: u64, session: u64, serial: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"verification\":{\"session\":\"${session}\",\"serial\":\"${serial}\"}}"
+}
+
+priv fn lf_id_args(file_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\"}"
+}
+
+priv fn lf_restore_args(file_id: u64, item_id: u64) -> str {
+    "{\"file_id\":\"${file_id}\",\"item\":{\"kind\":\"track\",\"id\":\"${item_id}\"}}"
+}
+
+priv fn lf_list_args(start: u64, limit: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\"}"
+}
+
+priv fn lf_list_rev_args(start: u64, limit: u64, revision: u64) -> str {
+    "{\"start\":\"${start}\",\"limit\":\"${limit}\",\"revision\":\"${revision}\"}"
+}
+
+/// The byte offset of `needle` in `hay`, or std.u64.MAX when absent. Used to
+/// assert the relative order of rows inside one list reply.
+priv fn lf_find(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? std.u64.MAX
+}
+
+/// Assert the checkpoint file is byte-identical to the captured bytes.
+priv fn lf_assert_unchanged(db: str, before: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let after = std.sys.Fs.read(db)?
+    assert before.len() == after.len()
+    for i in 0..before.len() {
+        assert before[i] == after[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+test "local_file ops are classified read-only for persistence" {
+    let session = 6
+    let begin = bridge_cmd(3, session, 1, "local_file.begin", lf_begin_args(11, 42))
+    assert !is_mutating_command(begin)
+    let verified = bridge_cmd(4, session, 1, "local_file.verified", lf_verified_args(11, session, 1))
+    assert !is_mutating_command(verified)
+    let revoke = bridge_cmd(5, session, 1, "local_file.revoke", lf_id_args(11))
+    assert !is_mutating_command(revoke)
+    let remove = bridge_cmd(6, session, 1, "local_file.remove", lf_id_args(11))
+    assert !is_mutating_command(remove)
+    let restore = bridge_cmd(7, session, 1, "local_file.restore", lf_restore_args(11, 42))
+    assert !is_mutating_command(restore)
+    let list = bridge_cmd(8, session, 1, "local_file.list", lf_list_args(0, 10))
+    assert !is_mutating_command(list)
+    // Sanity: a mutating op still classifies as mutating.
+    assert is_mutating_command(bridge_cmd(9, session, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))
+}
+
+// ---------------------------------------------------------------------------
+// Full op surface with a byte-identical checkpoint
+// ---------------------------------------------------------------------------
+
+test "local_file ops run end to end without writing the checkpoint" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-lf-surface-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "local_files.db")
+        let h = app_open(90, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 90)?
+        // One mutating setup op so the checkpoint file exists, then capture it.
+        let _ = bridge_send_ok(h, bridge_cmd(3, 90, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+
+        // begin -> verified links the file; list shows the row.
+        let begun = bridge_send_ok(h, bridge_cmd(4, 90, 1, "local_file.begin", lf_begin_args(11, 42)))?
+        assert begun.contains("\"verification\":{\"session\":\"90\",\"serial\":\"1\"}")
+        let verified = bridge_send_ok(h, bridge_cmd(5, 90, 1, "local_file.verified", lf_verified_args(11, 90, 1)))?
+        assert verified.contains("\"linked\":true")
+        let list = bridge_send_ok(h, bridge_cmd(6, 90, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert list.contains("\"total\":\"1\"")
+        assert list.contains("\"file_id\":\"11\"")
+        assert list.contains("\"item\":{\"kind\":\"track\",\"id\":\"42\"}")
+
+        // revoke unlinks; remove is the alias; restore re-registers.
+        let revoked = bridge_send_ok(h, bridge_cmd(7, 90, 1, "local_file.revoke", lf_id_args(11)))?
+        assert revoked.contains("\"file_id\":\"11\"")
+        let empty = bridge_send_ok(h, bridge_cmd(8, 90, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert empty.contains("\"total\":\"0\"")
+        let restored = bridge_send_ok(h, bridge_cmd(9, 90, 1, "local_file.restore", lf_restore_args(11, 42)))?
+        assert restored.contains("\"linked\":true")
+        let relisted = bridge_send_ok(h, bridge_cmd(10, 90, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert relisted.contains("\"total\":\"1\"")
+        let removed = bridge_send_ok(h, bridge_cmd(11, 90, 1, "local_file.remove", lf_id_args(11)))?
+        assert removed.contains("\"file_id\":\"11\"")
+        let drained = bridge_send_ok(h, bridge_cmd(12, 90, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert drained.contains("\"total\":\"0\"")
+
+        // Read-only for the checkpoint: the database file is byte-identical.
+        lf_assert_unchanged(db, before)?
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+test "local_file refusals surface over the durable bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-lf-refuse-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "local_files.db")
+        let h = app_open(91, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 91)?
+        let _ = bridge_send_ok(h, bridge_cmd(3, 91, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+        let _ = bridge_send_ok(h, bridge_cmd(4, 91, 1, "local_file.begin", lf_begin_args(11, 42)))?
+
+        // Stale client generation.
+        let stale_client = bridge_send_ok(h, bridge_cmd(5, 91, 99, "local_file.list", lf_list_args(0, 10)))?
+        assert stale_client.contains("\"refusal\":\"stale_client\"")
+        // Track-only items.
+        let album = bridge_send_ok(h, bridge_cmd(6, 91, 1, "local_file.begin", "{\"file_id\":\"12\",\"item\":{\"kind\":\"album\",\"id\":\"42\"}}"))?
+        assert album.contains("\"refusal\":\"invalid_item\"")
+        // Stale verification ticket (wrong serial).
+        let stale_ticket = bridge_send_ok(h, bridge_cmd(7, 91, 1, "local_file.verified", lf_verified_args(11, 91, 7)))?
+        assert stale_ticket.contains("\"refusal\":\"stale_verification\"")
+        // The current ticket verifies, then a re-begin under another item
+        // conflicts at verification time (the owner is preserved).
+        let _ = bridge_send_ok(h, bridge_cmd(8, 91, 1, "local_file.verified", lf_verified_args(11, 91, 1)))?
+        let _ = bridge_send_ok(h, bridge_cmd(9, 91, 1, "local_file.begin", lf_begin_args(11, 77)))?
+        let conflict = bridge_send_ok(h, bridge_cmd(10, 91, 1, "local_file.verified", lf_verified_args(11, 91, 2)))?
+        assert conflict.contains("\"refusal\":\"source_conflict\"")
+        // Restore under a different item than the live owner refuses.
+        let restore_conflict = bridge_send_ok(h, bridge_cmd(11, 91, 1, "local_file.restore", lf_restore_args(11, 77)))?
+        assert restore_conflict.contains("\"refusal\":\"source_conflict\"")
+        // Stale list revision.
+        let stale_rev = bridge_send_ok(h, bridge_cmd(12, 91, 1, "local_file.list", lf_list_rev_args(0, 10, 99)))?
+        assert stale_rev.contains("\"refusal\":\"stale_revision\"")
+
+        lf_assert_unchanged(db, before)?
+        assert wire_close(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restart expiry and restore
+// ---------------------------------------------------------------------------
+
+test "local_file links expire on restart and restore re-registers the copy" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-lf-restart-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "local_files.db")
+
+        // Session 90 verifies a file.
+        let h1 = app_open(90, std.bytes.of_str(db))
+        assert h1 != 0
+        bridge_hello_attach(h1, 90)?
+        let _ = bridge_send_ok(h1, bridge_cmd(3, 90, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+        let _ = bridge_send_ok(h1, bridge_cmd(4, 90, 1, "local_file.begin", lf_begin_args(11, 42)))?
+        let verified = bridge_send_ok(h1, bridge_cmd(5, 90, 1, "local_file.verified", lf_verified_args(11, 90, 1)))?
+        assert verified.contains("\"linked\":true")
+        lf_assert_unchanged(db, before)?
+        assert wire_close(h1)
+
+        // Cold restart on a fresh session: live verifications expired (D59),
+        // so the list is empty even though session 90 verified the file.
+        let h2 = app_open(91, std.bytes.of_str(db))
+        assert h2 != 0
+        bridge_hello_attach(h2, 91)?
+        let empty = bridge_send_ok(h2, bridge_cmd(3, 91, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert empty.contains("\"total\":\"0\"")
+        // Old-session tickets are fenced: verifying the expired ticket misses.
+        let stale = bridge_send_ok(h2, bridge_cmd(4, 91, 1, "local_file.verified", lf_verified_args(11, 90, 1)))?
+        assert stale.contains("\"refusal\":\"stale_verification\"")
+        // restore re-registers the host-re-verified copy.
+        let restored = bridge_send_ok(h2, bridge_cmd(5, 91, 1, "local_file.restore", lf_restore_args(11, 42)))?
+        assert restored.contains("\"linked\":true")
+        let list = bridge_send_ok(h2, bridge_cmd(6, 91, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert list.contains("\"total\":\"1\"")
+        assert list.contains("\"file_id\":\"11\"")
+        lf_assert_unchanged(db, before)?
+        assert wire_close(h2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pagination stability across mutations
+// ---------------------------------------------------------------------------
+
+test "local_file.list pages stay ordered across mutations over the bridge" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-lf-pages-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "local_files.db")
+        let h = app_open(92, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 92)?
+        let _ = bridge_send_ok(h, bridge_cmd(3, 92, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))?
+        let before = std.sys.Fs.read(db)?
+
+        // Restore out of ascending file ID order: 30, 10, 20.
+        let _ = bridge_send_ok(h, bridge_cmd(4, 92, 1, "local_file.restore", lf_restore_args(30, 40)))?
+        let _ = bridge_send_ok(h, bridge_cmd(5, 92, 1, "local_file.restore", lf_restore_args(10, 10)))?
+        let _ = bridge_send_ok(h, bridge_cmd(6, 92, 1, "local_file.restore", lf_restore_args(20, 20)))?
+        let page1 = bridge_send_ok(h, bridge_cmd(7, 92, 1, "local_file.list", lf_list_args(0, 2)))?
+        assert page1.contains("\"total\":\"3\"")
+        assert page1.contains("\"has_more\":true")
+        assert page1.contains("\"revision\":\"3\"")
+        assert lf_find(page1, "\"file_id\":\"10\"") < lf_find(page1, "\"file_id\":\"20\"")
+        assert lf_find(page1, "\"file_id\":\"30\"") == std.u64.MAX
+
+        // A revoke between pages bumps the revision: the fenced continuation
+        // from revision 3 refuses and the host re-reads under revision 4.
+        let _ = bridge_send_ok(h, bridge_cmd(8, 92, 1, "local_file.revoke", lf_id_args(20)))?
+        let stale = bridge_send_ok(h, bridge_cmd(9, 92, 1, "local_file.list", lf_list_rev_args(2, 2, 3)))?
+        assert stale.contains("\"refusal\":\"stale_revision\"")
+        let page2 = bridge_send_ok(h, bridge_cmd(10, 92, 1, "local_file.list", lf_list_args(0, 10)))?
+        assert page2.contains("\"total\":\"2\"")
+        assert page2.contains("\"revision\":\"4\"")
+        assert page2.contains("\"has_more\":false")
+        assert lf_find(page2, "\"file_id\":\"10\"") < lf_find(page2, "\"file_id\":\"30\"")
+        assert lf_find(page2, "\"file_id\":\"20\"") == std.u64.MAX
+
+        lf_assert_unchanged(db, before)?
+        assert wire_close(h)
+    }
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "rendercheck"
+    entry: "rendercheck.main"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "vehicoule" }
+        Dep { name: "app" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["blood_android_*", "vehicoule_texels"] } }
+}

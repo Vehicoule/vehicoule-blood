@@ -1,0 +1,135 @@
+namespace rendercheck
+
+// Offscreen Metal BGRA8 readback checks for the macOS render probe.
+// Exit codes (>= 10):
+//   10 empty pixel_size          11 short read_pixels
+//   12 missing frame rect        13 missing subtitle rect
+//   14 missing title rect        15 missing cover rect
+//   16 missing favorite rect     17 moving sun missing at active position
+//   18 moving sun stuck at old   19 subtitle missing white text on dark sea
+//   20 heading missing ink/bg    21 cover missing sunset orange
+//   22 cover missing dark teal   23 favorite heart missing accent/bg
+
+priv struct PxFrame {
+    bgra: buf<u8>
+    pw: u64
+    ph: u64
+    sx: f32
+    sy: f32
+}
+
+priv fn px_clamp(v: f32, limit: u64) -> u64 {
+    if !(v > 0.0) { return 0 }
+    let u = v.to_u64()
+    if u > limit { limit } else { u }
+}
+
+priv fn px_bounds(f: PxFrame, r: ui.Rect) -> (u64, u64, u64, u64) {
+    (
+        px_clamp(r.x * f.sx, f.pw),
+        px_clamp(r.y * f.sy, f.ph),
+        px_clamp((r.x + r.w) * f.sx, f.pw),
+        px_clamp((r.y + r.h) * f.sy, f.ph),
+    )
+}
+
+priv fn px_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn px_near(r: u8, g: u8, b: u8, tr: u8, tg: u8, tb: u8, tol: u8) -> bool {
+    px_diff(r, tr) <= tol && px_diff(g, tg) <= tol && px_diff(b, tb) <= tol
+}
+
+priv fn px_rect(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(r) = scene.rect_of(id) else { return .None }
+    if r.w > 0.0 && r.h > 0.0 { .Some(r) } else { .None }
+}
+
+priv fn px_sun_box(frame: ui.Rect, cx: f32) -> ui.Rect {
+    let ux = frame.w / 320.0
+    let uy = frame.h / 180.0
+    ui.Rect {
+        x: frame.x + (cx - 12.0) * ux,
+        y: frame.y + 57.0 * uy,
+        w: 24.0 * ux,
+        h: 24.0 * uy,
+    }
+}
+
+priv fn px_count(f: PxFrame, r: ui.Rect, pred: (u8, u8, u8) -> bool) -> u64 {
+    let (x0, y0, x1, y1) = px_bounds(f, r)
+    let hits: u64 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = (y * f.pw + x) * 4
+            let b = f.bgra.get(off)
+            let g = f.bgra.get(off + 1)
+            let red = f.bgra.get(off + 2)
+            if pred(red, g, b) { hits += 1 }
+        }
+    }
+    hits
+}
+
+priv fn verify_pixels(sh: ui.Window, scene: ui.Scene<Msg>, index: u32, light: bool) -> u8 needs { ui.WindowHost } {
+    let sz = sh.pixel_size()
+    if sz.is_empty() { return 10 }
+    let total = sz.byte_len()
+    let bgra = std.buf.filled<u8>(total, 0)
+    let got = {
+        let dst = std.buf.slice_u8_mut(mut bgra, 0, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return 11 }
+    let f = PxFrame {
+        bgra,
+        pw: sz.w.to_u64(),
+        ph: sz.h.to_u64(),
+        sx: sz.w.to_f32() / 368.0,
+        sy: sz.h.to_f32() / 620.0,
+    }
+
+    let root = ui.key("probe")
+    let album = root.child("album")
+    let film = root.child("film")
+    let .Some(frame_r) = px_rect(scene, film.child("frame")) else { return 12 }
+    let .Some(sub_r) = px_rect(scene, film.child("overlay").child("subtitle")) else { return 13 }
+    let .Some(title_r) = px_rect(scene, root.child("title")) else { return 14 }
+    let .Some(cover_r) = px_rect(scene, album.child("art").child("cover")) else { return 15 }
+    let .Some(fav_r) = px_rect(scene, album.child("favorite")) else { return 16 }
+
+    // Moving sun in sea.blood: cx=96 on early frame, cx=224 on late frame.
+    let active_sun = px_sun_box(frame_r, 96.0 + index.to_f32() * 16.0)
+    let other_sun = px_sun_box(frame_r, if index >= 4 { 96.0 } else { 224.0 })
+    let sun_hit = px_count(f, active_sun) { r, g, b => px_near(r, g, b, 255, 232, 172, 28) }
+    if sun_hit < 128 { return 17 }
+    let sun_old = px_count(f, other_sun) { r, g, b => px_near(r, g, b, 255, 232, 172, 28) }
+    if sun_old > 8 { return 18 }
+
+    // Subtitle: white text rendered over dark blue-teal sea in video frame.
+    let sub_white = px_count(f, sub_r) { r, g, b => r >= 200 && g >= 200 && b >= 200 }
+    let sub_sea = px_count(f, sub_r) { r, g, b => r < 70 && g < 90 && b < 110 && b > r + 10 }
+    if sub_white < 24 || sub_sea < 24 { return 19 }
+
+    // Heading: nonempty theme ink glyphs on theme paper background.
+    let (bg_r, bg_g, bg_b): (u8, u8, u8) = if light { (246, 245, 240) } else { (24, 25, 28) }
+    let (ink_r, ink_g, ink_b): (u8, u8, u8) = if light { (30, 30, 33) } else { (248, 246, 238) }
+    let title_ink = px_count(f, title_r) { r, g, b => px_near(r, g, b, ink_r, ink_g, ink_b, 80) }
+    let title_bg = px_count(f, title_r) { r, g, b => px_near(r, g, b, bg_r, bg_g, bg_b, 20) }
+    if title_ink < 24 || title_bg < 24 { return 20 }
+
+    // Cover artwork: sunset landscape with warm orange sun and dark teal hills/water.
+    let cover_orange = px_count(f, cover_r) { r, g, b => r >= 190 && g >= 75 && g <= 165 && b <= 95 && r > g + 60 }
+    if cover_orange < 32 { return 21 }
+    let cover_teal = px_count(f, cover_r) { r, g, b => r <= 50 && g >= 35 && g <= 105 && b >= 45 && b <= 115 && g > r + 15 && b > r + 20 }
+    if cover_teal < 32 { return 22 }
+
+    // Favorite heart icon: accent-tinted SF Symbol on paper background.
+    let (acc_r, acc_g, acc_b): (u8, u8, u8) = if light { (175, 55, 27) } else { (255, 145, 105) }
+    let fav_icon = px_count(f, fav_r) { r, g, b => px_near(r, g, b, acc_r, acc_g, acc_b, 45) }
+    let fav_bg = px_count(f, fav_r) { r, g, b => px_near(r, g, b, bg_r, bg_g, bg_b, 20) }
+    if fav_icon < 24 || fav_bg < 24 { return 23 }
+
+    0
+}

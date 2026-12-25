@@ -1,0 +1,516 @@
+namespace storageprobe
+
+/// Encode all ten v5 payload columns in schema order for direct WAL/SQL updates.
+priv fn encode_v5_params(state: storage.Restored) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
+    let provider_refs = refs_encode(state.resources.provider_refs)?
+    let data = [
+        state.library.encode(),
+        state.sessions.encode(),
+        state.metadata.encode(),
+        state.history.encode(),
+        state.resources.music.encode(),
+        state.resources.books.encode(),
+        state.resources.video.encode(),
+        state.resources.streams.encode_streams(),
+        state.resources.settings.encode(),
+        provider_refs
+    ]
+    let values: Vec<bsqlite.OwnedVal> = []
+    for payload in data { values.push(bsqlite.OwnedVal.text(payload)) }
+    move values
+}
+
+/// Replace the single v5 checkpoint row inside an active transaction.
+priv fn write_v5_row(mut tx: bsqlite.Database, state: storage.Restored) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values = encode_v5_params(state)?
+    let changed = tx.exec_params(
+        "UPDATE vehicoule_state SET version = 5, library = ?, sessions = ?, metadata = ?, history = ?, music = ?, books = ?, video = ?, streams = ?, settings = ?, provider_refs = ? WHERE id = 1",
+        values.view_of()
+    )?
+    if changed != 1 { fail bsqlite.Error.Corrupt }
+}
+
+/// Verify all ten encoded payload columns match byte-identically on a v5 DB.
+priv fn verify_all_columns(path: str, session: u64, expected: storage.Restored) -> storage.Restored needs { std.sys.Fs } fails { bsqlite.Error } {
+    check_schema_v5(path)?
+    let state = storage.load(path, session)?
+    if state.library.encode() != expected.library.encode() { fail bsqlite.Error.Corrupt }
+    if state.sessions.encode() != expected.sessions.encode() { fail bsqlite.Error.Corrupt }
+    if state.metadata.encode() != expected.metadata.encode() { fail bsqlite.Error.Corrupt }
+    if state.history.encode() != expected.history.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.music.encode() != expected.resources.music.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.books.encode() != expected.resources.books.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.video.encode() != expected.resources.video.encode() { fail bsqlite.Error.Corrupt }
+    if state.resources.streams.encode_streams() != expected.resources.streams.encode_streams() { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.encode() != expected.resources.settings.encode() { fail bsqlite.Error.Corrupt }
+    if refs_encode(state.resources.provider_refs)? != refs_encode(expected.resources.provider_refs)? { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+// ---------------------------------------------------------------------------
+// Scenario A: wal_kill_uncommitted
+// ---------------------------------------------------------------------------
+
+/// Seed a v5 checkpoint, switch to WAL mode with autocheckpoint disabled, and
+/// commit the rich v5 state inside WAL mode.
+priv fn wal_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let first = initial_state()?
+    storage.save(path, first.library, first.sessions, first.metadata, first.history, first.resources)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+    let committed = initial_state()?
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        write_v5_row(mut tx, committed)?
+    })?
+}
+
+/// Begin an immediate WAL transaction that mutates library, playlists, settings,
+/// metadata and history, then block at the SIGKILL barrier before COMMIT.
+priv fn interrupt_wal_uncommitted(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let state = storage.load(path, 2)?
+    change_state(mut state)?
+    let playlist = vehicoule.Playlist { id: 4 }
+    if !state.library.rename_playlist(playlist, "Écoute uncommitted") { fail bsqlite.Error.Corrupt }
+    if !state.library.append(playlist, vehicoule.Recording { id: 99 }) { fail bsqlite.Error.Corrupt }
+    if !state.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    state.resources.settings.set_disabled(vehicoule.Provider { id: 2 }, false)
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        write_v5_row(mut tx, state)?
+        barrier()?
+    })?
+}
+
+priv fn wal_uncommitted_mutated_state() -> storage.Restored fails { bsqlite.Error } {
+    let state = wal_second_state()?
+    let playlist = vehicoule.Playlist { id: 4 }
+    if !state.library.append(playlist, vehicoule.Recording { id: 12 }) { fail bsqlite.Error.Corrupt }
+    if !state.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+/// Verify the fresh reader restores the prior committed WAL state identically
+/// across all 12 columns and domain structures, then commit a new mutation.
+priv fn wal_uncommitted_recover(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 2, initial_state()?)?
+    let state = storage.load(path, 2)?
+    let playlist = vehicoule.Playlist { id: 4 }
+    let song = vehicoule.Recording { id: 8 }
+    if state.library.playlist_name(playlist) != .Some("Écoute") { fail bsqlite.Error.Corrupt }
+    let .Some(rows) = state.library.tracks(playlist) else { fail bsqlite.Error.Corrupt }
+    if rows.len() != 2 || rows[0].track != song || rows[1].track != song {
+        fail bsqlite.Error.Corrupt
+    }
+    let .Some(mark) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 3 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Début" { fail bsqlite.Error.Corrupt }
+    let .Some(info) = state.metadata.track(song) else { fail bsqlite.Error.Corrupt }
+    if info.credits.len() != 2 || info.credits[0].name != "A" || info.credits[1].name != "B" { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.r#region() != "FR" || state.resources.settings.theme() != .Graphite { fail bsqlite.Error.Corrupt }
+    if !state.resources.settings.is_disabled(vehicoule.Provider { id: 2 }) { fail bsqlite.Error.Corrupt }
+    let next = wal_uncommitted_mutated_state()?
+    storage.save(path, next.library, next.sessions, next.metadata, next.history, next.resources)?
+}
+
+/// Cold-restart verification after committing a mutation on the recovered WAL DB.
+priv fn wal_uncommitted_verify(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 3, wal_uncommitted_mutated_state()?)?
+    let state = storage.load(path, 3)?
+    let added = vehicoule.Recording { id: 12 }
+    let .Some(rows) = state.library.tracks(vehicoule.Playlist { id: 4 }) else { fail bsqlite.Error.Corrupt }
+    if rows.len() != 3 || rows[2].track != added { fail bsqlite.Error.Corrupt }
+    let .Some(mark) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 11 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Reprise" { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.r#region() != "DE" { fail bsqlite.Error.Corrupt }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario B: wal_kill_torn_tail
+// ---------------------------------------------------------------------------
+
+/// Commit two distinct WAL states with autocheckpoint disabled, then block at
+/// the SIGKILL barrier before closing or checkpointing so committed frames stay
+/// uncheckpointed in the -wal sidecar.
+priv fn interrupt_wal_commit_two(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let base = initial_state()?
+    storage.save(path, base.library, base.sessions, base.metadata, base.history, base.resources)?
+    let state1 = initial_state()?
+    let _ = state1.library.save(.Album(77))
+    state1.resources.settings.set_theme(.Zinc)
+    let state2 = wal_second_state()?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        write_v5_row(mut tx, state1)?
+    })?
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        write_v5_row(mut tx, state2)?
+    })?
+    barrier()?
+}
+
+/// Recover the second committed WAL state despite an appended 128-byte torn
+/// WAL frame tail, mutate it, and save cleanly.
+priv fn wal_torn_recover(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 4, wal_second_state()?)?
+    let recovered = storage.load(path, 4)?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    recovered.library.set_favorite(item, true)
+    if !recovered.library.bookmarks.add(vehicoule.BookmarkId { id: 12 }, "Fin", fin_place()) { fail bsqlite.Error.Corrupt }
+    if !recovered.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    storage.save(path, recovered.library, recovered.sessions, recovered.metadata, recovered.history, recovered.resources)?
+}
+
+/// Cold-restart verification of the mutated post-torn-WAL checkpoint.
+priv fn wal_torn_verify(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 5, recovered_final_state()?)?
+    let final = storage.load(path, 5)?
+    let item: vehicoule.Item = .Track(vehicoule.Recording { id: 8 })
+    if !final.library.is_favorite(item) { fail bsqlite.Error.Corrupt }
+    let .Some(mark) = final.library.bookmarks.get(vehicoule.BookmarkId { id: 12 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Fin" || mark.location != fin_place() { fail bsqlite.Error.Corrupt }
+    let .Some(kept) = final.library.bookmarks.get(vehicoule.BookmarkId { id: 11 }) else { fail bsqlite.Error.Corrupt }
+    if kept.name != "Reprise" { fail bsqlite.Error.Corrupt }
+    if final.resources.settings.r#region() != "DE" { fail bsqlite.Error.Corrupt }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario C: stale_staging_ignored
+// ---------------------------------------------------------------------------
+
+priv fn staging_mutated_state() -> storage.Restored fails { bsqlite.Error } {
+    let state = initial_state()?
+    if !state.library.bookmarks.add(vehicoule.BookmarkId { id: 21 }, "Après", apres_place()) { fail bsqlite.Error.Corrupt }
+    if !state.resources.settings.set_region("DE") { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+/// Load a valid v5 DB alongside stale .tmp / .bak.part siblings, verify exact
+/// fidelity, mutate, and save cleanly.
+priv fn staging_mutate(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 2, initial_state()?)?
+    let mutated = staging_mutated_state()?
+    storage.save(path, mutated.library, mutated.sessions, mutated.metadata, mutated.history, mutated.resources)?
+}
+
+/// Cold-restart verification after saving alongside stale staging siblings.
+priv fn staging_verify(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    verify_rich_state(path, 3, staging_mutated_state()?)?
+    let state = storage.load(path, 3)?
+    let .Some(mark) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 21 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Après" || mark.location != apres_place() { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.r#region() != "DE" { fail bsqlite.Error.Corrupt }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario D: rich_playlist_album_roundtrip
+// ---------------------------------------------------------------------------
+
+priv fn rich_passage_location() -> vehicoule.BookmarkLocation {
+    .Passage { edition: vehicoule.Edition { id: 90 }, passage: vehicoule.Passage { section: 1, offset: 48 } }
+}
+
+priv fn rich_page_location() -> vehicoule.BookmarkLocation {
+    .Page { layout: vehicoule.Layout { edition: vehicoule.Edition { id: 90 }, id: 3 }, page: 17 }
+}
+
+/// Build a rich v5 fixture covering multi-disc repeated tracks & multi-role
+/// credits, duplicate playlist occurrences, named passage & page bookmarks,
+/// multi-cut video progress, DeviceSettings, ProviderRefs and History opt-out.
+priv fn rich_fixture() -> storage.Restored fails { bsqlite.Error } {
+    let r101 = vehicoule.Recording { id: 101 }
+    let r102 = vehicoule.Recording { id: 102 }
+    let r103 = vehicoule.Recording { id: 103 }
+    let playlist = vehicoule.Playlist { id: 10 }
+    let edition = vehicoule.Edition { id: 90 }
+    let layout = vehicoule.Layout { edition, id: 3 }
+    let cut70 = vehicoule.Cut { id: 70 }
+    let cut71 = vehicoule.Cut { id: 71 }
+
+    let library = vehicoule.Library.new()
+    let _ = library.save(.Album(42))
+    let _ = library.save(.Track(r101))
+    let _ = library.save(.Book(edition))
+    library.set_favorite(.Album(42), true)
+    library.set_favorite(.Track(r101), true)
+    if !library.create_playlist(playlist, "Nocturnes") { fail bsqlite.Error.Corrupt }
+    if !library.append_many(playlist, [r101, r102, r101, r103]) { fail bsqlite.Error.Corrupt }
+    if !library.bookmarks.add(vehicoule.BookmarkId { id: 30 }, "Passage clé", rich_passage_location()) { fail bsqlite.Error.Corrupt }
+    if !library.bookmarks.add(vehicoule.BookmarkId { id: 31 }, "Planche 17", rich_page_location()) { fail bsqlite.Error.Corrupt }
+
+    let sessions = vehicoule.Sessions.new(1)
+    let _ = sessions.enqueue(r101) catch { vehicoule.QueueExhausted {} => fail bsqlite.Error.Corrupt }
+    let second = sessions.enqueue(r101) catch { vehicoule.QueueExhausted {} => fail bsqlite.Error.Corrupt }
+    let .Some(music_pb) = sessions.play_music(second) else { fail bsqlite.Error.Corrupt }
+    let _ = sessions.position(music_pb.load, 4500)
+    let _ = sessions.set_repeat(.All)
+    let _ = sessions.set_shuffle(true, 29)
+    let .Some(v70) = sessions.play_video(cut70) else { fail bsqlite.Error.Corrupt }
+    let _ = sessions.position(v70.load, 12500)
+    let .Some(v71) = sessions.play_video(cut71) else { fail bsqlite.Error.Corrupt }
+    let _ = sessions.position(v71.load, 98750)
+    sessions.reading.mark_passage(edition, vehicoule.Passage { section: 4, offset: 88 })
+    sessions.reading.mark_page(layout, 42)
+
+    let clara = vehicoule.Artist { id: 5 }
+    let nadia = vehicoule.Artist { id: 6 }
+    let sami = vehicoule.Artist { id: 7 }
+    let metadata = vehicoule.Metadata.new()
+    metadata.put(r101, vehicoule.TrackInfo {
+        title: "Prélude I",
+        artist: "Clara, Nadia & Sami",
+        credits: [
+            vehicoule.ArtistCredit { name: "Clara (vocals)", artist: .Some(clara) },
+            vehicoule.ArtistCredit { name: "Nadia (conductor)", artist: .Some(nadia) },
+            vehicoule.ArtistCredit { name: "Sami (arranger)", artist: .Some(sami) }
+        ],
+        duration_ms: .Some(245000),
+        isrc: .Some("FRZ012400101"),
+        explicit: .Some(false),
+        artwork: .Some(77)
+    })
+    metadata.put(r102, vehicoule.TrackInfo {
+        title: "Interlude",
+        artist: "Nadia",
+        credits: [
+            vehicoule.ArtistCredit { name: "Nadia (piano)", artist: .Some(nadia) },
+            vehicoule.ArtistCredit { name: "Quatuor invité" }
+        ],
+        duration_ms: .Some(182000),
+        artwork: .Some(77)
+    })
+    metadata.put(r103, vehicoule.TrackInfo {
+        title: "Final",
+        artist: "Clara & Sami",
+        credits: [
+            vehicoule.ArtistCredit { name: "Clara (vocals)", artist: .Some(clara) },
+            vehicoule.ArtistCredit { name: "Sami (producer)", artist: .Some(sami) }
+        ],
+        duration_ms: .Some(310000),
+        artwork: .None
+    })
+
+    let history = vehicoule.History.new(16)
+    if !history.record(.Track(r101), 1) || !history.record(.Video(cut70), 2) { fail bsqlite.Error.Corrupt }
+    if !history.set_recording(false, 3) { fail bsqlite.Error.Corrupt }
+
+    let resources = storage.Resources.new()
+    resources.music.put_artist(clara, vehicoule.ArtistInfo { name: "Clara" })
+    resources.music.put_artist(nadia, vehicoule.ArtistInfo { name: "Nadia" })
+    resources.music.put_artist(sami, vehicoule.ArtistInfo { name: "Sami" })
+    resources.music.put_album(42, vehicoule.AlbumInfo {
+        title: "Nuit & Jour",
+        artist: clara,
+        credits: [
+            vehicoule.ArtistCredit { name: "Clara (vocals)", artist: .Some(clara) },
+            vehicoule.ArtistCredit { name: "Nadia (conductor)", artist: .Some(nadia) },
+            vehicoule.ArtistCredit { name: "Orchestre invité" }
+        ],
+        artwork: .Some(77)
+    })
+    if !resources.music.set_occurrences(42, [
+        vehicoule.TrackOccurrence { recording: r101, disc_number: .Some(1), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: r102, disc_number: .Some(1), track_number: .Some(2) },
+        vehicoule.TrackOccurrence { recording: r101, disc_number: .Some(2), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: r103, disc_number: .Some(2), track_number: .Some(2) },
+        vehicoule.TrackOccurrence { recording: r102, disc_number: .None, track_number: .None }
+    ]) { fail bsqlite.Error.Corrupt }
+
+    resources.books.put_edition(edition, vehicoule.EditionInfo { work: vehicoule.BookWork { id: 10 }, title: "Atlas", language: .Some("fr") })
+    if !resources.books.set_chapters(edition, [
+        vehicoule.Chapter { section: 1, title: "Prologue", byte_len: 120 },
+        vehicoule.Chapter { section: 4, title: "Épilogue", byte_len: 240 }
+    ]) { fail bsqlite.Error.Corrupt }
+
+    let film = vehicoule.Film { id: 15 }
+    if !resources.video.put_film(film) || !resources.video.set_film_cuts(film, [cut70, cut71]) { fail bsqlite.Error.Corrupt }
+
+    let p2 = vehicoule.Provider { id: 2 }
+    let p3 = vehicoule.Provider { id: 3 }
+    resources.streams.configure(p2, vehicoule.ProviderAccess { music: true }, true)
+    resources.streams.configure(p3, vehicoule.ProviderAccess { music: true }, true)
+    resources.streams.link(.Track(r101), .Stream { provider: p2, entry: 1001 }) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.streams.link(.Track(r102), .Stream { provider: p3, entry: 1002 }) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.streams.link(.Track(r101), .Download(9)) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.provider_refs.bind_provider("org.vehicoule.ytm", p2) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.provider_refs.bind_provider("org.vehicoule.local", p3) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.provider_refs.bind_media("org.vehicoule.ytm", "ytm-track-101", 1001) catch { _ => fail bsqlite.Error.Corrupt }
+    resources.provider_refs.bind_media("org.vehicoule.local", "local-track-102", 1002) catch { _ => fail bsqlite.Error.Corrupt }
+
+    resources.settings.set_disabled(p2, true)
+    resources.settings.set_theme(.Graphite)
+    if !resources.settings.set_language("fr-FR") || !resources.settings.set_region("FR") { fail bsqlite.Error.Corrupt }
+
+    storage.Restored {
+        resources: move resources,
+        history: move history,
+        metadata: move metadata,
+        library: move library,
+        sessions: move sessions
+    }
+}
+
+/// Deterministic expected state after the rich roundtrip mutation pass.
+priv fn rich_mutated_fixture() -> storage.Restored fails { bsqlite.Error } {
+    let state = rich_fixture()?
+    let playlist = vehicoule.Playlist { id: 10 }
+    let .Some(rows) = state.library.tracks(playlist) else { fail bsqlite.Error.Corrupt }
+    let second_dup = rows[2].entry
+    let before_entry = rows[1].entry
+    if !state.library.move_entry(playlist, second_dup, .Some(before_entry)) { fail bsqlite.Error.Corrupt }
+    if !state.library.rename_playlist(playlist, "Nocturnes II") { fail bsqlite.Error.Corrupt }
+    if !state.library.bookmarks.rename(vehicoule.BookmarkId { id: 31 }, "Planche 17 bis") { fail bsqlite.Error.Corrupt }
+    let .Some(v70) = state.sessions.play_video(vehicoule.Cut { id: 70 }) else { fail bsqlite.Error.Corrupt }
+    let _ = state.sessions.position(v70.load, 25000)
+    if !state.resources.settings.set_region("JP") { fail bsqlite.Error.Corrupt }
+    state.resources.settings.set_theme(.Zinc)
+    state.resources.settings.set_disabled(vehicoule.Provider { id: 2 }, false)
+    state.resources.settings.set_disabled(vehicoule.Provider { id: 3 }, true)
+    if state.history.record(.Album(42), 4) { fail bsqlite.Error.Corrupt }
+    move state
+}
+
+priv fn rich_save(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = rich_fixture()?
+    storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
+}
+
+priv fn rich_restore_mutate(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = verify_all_columns(path, 2, rich_fixture()?)?
+    let r101 = vehicoule.Recording { id: 101 }
+    let r102 = vehicoule.Recording { id: 102 }
+    let r103 = vehicoule.Recording { id: 103 }
+    let playlist = vehicoule.Playlist { id: 10 }
+
+    // Verify multi-disc album with repeated tracks & multi-role credits.
+    let .Some(album) = state.resources.music.album(42) else { fail bsqlite.Error.Corrupt }
+    if album.credits.len() != 3 || album.credits[1].name != "Nadia (conductor)" || album.credits[2].artist.is_some() {
+        fail bsqlite.Error.Corrupt
+    }
+    let .Some(discs) = state.resources.music.discs(42) else { fail bsqlite.Error.Corrupt }
+    if discs.len() != 3 || discs[0] != .None || discs[1] != .Some(1) || discs[2] != .Some(2) { fail bsqlite.Error.Corrupt }
+    let .Some(occ) = state.resources.music.occurrences(42) else { fail bsqlite.Error.Corrupt }
+    if occ.len() != 5 || occ[0].recording != r101 || occ[2].recording != r101 || occ[2].disc_number != .Some(2) || occ[4].disc_number.is_some() {
+        fail bsqlite.Error.Corrupt
+    }
+    let .Some(t101) = state.metadata.track(r101) else { fail bsqlite.Error.Corrupt }
+    if t101.credits.len() != 3 || t101.isrc != .Some("FRZ012400101") || t101.explicit != .Some(false) {
+        fail bsqlite.Error.Corrupt
+    }
+
+    // Verify named passage & page bookmarks and reading progress.
+    let .Some(bm30) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 30 }) else { fail bsqlite.Error.Corrupt }
+    let .Some(bm31) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 31 }) else { fail bsqlite.Error.Corrupt }
+    if bm30.name != "Passage clé" || bm30.location != rich_passage_location() { fail bsqlite.Error.Corrupt }
+    if bm31.name != "Planche 17" || bm31.location != rich_page_location() { fail bsqlite.Error.Corrupt }
+    if state.sessions.reading.passage(vehicoule.Edition { id: 90 }) != .Some(vehicoule.Passage { section: 4, offset: 88 }) {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.sessions.reading.page(vehicoule.Layout { edition: vehicoule.Edition { id: 90 }, id: 3 }) != .Some(42) {
+        fail bsqlite.Error.Corrupt
+    }
+
+    // Verify video multi-cut progress, DeviceSettings, ProviderRefs and History opt-out.
+    if state.sessions.video_ms(vehicoule.Cut { id: 70 }) != .Some(12500) || state.sessions.video_ms(vehicoule.Cut { id: 71 }) != .Some(98750) {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.resources.settings.r#region() != "FR" || !state.resources.settings.is_disabled(vehicoule.Provider { id: 2 }) {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.resources.provider_refs.entry_for("org.vehicoule.ytm", "ytm-track-101") != .Some(1001) ||
+       state.resources.provider_refs.media_for("org.vehicoule.local", 1002) != .Some("local-track-102") {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.history.recording() || state.history.len() != 2 || state.history.next_sequence() != .Some(4) {
+        fail bsqlite.Error.Corrupt
+    }
+
+    // Mutate through Application with checked playlist revision enforcement.
+    let application = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    let .Some(rev0) = application.playlist_revision(playlist) else { fail bsqlite.Error.Corrupt }
+    let second_dup = {
+        let .Some(rows) = application.library_view().tracks(playlist) else { fail bsqlite.Error.Corrupt }
+        if rows.len() != 4 || rows[0].track != r101 || rows[1].track != r102 || rows[2].track != r101 || rows[3].track != r103 {
+            fail bsqlite.Error.Corrupt
+        }
+        if rows[0].entry.key() == rows[2].entry.key() { fail bsqlite.Error.Corrupt }
+        rows[2].entry
+    }
+    let before_entry = {
+        let .Some(rows) = application.library_view().tracks(playlist) else { fail bsqlite.Error.Corrupt }
+        rows[1].entry
+    }
+    if application.move_occurrence_checked(playlist, second_dup, .Some(before_entry), rev0) != .Success {
+        fail bsqlite.Error.Corrupt
+    }
+    // Stale revision must be refused without mutating the playlist name.
+    if application.set_playlist_name_checked(playlist, "Stale", rev0) != .Stale { fail bsqlite.Error.Corrupt }
+    let .Some(rev1) = application.playlist_revision(playlist) else { fail bsqlite.Error.Corrupt }
+    if rev1 == rev0 { fail bsqlite.Error.Corrupt }
+    if application.set_playlist_name_checked(playlist, "Nocturnes II", rev1) != .Success { fail bsqlite.Error.Corrupt }
+    if application.rename_bookmark(vehicoule.BookmarkId { id: 31 }, "Planche 17 bis") == .None { fail bsqlite.Error.Corrupt }
+
+    // Update one video cut via seek confirmation while keeping the second cut intact.
+    let .Some(v70) = application.play_video(vehicoule.Cut { id: 70 }) else { fail bsqlite.Error.Corrupt }
+    let .Some(seek) = application.seek(v70.load, 25000) else { fail bsqlite.Error.Corrupt }
+    if !application.finish_seek(seek, .Some(25000)) { fail bsqlite.Error.Corrupt }
+
+    // Mutate settings and verify opted-out history drops new accesses while advancing watermark.
+    if !state.resources.settings.set_region("JP") { fail bsqlite.Error.Corrupt }
+    state.resources.settings.set_theme(.Zinc)
+    state.resources.settings.set_disabled(vehicoule.Provider { id: 2 }, false)
+    state.resources.settings.set_disabled(vehicoule.Provider { id: 3 }, true)
+    if state.history.record(.Album(42), 4) { fail bsqlite.Error.Corrupt }
+
+    storage.save(path, application.library_view(), application.sessions_view(), application.metadata_view(), state.history, state.resources)?
+}
+
+priv fn rich_verify_mutated(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = verify_all_columns(path, 3, rich_mutated_fixture()?)?
+    let r101 = vehicoule.Recording { id: 101 }
+    let r102 = vehicoule.Recording { id: 102 }
+    let r103 = vehicoule.Recording { id: 103 }
+    let playlist = vehicoule.Playlist { id: 10 }
+    if state.library.playlist_name(playlist) != .Some("Nocturnes II") { fail bsqlite.Error.Corrupt }
+    let .Some(rows) = state.library.tracks(playlist) else { fail bsqlite.Error.Corrupt }
+    if rows.len() != 4 || rows[0].track != r101 || rows[1].track != r101 || rows[2].track != r102 || rows[3].track != r103 {
+        fail bsqlite.Error.Corrupt
+    }
+    if rows[0].entry.key() == rows[1].entry.key() { fail bsqlite.Error.Corrupt }
+    let .Some(bm31) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 31 }) else { fail bsqlite.Error.Corrupt }
+    if bm31.name != "Planche 17 bis" || bm31.location != rich_page_location() { fail bsqlite.Error.Corrupt }
+    if state.sessions.video_ms(vehicoule.Cut { id: 70 }) != .Some(25000) || state.sessions.video_ms(vehicoule.Cut { id: 71 }) != .Some(98750) {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.sessions.active().is_some() { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.r#region() != "JP" || state.resources.settings.theme() != .Zinc { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.is_disabled(vehicoule.Provider { id: 2 }) || !state.resources.settings.is_disabled(vehicoule.Provider { id: 3 }) {
+        fail bsqlite.Error.Corrupt
+    }
+    if state.history.recording() || state.history.len() != 2 || state.history.next_sequence() != .Some(5) {
+        fail bsqlite.Error.Corrupt
+    }
+    let fresh_app = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if fresh_app.playlist_revision(playlist).is_none() { fail bsqlite.Error.Corrupt }
+}
+
+test "mid-page-2 truncated checkpoint fails closed with Corrupt without modifying bytes" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-trunc-page2-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "trunc.db")
+        let state = initial_state()?
+        storage.save(path, state.library, state.sessions, state.metadata, state.history, state.resources)?
+        let bytes = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+        let raw = ((bytes[16].to_u64() << 8) | bytes[17].to_u64())
+        let page_size = if raw == 1 { 65536u64 } else { raw }
+        assert page_size >= 512 && bytes.len() >= 2 * page_size
+        let truncated = bytes.slice(0, page_size + 512)
+        std.sys.Fs.write(path, truncated) catch { _ => fail bsqlite.Error.Io }
+        check_refusal(path, "truncated")?
+    }
+}
+

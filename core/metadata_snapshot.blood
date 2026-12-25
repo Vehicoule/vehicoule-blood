@@ -1,0 +1,87 @@
+namespace vehicoule
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotCredit {
+    name: str
+    artist: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotRecording {
+    id: u64
+    title: str
+    artist: str
+    credits: Vec<SnapshotCredit>
+    duration_ms: Option<u64>
+    isrc: Option<str>
+    explicit: Option<bool>
+    artwork: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MetadataSnapshot {
+    version: u64
+    recordings: Vec<SnapshotRecording>
+}
+
+pub struct InvalidMetadataSnapshot {}
+
+/// Serialize display metadata keyed by recording identity, preserving credit
+/// order and unresolved artist identities.
+pub fn Metadata.encode(m: Metadata) -> str {
+    let recordings: Vec<SnapshotRecording> = []
+    for key in m.infos.keys_view() {
+        let .Some(info) = m.infos.get_view(key) else { continue }
+        let credits: Vec<SnapshotCredit> = []
+        for credit in info.credits.view_of() {
+            credits.push(SnapshotCredit {
+                name: credit.name.clone(),
+                artist: match credit.artist { .Some(a) => .Some(a.id), .None => .None }
+            })
+        }
+        recordings.push(SnapshotRecording {
+            id: key.id,
+            title: info.title.clone(),
+            artist: info.artist.clone(),
+            credits: move credits,
+            duration_ms: info.duration_ms,
+            isrc: info.isrc.clone(),
+            explicit: info.explicit,
+            artwork: info.artwork
+        })
+    }
+    std.json.encode(MetadataSnapshot { version: 1, recordings: move recordings })
+}
+
+/// Restore display metadata from its snapshot. Rejects malformed data,
+/// unsupported versions, duplicate recording IDs and unknown fields.
+/// Absent optional fields decode as none.
+pub fn Metadata.decode(data: str) -> Metadata fails { InvalidMetadataSnapshot } {
+    let snap: MetadataSnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidMetadataSnapshot {} }
+    if snap.version != 1 { fail InvalidMetadataSnapshot {} }
+    let seen: Set<u64> = Set.new()
+    let m = Metadata.new()
+    for rec in snap.recordings {
+        if !seen.insert(rec.id) { fail InvalidMetadataSnapshot {} }
+        let credits: Vec<ArtistCredit> = []
+        for c in rec.credits {
+            credits.push(ArtistCredit {
+                name: c.name.clone(),
+                artist: match c.artist { .Some(id) => .Some(Artist { id }), .None => .None }
+            })
+        }
+        m.put(Recording { id: rec.id }, TrackInfo {
+            title: rec.title.clone(),
+            artist: rec.artist.clone(),
+            credits: move credits,
+            duration_ms: rec.duration_ms,
+            isrc: rec.isrc.clone(),
+            explicit: rec.explicit,
+            artwork: rec.artwork
+        })
+    }
+    move m
+}

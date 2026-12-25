@@ -1,0 +1,239 @@
+namespace mediaprobe
+
+// Live playback session combining Application transport/seek fencing with
+// app.AudioFocus for real platform AudioManager/AudioTrack and delayed-sample checks.
+
+@derive(Copy)
+priv struct SeekEntry {
+    priv load_serial: u64
+    priv token: app.Seek
+}
+
+priv struct LiveSession {
+    priv model: app.Application
+    priv focus: app.AudioFocus
+    priv entry: vehicoule.Entry
+    priv loads: Map<u64, vehicoule.Load>
+    priv seeks: Map<u64, SeekEntry>
+    priv next_seek: u64 = 0
+}
+
+priv fn decision_code(decision: app.FocusDecision) -> i32 {
+    match decision {
+        .None => 0
+        .Pause => 1
+        .Resume => 2
+        .Duck => 3
+        .Restore => 4
+        .Stop => 5
+    }
+}
+
+priv fn live_open_inner(session: u64) -> u64 {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let entry = model.enqueue(vehicoule.Recording { id: 3 }) catch {
+        vehicoule.QueueExhausted { .. } => return 0
+    }
+    let live = LiveSession {
+        model: move model,
+        focus: app.AudioFocus.new(),
+        entry,
+        loads: Map.new(),
+        seeks: Map.new()
+    }
+    match std.hot.try_box_new<LiveSession>(move live) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_live_open")
+pub fn live_open(session: u64) -> u64 {
+    live_open_inner(session)
+}
+
+priv fn live_new_load_inner(handle: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<LiveSession, u64>(handle) { live =>
+        let .Some(playback) = live.model.play_music(live.entry) else { return 0 }
+        let serial = playback.load.serial_number()
+        live.loads.insert(serial, playback.load)
+        let _ = live.focus.apply(.Begin { load: playback.load })
+        serial
+    }
+    result ?? 0
+}
+
+@export("vc_live_new_load")
+pub fn live_new_load(handle: u64) -> u64 {
+    live_new_load_inner(handle)
+}
+
+// event codes: 1=Started, 2=ManualPause, 3=Retire, 4=Gained,
+// 5=Lost(Transient), 6=Lost(Duck), 7=Lost(Permanent).
+// returns: 0=None, 1=Pause, 2=Resume, 3=Duck, 4=Restore, 5=Stop, -1=invalid.
+priv fn live_focus_inner(handle: u64, load_serial: u64, event: i32) -> i32 {
+    let result = std.hot.try_with_box_mut<LiveSession, i32>(handle) { live =>
+        let .Some(load) = live.loads.lookup(load_serial) else { return 0 }
+        let action: app.FocusAction = match event {
+            1 => .Started { load }
+            2 => .ManualPause { load }
+            3 => .Retire { load }
+            4 => .Gained { load }
+            5 => .Lost { load, kind: .Transient }
+            6 => .Lost { load, kind: .Duck }
+            7 => .Lost { load, kind: .Permanent }
+            _ => return -1
+        }
+        decision_code(live.focus.apply(action))
+    }
+    result ?? -1
+}
+
+@export("vc_live_focus")
+pub fn live_focus(handle: u64, load_serial: u64, event: i32) -> i32 {
+    live_focus_inner(handle, load_serial, event)
+}
+
+priv fn live_seek_start_inner(handle: u64, load_serial: u64, target_ms: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<LiveSession, u64>(handle) { live =>
+        let .Some(load) = live.loads.lookup(load_serial) else { return 0 }
+        let .Some(token) = live.model.seek(load, target_ms) else { return 0 }
+        live.next_seek += 1
+        let id = live.next_seek
+        live.seeks.insert(id, SeekEntry { load_serial, token })
+        id
+    }
+    result ?? 0
+}
+
+@export("vc_live_seek_start")
+pub fn live_seek_start(handle: u64, load_serial: u64, target_ms: u64) -> u64 {
+    live_seek_start_inner(handle, load_serial, target_ms)
+}
+
+priv fn live_seek_confirm_inner(handle: u64, seek_id: u64, actual_ms: u64) -> bool {
+    let result = std.hot.try_with_box_mut<LiveSession, bool>(handle) { live =>
+        let .Some(entry) = live.seeks.lookup(seek_id) else { return false }
+        live.model.finish_seek(entry.token, .Some(actual_ms))
+    }
+    result ?? false
+}
+
+@export("vc_live_seek_confirm")
+pub fn live_seek_confirm(handle: u64, seek_id: u64, actual_ms: u64) -> bool {
+    live_seek_confirm_inner(handle, seek_id, actual_ms)
+}
+
+priv fn live_sample_inner(handle: u64, load_serial: u64, seek_id: u64, ms: u64) -> bool {
+    let result = std.hot.try_with_box_mut<LiveSession, bool>(handle) { live =>
+        let .Some(load) = live.loads.lookup(load_serial) else { return false }
+        if seek_id == 0 {
+            live.model.position(load, ms) != .None
+        } else {
+            let .Some(entry) = live.seeks.lookup(seek_id) else { return false }
+            if entry.load_serial != load_serial { return false }
+            live.model.position_after_seek(entry.token, ms) != .None
+        }
+    }
+    result ?? false
+}
+
+@export("vc_live_sample")
+pub fn live_sample(handle: u64, load_serial: u64, seek_id: u64, ms: u64) -> bool {
+    live_sample_inner(handle, load_serial, seek_id, ms)
+}
+
+priv fn live_position_inner(handle: u64) -> u64 {
+    let result = std.hot.try_with_box_mut<LiveSession, u64>(handle) { live =>
+        let .Some(current) = live.model.active() else { return 0 }
+        current.position_ms
+    }
+    result ?? 0
+}
+
+@export("vc_live_position")
+pub fn live_position(handle: u64) -> u64 {
+    live_position_inner(handle)
+}
+
+priv fn live_save_inner(handle: u64, path: str) -> u64 needs { std.sys.Fs } {
+    let result = std.hot.try_with_box_mut<LiveSession, u64>(handle) { live =>
+        let .Some(current) = live.model.active() else { return 0 }
+        let pos = current.position_ms
+        if !live.model.pause(current.load) { return 0 }
+        let saved = try storage.save(path, live.model.library_view(), live.model.sessions_view(),
+            live.model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+        if saved.is_ok() { pos } else { 0 }
+    }
+    result ?? 0
+}
+
+@export("vc_live_save")
+pub fn live_save(handle: u64, input: [u8]) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { live_save_inner(handle, path) }
+}
+
+@export("vc_live_close")
+pub fn live_close(handle: u64) -> bool {
+    std.hot.try_box_drop<LiveSession>(handle)
+}
+
+test "live session enforces audio focus transitions, stale loads and delayed pre-seek samples" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-live-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "live.db")
+
+        let handle = live_open_inner(1)
+        assert handle != 0
+        let load1 = live_new_load_inner(handle)
+        assert load1 == 1
+        assert live_focus_inner(handle, load1, 1) == 0 // Started -> None
+        assert live_focus_inner(handle, load1, 6) == 3 // Lost(Duck) -> Duck
+        assert live_focus_inner(handle, load1, 4) == 4 // Gained -> Restore
+        assert live_focus_inner(handle, load1, 5) == 1 // Lost(Transient) -> Pause
+        assert live_focus_inner(handle, load1, 4) == 2 // Gained -> Resume
+        // Manual pause during transient loss blocks auto-resume on gain.
+        assert live_focus_inner(handle, load1, 5) == 1 // Lost(Transient) -> Pause
+        assert live_focus_inner(handle, load1, 2) == 0 // ManualPause -> Halted
+        assert live_focus_inner(handle, load1, 4) == 0 // Gained -> None (stays paused)
+
+        // Fresh load rejects stale focus callbacks from load1.
+        let load2 = live_new_load_inner(handle)
+        assert load2 == 2
+        assert live_focus_inner(handle, load2, 1) == 0 // Started
+        assert live_focus_inner(handle, load1, 5) == 0 // Stale Lost(Transient) ignored
+        assert live_focus_inner(handle, load1, 7) == 0 // Stale Lost(Permanent) ignored
+
+        // Seek-ID capture at sample time rejects delayed pre-seek and untagged samples.
+        let seek1 = live_seek_start_inner(handle, load2, 800)
+        assert seek1 == 1
+        assert live_seek_confirm_inner(handle, seek1, 800)
+        assert live_position_inner(handle) == 800
+        let seek2 = live_seek_start_inner(handle, load2, 1200)
+        assert seek2 == 2
+        // Sample captured for seek1 while seek2 is pending is rejected.
+        assert !live_sample_inner(handle, load2, seek1, 850)
+        assert live_seek_confirm_inner(handle, seek2, 1200)
+        // Delayed pre-seek sample (seek1) after seek2 confirmed is rejected.
+        assert !live_sample_inner(handle, load2, seek1, 850)
+        // Untagged sample is rejected once a seek is confirmed.
+        assert !live_sample_inner(handle, load2, 0, 100)
+        // Sample from retired load1 is rejected.
+        assert !live_sample_inner(handle, load1, seek2, 1250)
+        assert live_position_inner(handle) == 1200
+        // Sample tagged with current seek2 advances position.
+        assert live_sample_inner(handle, load2, seek2, 1250)
+        assert live_position_inner(handle) == 1250
+
+        // Permanent loss stops load2 and ignores subsequent gain.
+        assert live_focus_inner(handle, load2, 7) == 5 // Lost(Permanent) -> Stop
+        assert live_focus_inner(handle, load2, 4) == 0 // Gained -> None
+
+        assert live_save_inner(handle, db) == 1250
+        assert round_trip(db, 1, 0) == 1250
+        assert std.hot.try_box_drop<LiveSession>(handle)
+    }
+}

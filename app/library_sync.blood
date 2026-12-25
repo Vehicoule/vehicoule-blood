@@ -1,0 +1,34 @@
+namespace app
+
+/// The host supplies the same canonical item on both replicas. Only the two
+/// independent membership flags travel, never a provider or a device grant.
+@derive(Copy, Eq)
+pub struct Membership {
+    pub item: vehicoule.Item
+    pub saved: bool
+    pub favorite: bool
+}
+
+@derive(Copy, Eq)
+pub enum MembershipSync {
+    SlotMismatch
+    Unchanged
+    Applied { saved: Change, favorite: Change }
+}
+
+pub fn Application.membership(app: Application, item: vehicoule.Item) -> Membership {
+    Membership { item, saved: app.library.is_saved(item), favorite: app.is_favorite(item) }
+}
+
+/// With a boolean and a shared base, concurrent changes to the same field
+/// necessarily agree. A field unchanged on the remote keeps its local value.
+pub fn Application.sync_membership(mut app: Application, base: Membership, remote: Membership) -> MembershipSync {
+    if base.item != remote.item { return .SlotMismatch }
+    let item = base.item
+    let saved: Change = if base.saved == remote.saved { .None }
+        else if remote.saved { app.save(item) } else { app.unsave(item) }
+    let favorite: Change = if base.favorite == remote.favorite { .None }
+        else { app.set_favorite(item, remote.favorite) }
+    if saved == .None && favorite == .None { return .Unchanged }
+    .Applied { saved, favorite }
+}

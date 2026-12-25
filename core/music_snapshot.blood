@@ -1,0 +1,150 @@
+namespace vehicoule
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMusicArtist {
+    id: u64
+    name: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMusicCredit {
+    name: str
+    artist: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMusicAlbum {
+    id: u64
+    title: str
+    artist: u64
+    credits: Vec<SnapshotMusicCredit>
+    artwork: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMusicOccurrence {
+    recording: u64
+    disc_number: Option<u32>
+    track_number: Option<u32>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotMusicTracklist {
+    album: u64
+    rows: Vec<SnapshotMusicOccurrence>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MusicSnapshot {
+    version: u64
+    artists: Vec<SnapshotMusicArtist>
+    albums: Vec<SnapshotMusicAlbum>
+    tracklists: Vec<SnapshotMusicTracklist>
+}
+
+pub struct InvalidMusicSnapshot {}
+
+/// Serialize artists, albums and supplied tracklists in insertion order.
+/// Only occurrences are saved; the flat recording and disc indexes are derived.
+pub fn Music.encode(m: Music) -> str {
+    let artists: Vec<SnapshotMusicArtist> = []
+    for key in m.artists.keys_view() {
+        let .Some(info) = m.artists.get_view(key) else { continue }
+        artists.push(SnapshotMusicArtist { id: key.id, name: info.name.clone() })
+    }
+
+    let albums: Vec<SnapshotMusicAlbum> = []
+    for key in m.albums.keys_view() {
+        let .Some(info) = m.albums.get_view(key) else { continue }
+        let credits: Vec<SnapshotMusicCredit> = []
+        for credit in info.credits.view_of() {
+            credits.push(SnapshotMusicCredit {
+                name: credit.name.clone(),
+                artist: match credit.artist { .Some(artist) => .Some(artist.id), .None => .None }
+            })
+        }
+        albums.push(SnapshotMusicAlbum {
+            id: key,
+            title: info.title.clone(),
+            artist: info.artist.id,
+            credits: move credits,
+            artwork: info.artwork
+        })
+    }
+
+    let tracklists: Vec<SnapshotMusicTracklist> = []
+    for key in m.tracklists.keys_view() {
+        let .Some(list) = m.tracklists.get_view(key) else { continue }
+        let rows: Vec<SnapshotMusicOccurrence> = []
+        for row in list.rows.view_of() {
+            rows.push(SnapshotMusicOccurrence {
+                recording: row.recording.id,
+                disc_number: row.disc_number,
+                track_number: row.track_number
+            })
+        }
+        tracklists.push(SnapshotMusicTracklist { album: key, rows: move rows })
+    }
+
+    std.json.encode(MusicSnapshot {
+        version: 1,
+        artists: move artists,
+        albums: move albums,
+        tracklists: move tracklists
+    })
+}
+
+/// Restore a version 1 snapshot through the public mutation methods.
+/// Rejects malformed data, unknown fields, duplicate IDs and tracklists for
+/// unknown albums. Unresolved artist and recording references remain valid.
+pub fn Music.decode(data: str) -> Music fails { InvalidMusicSnapshot } {
+    let snap: MusicSnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidMusicSnapshot {} }
+    if snap.version != 1 { fail InvalidMusicSnapshot {} }
+
+    let music = Music.new()
+    let artist_ids: Set<u64> = Set.new()
+    for row in snap.artists.view_of() {
+        if !artist_ids.insert(row.id) { fail InvalidMusicSnapshot {} }
+        music.put_artist(Artist { id: row.id }, ArtistInfo { name: row.name.clone() })
+    }
+
+    let album_ids: Set<u64> = Set.new()
+    for row in snap.albums.view_of() {
+        if !album_ids.insert(row.id) { fail InvalidMusicSnapshot {} }
+        let credits: Vec<ArtistCredit> = []
+        for credit in row.credits.view_of() {
+            credits.push(ArtistCredit {
+                name: credit.name.clone(),
+                artist: match credit.artist { .Some(id) => .Some(Artist { id }), .None => .None }
+            })
+        }
+        music.put_album(row.id, AlbumInfo {
+            title: row.title.clone(),
+            artist: Artist { id: row.artist },
+            credits: move credits,
+            artwork: row.artwork
+        })
+    }
+
+    let tracklist_ids: Set<u64> = Set.new()
+    for list in snap.tracklists.view_of() {
+        if !album_ids.contains(list.album) { fail InvalidMusicSnapshot {} }
+        if !tracklist_ids.insert(list.album) { fail InvalidMusicSnapshot {} }
+        let rows: Vec<TrackOccurrence> = []
+        for row in list.rows.view_of() {
+            rows.push(TrackOccurrence {
+                recording: Recording { id: row.recording },
+                disc_number: row.disc_number,
+                track_number: row.track_number
+            })
+        }
+        if !music.set_occurrences(list.album, move rows) { fail InvalidMusicSnapshot {} }
+    }
+    move music
+}

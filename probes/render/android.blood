@@ -1,0 +1,105 @@
+namespace rendercheck
+
+priv struct Activity {
+    surface: ui.android.Surface<Msg>
+    sample: Sample
+    motion: Motion
+    library: Option<LibraryHost> = .None
+}
+
+// The pinned host has no texture upload path. Submit nonzero image IDs to
+// distinguish missing renderer support from empty layout or omitted batches.
+@export("blood_android_open")
+pub fn open_activity(snapshot: [u8]) -> u64 {
+    let saved = if snapshot.len() == 1 { snapshot[0] } else { 0u8 }
+    let light = (saved & 1) != 0
+    let sample = Sample {
+        light, android: true, second_cue: light, french: (saved & 2) == 0, large: (saved & 4) != 0, cover: ui.ImageId { raw: 1 },
+        frame: sample_image(if light { 8 } else { 0 })
+    }
+    let created = std.hot.try_box_new<Activity>(Activity {
+        surface: ui.android.Surface.new<Msg>(48, if light { .Light } else { .Dark }), sample, motion: Motion { index: if light { 8 } else { 0 } }
+    })
+    match created { .Ok(handle) => handle, .Err(_) => 0 }
+}
+
+@export("blood_android_close")
+pub fn close_activity(handle: u64) -> bool {
+    std.hot.try_box_drop<Activity>(handle)
+}
+
+@export("blood_android_snapshot")
+pub fn save_activity(handle: u64, mut out: [u8]) -> u64 {
+    let value = std.hot.try_with_box<Activity, u8>(handle) { state =>
+        let theme = if state.sample.light { 1u8 } else { 0u8 }
+        let language = if state.sample.french { 0u8 } else { 2u8 }
+        theme | language | (if state.sample.large { 4u8 } else { 0u8 })
+    }
+    let .Some(saved) = value else { return 0 }
+    if out.len() > 0 { out[0] = saved }
+    1
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64,
+    reduced: bool, _text: [u8]) -> u32 needs { ui.WindowHost } {
+    let .Claimed(pair) = std.hot.try_box_lease<Activity>(handle, std.hot.box_key<Activity>()) else { return 0 }
+    let (lease, state) = move pair
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now }
+    if state.library is .Some(_) {
+        let request = route_library_event(mut state, .Some(ev), handle)
+        std.hot.box_restore(move lease, move state)
+        return request
+    }
+    let light = state.sample.light
+    let french = state.sample.french
+    let large = state.sample.large
+    ui.android.route(mut state.surface.inner.window, mut state.sample, ev)
+    if state.sample.library_requested {
+        state.sample.library_requested = false
+        if enter_library(mut state) {
+            let request = route_library_event(mut state, .None, handle)
+            std.hot.box_restore(move lease, move state)
+            return request
+        }
+    }
+    let index = state.motion.index
+    if light != state.sample.light { state.motion.start = now; state.motion.origin = index }
+    let playing = advance(mut state.motion, state.sample.light, now, reduced || kind == ui.engine.EV_BLUR)
+    if index != state.motion.index {
+        state.sample.second_cue = state.motion.index >= 4
+        state.sample.frame = sample_image(state.motion.index)
+        state.surface.inner.window.invalidate()
+    }
+    if kind == ui.engine.EV_RESIZE || french != state.sample.french || large != state.sample.large {
+        let width = ui.nonneg_f32(state.surface.inner.window.slab.v.vw - 48.0)
+        wrap_chapter(mut state.sample, handle, width)
+        state.surface.inner.window.invalidate()
+    }
+    state.surface.inner.shell.core.theme = if state.sample.light { .Light } else { .Dark }
+    state.surface.frame(state.sample, handle)
+    let request = state.surface.requests(0, false)
+    if playing { request = request | ui.android.REQ_WANTS_FRAME }
+    std.hot.box_restore(move lease, move state)
+    request
+}
+
+// Blood 0.0.19's Android atlas accepts single-line runs only. Measure each
+// candidate with the same host font used for drawing. Split only at spaces.
+priv fn wrap_chapter(mut app: Sample, handle: u64, width: f32) needs { ui.WindowHost } {
+    let source = chapter(app.french)
+    let bytes: [u8] = source
+    app.lines.clear()
+    let start = 0u64
+    let previous = 0u64
+    for end in 0..(bytes.len + 1) {
+        if end != bytes.len && bytes[end] != 32u8 { continue }
+        let measured = ui.WindowHost.measure_text(handle, bytes[start..end], points(app), 0, [])
+        if measured > width && previous > start {
+            app.lines.push(source[start..previous].clone())
+            start = previous + 1
+        }
+        previous = end
+    }
+    app.lines.push(source[start..source.len].clone())
+}

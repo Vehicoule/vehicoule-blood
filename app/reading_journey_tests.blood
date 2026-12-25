@@ -1,0 +1,178 @@
+namespace app
+
+priv fn journey_books() -> vehicoule.Books {
+    let books = vehicoule.Books.new()
+    let work = vehicoule.BookWork { id: 1 }
+    books.put_work(work, vehicoule.BookWorkInfo { title: "Work", author: "A" })
+    books.put_edition(vehicoule.Edition { id: 10 }, vehicoule.EditionInfo { work, title: "Book" })
+    books.put_edition(vehicoule.Edition { id: 11 }, vehicoule.EditionInfo { work, title: "Livre", language: .Some("fr") })
+    books
+}
+
+test "bookmark opens keep editions and layouts independent while music plays" {
+    let books = journey_books()
+    let english = vehicoule.Edition { id: 10 }
+    let french = vehicoule.Edition { id: 11 }
+    assert books.set_chapters(english, [
+        vehicoule.Chapter { section: 1, title: "One", byte_len: 100 },
+        vehicoule.Chapter { section: 2, title: "Two", byte_len: 50 },
+    ])
+    assert books.set_chapters(french, [
+        vehicoule.Chapter { section: 1, title: "Un", byte_len: 80 },
+    ])
+    let wide = vehicoule.Layout { edition: english, id: 40 }
+    let narrow = vehicoule.Layout { edition: english, id: 41 }
+    assert books.set_layout_count(wide, 10)
+    assert books.set_layout_count(narrow, 5)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let en_here = vehicoule.Passage { section: 2, offset: 40 }
+    let fr_here = vehicoule.Passage { section: 1, offset: 10 }
+    assert app.mark_passage(english, en_here) == .PassageChanged(english)
+    assert app.mark_passage(french, fr_here) == .PassageChanged(french)
+    assert app.mark_page(wide, 7) == .PageChanged(wide)
+    assert app.mark_page(narrow, 2) == .PageChanged(narrow)
+    let en_mark = vehicoule.BookmarkId { id: 1 }
+    let fr_mark = vehicoule.BookmarkId { id: 2 }
+    let page_mark = vehicoule.BookmarkId { id: 3 }
+    let en_there = vehicoule.Passage { section: 1, offset: 90 }
+    let fr_there = vehicoule.Passage { section: 1, offset: 60 }
+    assert app.add_bookmark(en_mark, "EN", .Passage { edition: english, passage: en_there }) == .BookmarkChanged(en_mark)
+    assert app.add_bookmark(fr_mark, "FR", .Passage { edition: french, passage: fr_there }) == .BookmarkChanged(fr_mark)
+    assert app.add_bookmark(page_mark, "Page", .Page { layout: narrow, page: 4 }) == .BookmarkChanged(page_mark)
+    let entry = app.enqueue(vehicoule.Recording { id: 5 })?
+    let .Some(music) = app.play_music(entry) else { fail NotFound {} }
+    assert app.position(music.load, 450) == .Position(music.load)
+    let .Some(request) = app.seek(music.load, 900) else { fail NotFound {} }
+    let .Some(before) = app.active() else { fail NotFound {} }
+
+    assert app.open_bookmark(books, fr_mark) == .PassageChanged(french)
+    assert app.passage(french) == .Some(fr_there)
+    assert app.passage(english) == .Some(en_here)
+    assert app.page(wide) == .Some(7)
+    assert app.page(narrow) == .Some(2)
+    assert app.active() == .Some(before)
+    assert app.pending_seek() == .Some(request)
+
+    assert app.open_bookmark(books, page_mark) == .PageChanged(narrow)
+    assert app.page(narrow) == .Some(4)
+    assert app.page(wide) == .Some(7)
+    assert app.passage(english) == .Some(en_here)
+    assert app.passage(french) == .Some(fr_there)
+    assert app.active() == .Some(before)
+    assert app.pending_seek() == .Some(request)
+
+    assert app.open_bookmark(books, en_mark) == .PassageChanged(english)
+    assert app.passage(english) == .Some(en_there)
+    assert app.passage(french) == .Some(fr_there)
+    assert app.page(wide) == .Some(7)
+    assert app.page(narrow) == .Some(4)
+    assert app.active() == .Some(before)
+    assert app.pending_seek() == .Some(request)
+
+    // Reopening a bookmark already at its location is a silent no-op.
+    assert app.open_bookmark(books, en_mark) == .None
+    assert app.passage(english) == .Some(en_there)
+    assert app.active() == .Some(before)
+}
+
+test "content replacement after restore revalidates bookmarks and preserves progress" {
+    let books = journey_books()
+    let edition = vehicoule.Edition { id: 10 }
+    let other = vehicoule.Edition { id: 11 }
+    assert books.set_chapters(edition, [
+        vehicoule.Chapter { section: 1, title: "One", byte_len: 100 },
+        vehicoule.Chapter { section: 2, title: "Two", byte_len: 50 },
+    ])
+    assert books.set_chapters(other, [
+        vehicoule.Chapter { section: 1, title: "Un", byte_len: 80 },
+    ])
+    let wide = vehicoule.Layout { edition, id: 40 }
+    let narrow = vehicoule.Layout { edition, id: 41 }
+    assert books.set_layout_count(wide, 10)
+    assert books.set_layout_count(narrow, 5)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let kept_passage = vehicoule.Passage { section: 2, offset: 40 }
+    assert app.mark_passage(edition, kept_passage) == .PassageChanged(edition)
+    assert app.mark_passage(other, vehicoule.Passage { section: 1, offset: 10 }) == .PassageChanged(other)
+    assert app.mark_page(wide, 7) == .PageChanged(wide)
+    assert app.mark_page(narrow, 2) == .PageChanged(narrow)
+    let shrunk = vehicoule.BookmarkId { id: 1 }
+    let removed = vehicoule.BookmarkId { id: 2 }
+    let repaged = vehicoule.BookmarkId { id: 3 }
+    let stable = vehicoule.BookmarkId { id: 4 }
+    let untouched = vehicoule.BookmarkId { id: 5 }
+    assert app.add_bookmark(shrunk, "Shrunk", .Passage { edition, passage: vehicoule.Passage { section: 1, offset: 90 } }) == .BookmarkChanged(shrunk)
+    assert app.add_bookmark(removed, "Removed", .Passage { edition, passage: vehicoule.Passage { section: 2, offset: 10 } }) == .BookmarkChanged(removed)
+    assert app.add_bookmark(repaged, "Repaged", .Page { layout: wide, page: 9 }) == .BookmarkChanged(repaged)
+    assert app.add_bookmark(stable, "Stable", .Page { layout: narrow, page: 4 }) == .BookmarkChanged(stable)
+    assert app.add_bookmark(untouched, "Untouched", .Passage { edition: other, passage: vehicoule.Passage { section: 1, offset: 60 } }) == .BookmarkChanged(untouched)
+
+    let restored = Application.new(vehicoule.Library.decode(app.library_view().encode())?, vehicoule.Sessions.decode(app.sessions_view().encode(), 2)?)
+    let content = vehicoule.Books.decode(books.encode())?
+    // The supplier replaces the content: section 2 disappears, section 1 shrinks
+    // below the bookmark offset, and the wide layout is repaginated to fewer pages.
+    assert content.set_chapters(edition, [
+        vehicoule.Chapter { section: 1, title: "One", byte_len: 80 },
+    ])
+    assert content.set_layout_count(wide, 5)
+
+    // Progress slots keep their last values even when the new bounds exclude them.
+    assert restored.passage(edition) == .Some(kept_passage)
+    assert restored.page(wide) == .Some(7)
+    assert restored.page(narrow) == .Some(2)
+    assert restored.passage(other) == .Some(vehicoule.Passage { section: 1, offset: 10 })
+
+    assert restored.open_bookmark(content, shrunk) == .None
+    assert restored.open_bookmark(content, removed) == .None
+    assert restored.open_bookmark(content, repaged) == .None
+    assert restored.passage(edition) == .Some(kept_passage)
+    assert restored.page(wide) == .Some(7)
+    assert restored.page(narrow) == .Some(2)
+
+    assert restored.open_bookmark(content, stable) == .PageChanged(narrow)
+    assert restored.page(narrow) == .Some(4)
+    assert restored.open_bookmark(content, untouched) == .PassageChanged(other)
+    assert restored.passage(other) == .Some(vehicoule.Passage { section: 1, offset: 60 })
+    assert restored.passage(edition) == .Some(kept_passage)
+    assert restored.page(wide) == .Some(7)
+}
+
+test "invalid bookmarks after restore leave every progress slot unchanged" {
+    let books = journey_books()
+    let edition = vehicoule.Edition { id: 10 }
+    assert books.set_chapters(edition, [
+        vehicoule.Chapter { section: 1, title: "One", byte_len: 100 },
+    ])
+    let layout = vehicoule.Layout { edition, id: 40 }
+    assert books.set_layout_count(layout, 10)
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let here = vehicoule.Passage { section: 1, offset: 5 }
+    assert app.mark_passage(edition, here) == .PassageChanged(edition)
+    assert app.mark_page(layout, 3) == .PageChanged(layout)
+    let unknown_edition = vehicoule.BookmarkId { id: 1 }
+    let unknown_layout = vehicoule.BookmarkId { id: 2 }
+    let unknown_section = vehicoule.BookmarkId { id: 3 }
+    let valid = vehicoule.BookmarkId { id: 4 }
+    let missing = vehicoule.Edition { id: 99 }
+    let missing_layout = vehicoule.Layout { edition, id: 99 }
+    assert app.add_bookmark(unknown_edition, "Edition", .Passage { edition: missing, passage: vehicoule.Passage { section: 1, offset: 0 } }) == .BookmarkChanged(unknown_edition)
+    assert app.add_bookmark(unknown_layout, "Layout", .Page { layout: missing_layout, page: 0 }) == .BookmarkChanged(unknown_layout)
+    assert app.add_bookmark(unknown_section, "Section", .Passage { edition, passage: vehicoule.Passage { section: 9, offset: 0 } }) == .BookmarkChanged(unknown_section)
+    assert app.add_bookmark(valid, "Valid", .Page { layout, page: 8 }) == .BookmarkChanged(valid)
+
+    let restored = Application.new(vehicoule.Library.decode(app.library_view().encode())?, vehicoule.Sessions.decode(app.sessions_view().encode(), 2)?)
+    let content = vehicoule.Books.decode(books.encode())?
+
+    assert restored.open_bookmark(content, vehicoule.BookmarkId { id: 77 }) == .None
+    assert restored.open_bookmark(content, unknown_edition) == .None
+    assert restored.open_bookmark(content, unknown_layout) == .None
+    assert restored.open_bookmark(content, unknown_section) == .None
+    assert restored.passage(edition) == .Some(here)
+    assert restored.passage(missing).is_none()
+    assert restored.page(layout) == .Some(3)
+    assert restored.page(missing_layout).is_none()
+
+    assert restored.open_bookmark(content, valid) == .PageChanged(layout)
+    assert restored.page(layout) == .Some(8)
+    assert restored.passage(edition) == .Some(here)
+}

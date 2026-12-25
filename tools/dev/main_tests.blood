@@ -1,0 +1,189 @@
+namespace dev
+
+test "reject invalid targets and multiple verbs" {
+    assert parse(["test", "../web"]).is_none()
+    assert parse(["setup", "web"]).is_none()
+    assert parse(["test", "check"]).is_none()
+    assert parse(["--json"]).is_none()
+}
+
+test "reject incompatible tool versions" {
+    assert version_problem("node", "v") != ""
+    assert version_problem("node", "v20.4.1") != ""
+    assert version_problem("node", "v22.0.0") == ""
+    assert version_problem("blood", "blood 0.0.22 (current)") == ""
+    assert version_problem("blood", "blood 0.0.21 (previous)") != ""
+    assert version_problem("blood", "blood 0.0.220 (other)") != ""
+}
+
+test "web runs native and Wasm while the provider only runs in Wasm" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "--json", "web"]) else {
+            assert false
+            return
+        }
+        assert r.json
+        let web = plan(r)
+        assert web.len() == 2
+        assert web[0].name == "web.native"
+        assert web[1].name == "web.wasm"
+        let guest = plan(Request { action: "test", target: "wasm" })
+        assert guest.len() == 1
+        assert guest[0].name == "wasm.wasm"
+    }
+}
+
+test "core runs natively in both focused and full plans" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "core"]) else { fail NotFound {} }
+        let focused = plan(r)
+        assert focused.len() == 1
+        assert focused[0].name == "core.native"
+        let all = plan(Request { action: "test" })
+        assert all.len() == 13
+        assert all[1].name == focused[0].name
+        assert all[2].name == "app.native"
+        assert all[7].name == "storage.native"
+        assert all[8].name == "storage.restart"
+        assert all[9].name == "bridge.native"
+        assert all[10].name == "compat.native"
+        assert all[11].name == "media.native"
+        assert all[12].name == "providers.native"
+        let app = plan(Request { action: "check", target: "app" })
+        assert app.len() == 3 && app[2].name == "app.api"
+        for s in app { assert s.cmd.args.contains("app") }
+        let checks = plan(Request { action: "check", target: "core" })
+        assert checks.len() == 3
+        assert checks[0].name == "core.check"
+        assert checks[1].name == "core.lint"
+        assert checks[2].name == "core.api"
+    }
+}
+
+test "core API rejects host services and missing signatures" {
+    assert api_problem("pub fn track() -> u64") == ""
+    assert api_problem("pub fn read() needs { std.sys.Fs }") != ""
+    assert api_problem("pub fn open() -> std.os.Fd") != ""
+    assert api_problem("") != ""
+}
+
+test "render tests require no Android SDK and packaging is explicit" {
+    provide { std.sys.Host } {
+        assert parse(["build"]).is_none()
+        assert parse(["test", "android"]).is_none()
+        assert parse(["build", "core"]).is_none()
+        let .Some(build) = parse(["build", "android"]) else { fail NotFound {} }
+        let apk = plan(build)
+        assert apk.len() == 1 && apk[0].name == "render.apk"
+        let .Some(experiment) = parse(["build", "android-textures"]) else { fail NotFound {} }
+        let variant = plan(experiment)
+        assert variant.len() == 1 && variant[0].name == "render.textures"
+        assert variant[0].cmd.args[1] == "--textures"
+        let .Some(access) = parse(["build", "android-access"]) else { fail NotFound {} }
+        assert plan(access)[0].cmd.args[1] == "--access"
+        let .Some(video) = parse(["build", "android-video"]) else { fail NotFound {} }
+        let clip = plan(video)
+        assert clip.len() == 1 && clip[0].name == "render.video"
+        assert clip[0].cmd.args[1] == "--video"
+        let .Some(metal) = parse(["test", "video"]) else { fail NotFound {} }
+        assert plan(metal)[0].name == "render.decode"
+        assert parse(["check", "video"]).is_none()
+        let tests = plan(Request { action: "test", target: "render" })
+        assert tests[0].name == "render.native"
+        if std.os.target() is .MacOs { assert tests[1].name == "render.metal" }
+        else { assert tests.len() == 1 }
+    }
+}
+
+test "workspace reports reject targets and accept JSON" {
+    provide { std.sys.Host } {
+        for action in ["stats", "bench"] {
+            assert parse([action.clone(), "core"]).is_none()
+            let .Some(r) = parse([action.clone(), "--json"]) else { fail NotFound {} }
+            let steps = plan(r)
+            assert steps.len() == 1 && steps[0].name == action && r.json
+        }
+    }
+}
+
+test "stats separate test files and omit dependencies and generated sources" {
+    assert source_group("app/a name.blood") == "app"
+    assert source_group("storage/checkpoint.blood") == "storage"
+    assert source_group("app/a_tests.blood") == "app tests"
+    assert source_group("probes/render/android/cc") == "probes"
+    assert source_group("core/generated/example.blood") == ""
+    assert source_group("app/package.lock") == ""
+    assert source_group("tools/vendor/a.c") == ""
+    assert source_group(".agents/skills/a.blood") == ""
+}
+
+test "storage checks the package, runs Blood tests and exercises a process restart" {
+    provide { std.sys.Host } {
+        let .Some(r) = parse(["test", "storage"]) else { fail NotFound {} }
+        let steps = plan(r)
+        assert steps.len() == 2
+        assert steps[0].name == "storage.native"
+        assert steps[0].cmd.args == ["test", "probes/storage"]
+        assert steps[1].name == "storage.restart"
+        let checks = plan(Request { action: "check", target: "storage" })
+        assert checks.len() == 2 && checks[1].name == "storage.lint"
+        let setup = plan(Request { action: "setup" })
+        assert setup[setup.len() - 1].name == "storage.fetch"
+    }
+}
+
+test "workspace probes use focused offline Blood plans with JSON" {
+    provide { std.sys.Host } {
+        for target in ["bridge", "compat", "media", "providers"] {
+            let .Some(check_request) = parse(["check", target.clone()]) else { fail NotFound {} }
+            let checks = plan(check_request)
+            assert checks.len() == 2
+            assert checks[0].name == "$target.check"
+            assert checks[0].cmd.args == ["check", "probes/$target"]
+            assert checks[1].name == "$target.lint"
+            assert checks[1].cmd.args == ["lint", "probes/$target"]
+
+            let .Some(test_request) = parse(["test", "--json", target.clone()]) else { fail NotFound {} }
+            assert test_request.json
+            let tests = plan(test_request)
+            assert tests.len() == 1
+            assert tests[0].name == "$target.native"
+            assert tests[0].cmd.args[0] == "test"
+            let probe = match target {
+                "compat" => "probes/compat/main.blood"
+                "providers" => "probes/providers/main.blood"
+                _ => "probes/$target"
+            }
+            assert tests[0].cmd.args.contains(probe)
+        }
+        let compat = plan(Request { action: "test", target: "compat" })
+        assert compat[0].cmd.args.contains("app/wire_command_tests.blood")
+        assert compat[0].cmd.args.contains("app/wire_reply_tests.blood")
+        assert compat[0].cmd.args.contains("app/wire_session_tests.blood")
+        let providers = plan(Request { action: "test", target: "providers" })
+        assert providers[0].cmd.args.contains("core/provider_refs_tests.blood")
+        assert providers[0].cmd.args.contains("core/provider_refs_snapshot_tests.blood")
+        assert providers[0].cmd.args.contains("app/provider_access_tests.blood")
+        assert providers[0].cmd.args.contains("app/provider_failures_tests.blood")
+        assert providers[0].cmd.args.contains("app/provider_lyrics_tests.blood")
+        assert providers[0].cmd.args.contains("app/provider_search_tests.blood")
+    }
+}
+
+test "library launches explicitly and accepts only known theme and language pairs" {
+    provide { std.sys.Host } {
+        let .Some(smoke) = parse(["test", "library"]) else { assert false; return }
+        assert plan(smoke)[0].cmd.args.contains("--smoke")
+        assert parse(["library", "zinc"]).is_none()
+        assert parse(["library", "graphite-en", "zinc-fr"]).is_none()
+        let .Some(defaults) = parse(["library"]) else { assert false; return }
+        assert plan(defaults)[0].cmd.args == ["run", "--dev", "--", "--library"]
+        for pair in ["graphite-fr", "graphite-en", "zinc-fr", "zinc-en"] {
+            let .Some(r) = parse(["library", pair.clone()]) else { assert false; return }
+            let steps = plan(r)
+            assert steps.len() == 1 && steps[0].name == "render.library"
+            assert steps[0].cmd.args.contains("--zinc") == pair.starts_with("zinc")
+            assert steps[0].cmd.args.contains("--en") == pair.ends_with("-en")
+        }
+    }
+}

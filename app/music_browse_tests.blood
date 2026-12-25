@@ -1,0 +1,221 @@
+namespace app
+
+// Tests for the bounded paged catalogue browsing in music_browse.blood.
+// Pages walk host-supplied identity slices in their stable order and borrowed
+// occurrence lists; unknown identities stay distinct from pending or empty
+// lists, and repeated recordings keep their own rows.
+
+test "artist pages keep the supplied order and flag unknown identities" {
+    let music = vehicoule.Music.new()
+    let a = vehicoule.Artist { id: 1 }
+    let b = vehicoule.Artist { id: 2 }
+    music.put_artist(a, vehicoule.ArtistInfo { name: "Shared" })
+    music.put_artist(b, vehicoule.ArtistInfo { name: "Shared" })
+    let ghost = vehicoule.Artist { id: 99 }
+    let supplied: Vec<vehicoule.Artist> = [b, ghost, a]
+    let page = artist_page(music, supplied.view_of(), 0, 2)
+    assert page.total == 3 && page.has_more
+    assert page.rows.len() == 2
+    assert page.rows[0].artist == b && page.rows[0].known
+    assert page.rows[1].artist == ghost && !page.rows[1].known
+    let rest = artist_page(music, supplied.view_of(), 2, 2)
+    assert rest.total == 3 && !rest.has_more
+    assert rest.rows.len() == 1
+    assert rest.rows[0].artist == a && rest.rows[0].known
+    // The same display name on two identities never merges them.
+    assert page.rows[0].artist != rest.rows[0].artist
+    let beyond = artist_page(music, supplied.view_of(), 3, 2)
+    assert beyond.rows.is_empty() && !beyond.has_more && beyond.total == 3
+    let zero = artist_page(music, supplied.view_of(), 0, 0)
+    assert zero.rows.is_empty() && zero.has_more && zero.total == 3
+}
+
+test "album pages resolve typed artist links and keep unknown albums distinct" {
+    let music = vehicoule.Music.new()
+    let a = vehicoule.Artist { id: 1 }
+    let b = vehicoule.Artist { id: 2 }
+    music.put_album(10, vehicoule.AlbumInfo { title: "Shared", artist: a, artwork: .None })
+    music.put_album(20, vehicoule.AlbumInfo { title: "Shared", artist: b, artwork: .None })
+    let supplied: Vec<u64> = [20, 99, 10]
+    let page = album_page(music, supplied.view_of(), 0, 10)
+    assert page.total == 3 && !page.has_more
+    assert page.rows.len() == 3
+    assert page.rows[0].album == 20 && page.rows[0].artist == .Some(b)
+    assert page.rows[1].album == 99 && page.rows[1].artist.is_none()
+    assert page.rows[2].album == 10 && page.rows[2].artist == .Some(a)
+    // The same title on two albums never merges them.
+    assert page.rows[0].album != page.rows[2].album
+    let first = album_page(music, supplied.view_of(), 0, 2)
+    assert first.rows.len() == 2 && first.has_more && first.total == 3
+    let second = album_page(music, supplied.view_of(), 2, 2)
+    assert second.rows.len() == 1 && !second.has_more
+    assert second.rows[0].album == 10
+    let beyond = album_page(music, supplied.view_of(), 3, 2)
+    assert beyond.rows.is_empty() && !beyond.has_more && beyond.total == 3
+}
+
+test "disc pages distinguish unknown, pending and empty albums and sort discs" {
+    let music = vehicoule.Music.new()
+    let artist = vehicoule.Artist { id: 1 }
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "Artist" })
+    music.put_album(10, vehicoule.AlbumInfo { title: "Pending", artist, artwork: .None })
+    music.put_album(11, vehicoule.AlbumInfo { title: "Empty", artist, artwork: .None })
+    music.put_album(12, vehicoule.AlbumInfo { title: "Numbered", artist, artwork: .None })
+    assert music.set_tracks(11, [])
+    let a = vehicoule.Recording { id: 1 }
+    let b = vehicoule.Recording { id: 2 }
+    let c = vehicoule.Recording { id: 3 }
+    let d = vehicoule.Recording { id: 4 }
+    assert music.set_occurrences(12, [
+        vehicoule.TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: b, disc_number: .None, track_number: .None },
+        vehicoule.TrackOccurrence { recording: c, disc_number: .Some(0), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: d, disc_number: .Some(1), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: a, disc_number: .Some(2), track_number: .Some(2) },
+    ])
+    let unknown = disc_page(music, 99, 0, 10)
+    assert unknown.status == .Unknown && unknown.discs.is_empty() && unknown.total == 0 && !unknown.has_more
+    let pending = disc_page(music, 10, 0, 10)
+    assert pending.status == .Pending && pending.discs.is_empty() && pending.total == 0 && !pending.has_more
+    let empty = disc_page(music, 11, 0, 10)
+    assert empty.status == .Ready && empty.discs.is_empty() && empty.total == 0 && !empty.has_more
+    let full = disc_page(music, 12, 0, 10)
+    assert full.status == .Ready && full.total == 4 && !full.has_more
+    assert full.discs.len() == 4
+    assert full.discs[0] == .None && full.discs[1] == .Some(0)
+    assert full.discs[2] == .Some(1) && full.discs[3] == .Some(2)
+    // A repeated recording on disc 2 still yields one disc entry, and the page
+    // order matches the core disc grouping exactly.
+    let .Some(core_discs) = music.discs(12) else { fail NotFound {} }
+    assert core_discs.len() == full.discs.len()
+    for i in 0..core_discs.len() { assert core_discs[i] == full.discs[i] }
+    let first = disc_page(music, 12, 0, 2)
+    assert first.discs.len() == 2 && first.has_more && first.total == 4
+    assert first.discs[0] == .None && first.discs[1] == .Some(0)
+    let second = disc_page(music, 12, 2, 2)
+    assert second.discs.len() == 2 && !second.has_more && second.total == 4
+    assert second.discs[0] == .Some(1) && second.discs[1] == .Some(2)
+    let tail = disc_page(music, 12, 3, 2)
+    assert tail.discs.len() == 1 && !tail.has_more && tail.total == 4
+    assert tail.discs[0] == .Some(2)
+    let beyond = disc_page(music, 12, 4, 2)
+    assert beyond.discs.is_empty() && !beyond.has_more && beyond.total == 4
+}
+
+test "disc track pages keep repeated occurrences distinct and report metadata coverage" {
+    let music = vehicoule.Music.new()
+    let artist = vehicoule.Artist { id: 1 }
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "Artist" })
+    music.put_album(10, vehicoule.AlbumInfo { title: "Pending", artist, artwork: .None })
+    music.put_album(12, vehicoule.AlbumInfo { title: "Numbered", artist, artwork: .None })
+    let a = vehicoule.Recording { id: 1 }
+    let b = vehicoule.Recording { id: 2 }
+    let c = vehicoule.Recording { id: 3 }
+    let d = vehicoule.Recording { id: 4 }
+    assert music.set_occurrences(12, [
+        vehicoule.TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: b, disc_number: .Some(1), track_number: .Some(2) },
+        vehicoule.TrackOccurrence { recording: a, disc_number: .Some(1), track_number: .Some(7) },
+        vehicoule.TrackOccurrence { recording: c, disc_number: .Some(2), track_number: .Some(1) },
+        vehicoule.TrackOccurrence { recording: d, disc_number: .None, track_number: .None },
+        vehicoule.TrackOccurrence { recording: a, disc_number: .None, track_number: .Some(3) },
+    ])
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let _ = app.set_track_info(a, vehicoule.TrackInfo { title: "Song", artist: "Artist", artwork: .None })
+    let unknown = disc_track_page(app, music, 99, .Some(1), 0, 10)
+    assert unknown.status == .Unknown && unknown.rows.is_empty() && unknown.total == 0 && !unknown.has_more
+    let pending = disc_track_page(app, music, 10, .Some(1), 0, 10)
+    assert pending.status == .Pending && pending.rows.is_empty() && pending.total == 0 && !pending.has_more
+    let first_disc = disc_track_page(app, music, 12, .Some(1), 0, 10)
+    assert first_disc.status == .Ready && first_disc.total == 3 && !first_disc.has_more
+    assert first_disc.rows.len() == 3
+    assert first_disc.rows[0].occurrence.recording == a
+    assert first_disc.rows[0].occurrence.track_number == .Some(1) && first_disc.rows[0].known
+    assert first_disc.rows[1].occurrence.recording == b && !first_disc.rows[1].known
+    assert first_disc.rows[2].occurrence.recording == a
+    assert first_disc.rows[2].occurrence.track_number == .Some(7) && first_disc.rows[2].known
+    // The same recording on one disc stays two distinct rows.
+    assert first_disc.rows[0].occurrence != first_disc.rows[2].occurrence
+    let second_disc = disc_track_page(app, music, 12, .Some(2), 0, 10)
+    assert second_disc.status == .Ready && second_disc.total == 1 && second_disc.rows.len() == 1
+    assert second_disc.rows[0].occurrence.recording == c && !second_disc.rows[0].known
+    // The unnumbered group is distinct from a supplied zero and from empty discs.
+    let unnumbered = disc_track_page(app, music, 12, .None, 0, 10)
+    assert unnumbered.status == .Ready && unnumbered.total == 2 && unnumbered.rows.len() == 2
+    assert unnumbered.rows[0].occurrence.recording == d
+    assert unnumbered.rows[1].occurrence.recording == a
+    assert unnumbered.rows[1].occurrence.track_number == .Some(3)
+    let zero = disc_track_page(app, music, 12, .Some(0), 0, 10)
+    assert zero.status == .Ready && zero.rows.is_empty() && zero.total == 0 && !zero.has_more
+    let missing = disc_track_page(app, music, 12, .Some(99), 0, 10)
+    assert missing.status == .Ready && missing.rows.is_empty() && missing.total == 0 && !missing.has_more
+    // Paging walks the disc's occurrences in tracklist order.
+    let page = disc_track_page(app, music, 12, .Some(1), 1, 1)
+    assert page.rows.len() == 1 && page.total == 3 && page.has_more
+    assert page.rows[0].occurrence.recording == b
+    let last = disc_track_page(app, music, 12, .Some(1), 2, 1)
+    assert last.rows.len() == 1 && !last.has_more && last.total == 3
+    assert last.rows[0].occurrence.track_number == .Some(7)
+    let beyond = disc_track_page(app, music, 12, .Some(1), 3, 1)
+    assert beyond.rows.is_empty() && !beyond.has_more && beyond.total == 3
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn disc_count(music: vehicoule.Music, id: u64) -> u64 {
+    let .Some(index) = music.discs(id) else { return 0 }
+    index.len()
+}
+
+test "pages stay bounded when lists grow beyond the cap" {
+    let music = vehicoule.Music.new()
+    let artist = vehicoule.Artist { id: 1 }
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "Artist" })
+    music.put_album(12, vehicoule.AlbumInfo { title: "Large", artist, artwork: .None })
+    let occurrences: Vec<vehicoule.TrackOccurrence> = Vec.new()
+    for i in 0..5000 {
+        let disc: Option<u32> = if i % 2 == 0 { .Some(2) } else { .Some(1) }
+        occurrences.push(vehicoule.TrackOccurrence {
+            recording: vehicoule.Recording { id: i },
+            disc_number: disc,
+            track_number: .None,
+        })
+    }
+    assert music.set_occurrences(12, move occurrences)
+    assert disc_count(music, 12) == 2
+    let discs = disc_page(music, 12, 0, 10)
+    assert discs.status == .Ready && discs.total == 2 && !discs.has_more
+    assert discs.discs.len() == 2
+    assert discs.discs[0] == .Some(1) && discs.discs[1] == .Some(2)
+    // Track paging returns at most the cap even when a disc holds thousands.
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let page = disc_track_page(app, music, 12, .Some(1), 0, 10_000)
+    assert page.status == .Ready && page.total == 2500 && page.has_more
+    assert page.rows.len() == MAX_BROWSE_PAGE
+    let last = disc_track_page(app, music, 12, .Some(1), 2500 - MAX_BROWSE_PAGE, 10_000)
+    assert last.rows.len() == MAX_BROWSE_PAGE && !last.has_more && last.total == 2500
+    // Artist paging caps the supplied slice the same way.
+    let supplied: Vec<vehicoule.Artist> = Vec.new()
+    for id in 0..300 { supplied.push(vehicoule.Artist { id }) }
+    let artists = artist_page(music, supplied.view_of(), 0, 10_000)
+    assert artists.total == 300 && artists.rows.len() == MAX_BROWSE_PAGE && artists.has_more
+}
+
+test "catalogue indexes retain insertion order and refresh disc groups atomically" {
+    let music = vehicoule.Music.new()
+    let artist = vehicoule.Artist { id: 2 }
+    music.put_artist(artist, vehicoule.ArtistInfo { name: "A" })
+    for id in [8u64, 2u64, 8u64] {
+        music.put_album(id, vehicoule.AlbumInfo { title: "Record", artist, artwork: .None })
+    }
+    let artists = artist_page(music, music.artist_ids(), 0, 1)
+    assert artists.total == 1 && artists.rows[0].artist == artist
+    let albums = album_page(music, music.album_ids(), 0, 1)
+    assert albums.total == 2 && albums.rows[0].album == 8
+    let song = vehicoule.Recording { id: 1 }
+    assert music.set_occurrences(8, [vehicoule.TrackOccurrence { recording: song, disc_number: .Some(4), track_number: .None }])
+    assert disc_page(music, 8, 0, 1).discs[0] == .Some(4)
+    assert music.set_tracks(8, [song])
+    assert disc_page(music, 8, 0, 1).discs[0] == .None
+    assert music.set_tracks(8, [])
+    assert disc_count(music, 8) == 0
+}

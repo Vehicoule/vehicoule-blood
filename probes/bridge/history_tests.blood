@@ -1,0 +1,250 @@
+namespace bridgeprobe
+
+priv fn hist_cmd(id: u64, session: u64, gen: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn hist_position_args(session: u64, serial: u64, ms: u64) -> str {
+    "{\"load\":{\"session\":\"${session}\",\"serial\":\"${serial}\"},\"ms\":\"${ms}\"}"
+}
+
+priv fn hist_position_tagged_args(session: u64, serial: u64, ms: u64, seek_serial: u64) -> str {
+    "{\"load\":{\"session\":\"${session}\",\"serial\":\"${serial}\"},\"ms\":\"${ms}\",\"seek_serial\":\"${seek_serial}\"}"
+}
+
+priv fn hist_load_args(session: u64, serial: u64) -> str {
+    "{\"load\":{\"session\":\"${session}\",\"serial\":\"${serial}\"}}"
+}
+
+// ---------------------------------------------------------------------------
+// Detection: is_genuine_position_sample
+// ---------------------------------------------------------------------------
+
+test "history detection accepts only untagged position samples" {
+    // Untagged position sample qualifies.
+    assert is_genuine_position_sample(hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000)))
+    // Tagged position sample (post-seek confirmation) does not.
+    assert !is_genuine_position_sample(hist_cmd(2, 6, 1, "position", hist_position_tagged_args(6, 1, 1000, 1)))
+    // Seek command does not.
+    assert !is_genuine_position_sample(hist_cmd(3, 6, 1, "seek", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"target_ms\":\"5000\"}"))
+    // Play command does not.
+    assert !is_genuine_position_sample(hist_cmd(4, 6, 1, "playback.play", "{}"))
+    // Pause command does not.
+    assert !is_genuine_position_sample(hist_cmd(5, 6, 1, "playback.pause", hist_load_args(6, 1)))
+    // Next/previous/ended commands do not.
+    assert !is_genuine_position_sample(hist_cmd(6, 6, 1, "playback.next", hist_load_args(6, 1)))
+    assert !is_genuine_position_sample(hist_cmd(7, 6, 1, "playback.previous", hist_load_args(6, 1)))
+    assert !is_genuine_position_sample(hist_cmd(8, 6, 1, "playback.ended", hist_load_args(6, 1)))
+    // Queue, library, playlist, bookmark, settings ops do not.
+    assert !is_genuine_position_sample(hist_cmd(9, 6, 1, "queue.list", "{}"))
+    assert !is_genuine_position_sample(hist_cmd(10, 6, 1, "queue.enqueue", "{\"track_id\":\"42\"}"))
+    assert !is_genuine_position_sample(hist_cmd(11, 6, 1, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}"))
+    assert !is_genuine_position_sample(hist_cmd(12, 6, 1, "settings.get", "{}"))
+    // Hello and attach do not.
+    assert !is_genuine_position_sample("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}")
+    assert !is_genuine_position_sample("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}")
+    // Malformed input does not.
+    assert !is_genuine_position_sample("not json")
+    assert !is_genuine_position_sample("")
+}
+
+// ---------------------------------------------------------------------------
+// Recording: record_sample with a synthetic model
+// ---------------------------------------------------------------------------
+
+/// Build a model with one playing track on load serial 1 at position 0.
+priv fn hist_model(session: u64) -> app.Application {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(session))
+    let entry = model.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return model }
+    let _ = model.play_music(entry)
+    model
+}
+
+test "history record_sample records first genuine positive sample per load" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let load = active.load
+    assert active.position_ms == 0
+    let history = vehicoule.History.new(8)
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+
+    // Move the playhead, then evaluate: position changed 0 -> 1000.
+    let change = model.position(load, 1000)
+    assert change == .Position(load)
+    let result = record_sample(model, mut history, 0, .None, cmd)
+    assert result.verdict == .Record
+    assert result.recorded_load == .Some(load.serial_number())
+    assert history.len() == 1
+    assert history.contains(.Track(vehicoule.Recording { id: 42 }))
+}
+
+test "history record_sample skips non-positive and non-genuine samples" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let history = vehicoule.History.new(8)
+
+    // Position unchanged (0 -> 0): not positive.
+    let cmd_same = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 0))
+    let r1 = record_sample(model, mut history, 0, .None, cmd_same)
+    assert r1.verdict == .Skip
+    assert history.len() == 0
+
+    // Seek command: not a position sample.
+    let cmd_seek = hist_cmd(2, 6, 1, "seek", "{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"target_ms\":\"5000\"}")
+    let r2 = record_sample(model, mut history, 0, .None, cmd_seek)
+    assert r2.verdict == .Skip
+    assert history.len() == 0
+
+    // Tagged position sample: post-seek confirmation, not genuine.
+    let cmd_tagged = hist_cmd(3, 6, 1, "position", hist_position_tagged_args(6, 1, 5000, 1))
+    let r3 = record_sample(model, mut history, 0, .None, cmd_tagged)
+    assert r3.verdict == .Skip
+    assert history.len() == 0
+
+    // Play command: launch, not a sample.
+    let cmd_play = hist_cmd(4, 6, 1, "playback.play", "{}")
+    let r4 = record_sample(model, mut history, 0, .None, cmd_play)
+    assert r4.verdict == .Skip
+    assert history.len() == 0
+}
+
+test "history record_sample records at most once per load serial" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let load = active.load
+    let history = vehicoule.History.new(8)
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+
+    // First sample records.
+    let _ = model.position(load, 1000)
+    let r1 = record_sample(model, mut history, 0, .None, cmd)
+    assert r1.verdict == .Record
+    assert history.len() == 1
+
+    // Second sample on the same load serial is skipped.
+    let _ = model.position(load, 2000)
+    let cmd2 = hist_cmd(2, 6, 1, "position", hist_position_args(6, 1, 2000))
+    let r2 = record_sample(model, mut history, 1000, r1.recorded_load, cmd2)
+    assert r2.verdict == .AlreadyRecorded
+    assert history.len() == 1
+
+    // A fresh load serial (simulated by resetting recorded_load) records again.
+    // Move the playhead once more so the sample is positive.
+    let _ = model.position(load, 3000)
+    let cmd3 = hist_cmd(3, 6, 1, "position", hist_position_args(6, 1, 3000))
+    let r3 = record_sample(model, mut history, 2000, .None, cmd3)
+    assert r3.verdict == .Record
+}
+
+test "history record_sample respects opt-out via the history recording flag" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let load = active.load
+    // Recording is off: set_recording(false) at sequence 1.
+    let history = vehicoule.History.new(8)
+    let turned_off = history.set_recording(false, 1)
+    assert turned_off
+    assert !history.recording()
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+
+    let _ = model.position(load, 1000)
+    let result = record_sample(model, mut history, 0, .None, cmd)
+    // The verdict is Record (the sample qualified and the load was marked),
+    // but no row was stored because recording is off. The sequence watermark
+    // still advanced inside History.record.
+    assert result.verdict == .Record
+    assert result.recorded_load == .Some(load.serial_number())
+    assert history.len() == 0
+    assert !history.recording()
+    // The watermark advanced past the consumed sequence.
+    assert history.next_sequence() == .Some(3)
+}
+
+test "history record_sample skips when there is no active playback" {
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6))
+    assert model.active().is_none()
+    let history = vehicoule.History.new(8)
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+    let result = record_sample(model, mut history, 0, .None, cmd)
+    assert result.verdict == .Skip
+    assert history.len() == 0
+}
+
+test "history record_sample skips when the sequence watermark is exhausted" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let load = active.load
+    // Build a history whose watermark is at MAX-1 so next_sequence is None.
+    // Toggle recording off then on to advance the watermark to MAX-1.
+    let history = vehicoule.History.new(8)
+    let off = history.set_recording(false, 1)
+    assert off
+    let maxed = history.set_recording(true, std.u64.MAX - 1)
+    assert maxed
+    assert history.next_sequence().is_none()
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+
+    let _ = model.position(load, 1000)
+    let result = record_sample(model, mut history, 0, .None, cmd)
+    assert result.verdict == .Skip
+    assert history.len() == 0
+}
+
+test "history record_sample stores no row at zero capacity but still marks the load" {
+    let model = hist_model(6)
+    let .Some(active) = model.active() else { assert false; return }
+    let load = active.load
+    let history = vehicoule.History.new(0)
+    let cmd = hist_cmd(1, 6, 1, "position", hist_position_args(6, 1, 1000))
+
+    let _ = model.position(load, 1000)
+    let result = record_sample(model, mut history, 0, .None, cmd)
+    assert result.verdict == .Record
+    assert result.recorded_load == .Some(load.serial_number())
+    assert history.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Durable wire integration
+// ---------------------------------------------------------------------------
+
+test "app wire persists a single access per advancing load across restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-history-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = app_open(60, std.bytes.of_str(db))
+        assert h != 0
+        bridge_hello_attach(h, 60)?
+        let _ = bridge_send_ok(h, bridge_cmd(3, 60, 1, "queue.enqueue", "{\"track_id\":\"101\"}"))?
+        let _ = bridge_send_ok(h, bridge_cmd(4, 60, 1, "playback.play", "{\"entry\":{\"session\":\"60\",\"serial\":\"1\"}}"))?
+        assert storage.load(db, 61)?.history.len() == 0
+        let _ = bridge_send_ok(h, bridge_cmd(5, 60, 1, "position", hist_position_args(60, 1, 15000)))?
+        let _ = bridge_send_ok(h, bridge_cmd(6, 60, 1, "position", hist_position_args(60, 1, 30000)))?
+        assert wire_close(h)
+        let restored = storage.load(db, 61)?
+        assert restored.history.contains(.Track(vehicoule.Recording { id: 101 }))
+        assert restored.history.next_sequence() == .Some(2)
+    }
+}
+
+test "failed first sample rolls back the history watermark and allows the same request again" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-history-retry-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "history.db")
+        let h = open_checkpoint(6, db)
+        assert h != 0
+        bridge_hello_attach(h, 6)?
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        let command = bridge_cmd(3, 6, 1, "position", hist_position_args(6, 1, 1000))
+        assert wire_send(h, std.bytes.of_str(command)) == -3
+        let clean = std.hot.try_with_box_mut<WireBridge, bool>(h) { bridge =>
+            let .Some(cp) = bridge.checkpoint else { return false }
+            bridge.recorded_load.is_none() && cp.history.next_sequence() == .Some(1)
+        } ?? false
+        assert clean
+        assert wire_send(h, std.bytes.of_str(command)) == -3
+        assert wire_close(h)
+    }
+}

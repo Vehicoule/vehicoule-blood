@@ -1,0 +1,294 @@
+namespace app
+
+priv fn ps_provider(id: u64) -> vehicoule.Provider {
+    vehicoule.Provider { id }
+}
+
+/// A YTM-shaped SearchOutput result after the host stripped and validated the
+/// invoke envelope. Metadata extensions and unknown fields ride along and are
+/// ignored by the projection.
+priv fn ps_ytm_payload() -> str {
+    "{\"query\":\"clouds\",\"items\":[{\"providerId\":\"dQw4w9WgXcQ\",\"kind\":\"track\",\"title\":\"Clouds\",\"artists\":[\"Example\"],\"album\":\"Sky\",\"durationMs\":232000,\"isrc\":\"FRZ092100001\",\"artworkUrl\":\"https://lh3.googleusercontent.com/a\",\"editionHints\":{\"live\":false,\"labels\":[\"official\"]},\"futureField\":{\"x\":1}}]}"
+}
+
+/// One bound item, one unbound item carrying the same title as the canonical
+/// track, and one item bound to a stream with no current catalog owner.
+priv fn ps_mixed_payload() -> str {
+    let payload = "{\"query\":\"q\",\"items\":["
+    payload.push("{\"providerId\":\"dQw4w9WgXcQ\",\"kind\":\"track\",\"title\":\"Clouds\",\"artists\":[\"Example\"]},")
+    payload.push("{\"providerId\":\"unknown123\",\"kind\":\"track\",\"title\":\"Clouds\",\"artists\":[\"Example\"]},")
+    payload.push("{\"providerId\":\"gone456\",\"kind\":\"track\",\"title\":\"Gone\",\"artists\":[]}]}")
+    payload
+}
+
+priv fn ps_items_payload(count: u64) -> str {
+    let one = "{\"providerId\":\"m\",\"kind\":\"track\",\"title\":\"t\"}"
+    let items = ""
+    for i in 0..count {
+        if i > 0 { items.push(",") }
+        items.push(one)
+    }
+    let payload = "{\"query\":\"q\",\"items\":["
+    payload.push(items)
+    payload.push("]}")
+    payload
+}
+
+test "a bound media ID adapts to its canonical catalog item" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(track, .Stream { provider: ytm, entry: 42 })?
+    let coordinator = SearchCoordinator.new(1)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", ps_ytm_payload())?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.is_empty()
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.items.len() == 1
+    assert result.items[0] == track
+    assert result.providers[0].status == .Succeeded
+}
+
+test "unresolved opaque refs are reported distinctly and never inferred by title" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    refs.bind_media("org.vehicoule.ytm", "gone456", 43)?
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(track, .Stream { provider: ytm, entry: 42 })?
+    let coordinator = SearchCoordinator.new(2)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", ps_mixed_payload())?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.len() == 2
+    // The unbound ref keeps its metadata for later matching; the identical
+    // title never inferred the canonical track.
+    assert unresolved[0].plugin == "org.vehicoule.ytm"
+    assert unresolved[0].media == "unknown123"
+    assert unresolved[0].kind == "track"
+    assert unresolved[0].title == "Clouds"
+    assert unresolved[0].artists.len() == 1
+    assert unresolved[0].artists[0] == "Example"
+    // A bound ref whose stream has no current owner is unresolved too.
+    assert unresolved[1].media == "gone456"
+    assert unresolved[1].artists.is_empty()
+    // Only the bound ref reached the coordinator as a canonical item.
+    let .Some(snapshot) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert snapshot.items.len() == 1
+    assert snapshot.items[0] == track
+    assert coordinator.status(request, ytm) == .Some(.Succeeded)
+}
+
+test "stale and wrong callbacks are ignored before parse" {
+    let ytm = ps_provider(8)
+    let other = ps_provider(9)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_provider("org.vehicoule.other", other)?
+    let catalog = vehicoule.Catalog.new()
+    let coordinator = SearchCoordinator.new(3)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    // A cancelled request never decodes its payload: malformed JSON would
+    // fail the test if the guard did not run first.
+    assert coordinator.cancel(request)
+    assert coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", "not json")? == .Ignored
+    // A superseded request is stale.
+    let .Some(live) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    assert coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", "not json")? == .Ignored
+    // An unbound plugin is a wrong callback.
+    assert coordinator.receive_provider_search(refs, catalog, live, "org.vehicoule.unknown", "not json")? == .Ignored
+    // A bound plugin whose provider is not awaited is wrong.
+    assert coordinator.receive_provider_search(refs, catalog, live, "org.vehicoule.other", "not json")? == .Ignored
+    // An already settled provider ignores late callbacks.
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 3 })
+    assert coordinator.succeed(live, ytm, [track])
+    assert coordinator.receive_provider_search(refs, catalog, live, "org.vehicoule.ytm", "not json")? == .Ignored
+    assert coordinator.status(live, ytm) == .Some(.Succeeded)
+}
+
+test "a malformed payload on a current request fails and leaves the provider pending" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    let catalog = vehicoule.Catalog.new()
+    let coordinator = SearchCoordinator.new(4)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    for payload in ["not json", "", "{\"items\":[{\"providerId\":\"x\"}]}", "{\"items\":\"no\"}", "{\"items\":[]}{}", "{\"items\":[],\"items\":[]}"] {
+        let result = try coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", payload)
+        assert result.is_err()
+        assert coordinator.status(request, ytm) == .Some(.Pending)
+    }
+    // The host maps the contract error and settles the provider itself.
+    assert classify_search_status("plugin_failure", .Some("malformed_output")) == .Failed
+    assert coordinator.failure(request, ytm)
+    assert coordinator.status(request, ytm) == .Some(.Failed)
+}
+
+test "partial failures preserve other providers' adapted results" {
+    let ytm = ps_provider(8)
+    let other = ps_provider(9)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_provider("org.vehicoule.other", other)?
+    refs.bind_media("org.vehicoule.ytm", "dQw4w9WgXcQ", 42)?
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 5 })
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(track, .Stream { provider: ytm, entry: 42 })?
+    let coordinator = SearchCoordinator.new(5)
+    let .Some(request) = coordinator.begin([ytm, other], 8) else { fail NotFound {} }
+    let first = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", ps_ytm_payload())?
+    let .Received { unresolved } = first else { fail NotFound {} }
+    assert unresolved.is_empty()
+    // The second provider's malformed payload fails without touching the first.
+    let result = try coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.other", "not json")
+    assert result.is_err()
+    assert coordinator.status(request, other) == .Some(.Pending)
+    let .Some(partial) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert partial.items.len() == 1
+    assert partial.items[0] == track
+    assert partial.providers[1].status == .Pending
+    // The host maps the contract error and settles only that provider.
+    assert classify_search_status("plugin_failure", .Some("malformed_output")) == .Failed
+    assert coordinator.failure(request, other)
+    let .Some(complete) = coordinator.results(request) else { fail NotFound {} }
+    assert complete.items.len() == 1
+    assert complete.items[0] == track
+    assert complete.providers[0].status == .Succeeded
+    assert complete.providers[1].status == .Failed
+}
+
+test "payload and item bounds are enforced" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    let catalog = vehicoule.Catalog.new()
+    let coordinator = SearchCoordinator.new(6)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    // Over the byte bound, rejected before decoding.
+    let big = std.text.repeat("x", MAX_SEARCH_PAYLOAD_BYTES + 1)
+    let oversized = try coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", big)
+    assert oversized.is_err()
+    assert coordinator.status(request, ytm) == .Some(.Pending)
+    // Over the contract's item bound.
+    let too_many = try coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", ps_items_payload(51))
+    assert too_many.is_err()
+    assert coordinator.status(request, ytm) == .Some(.Pending)
+    // Exactly at the item bound: every unbound ref is reported.
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", ps_items_payload(50))?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.len() == 50
+    assert coordinator.status(request, ytm) == .Some(.Succeeded)
+}
+
+test "the coordinator limit and canonical dedup bound adapted items" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_media("org.vehicoule.ytm", "a", 42)?
+    refs.bind_media("org.vehicoule.ytm", "b", 43)?
+    refs.bind_media("org.vehicoule.ytm", "c", 44)?
+    let first: vehicoule.Item = .Track(vehicoule.Recording { id: 1 })
+    let second: vehicoule.Item = .Track(vehicoule.Recording { id: 2 })
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(first, .Stream { provider: ytm, entry: 42 })?
+    catalog.link(second, .Stream { provider: ytm, entry: 43 })?
+    catalog.link(first, .Stream { provider: ytm, entry: 44 })?
+    // Two media IDs owned by the same canonical item dedup to one row.
+    let coordinator = SearchCoordinator.new(7)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    let pair = "{\"query\":\"q\",\"items\":[{\"providerId\":\"a\",\"kind\":\"track\",\"title\":\"t\"},{\"providerId\":\"c\",\"kind\":\"track\",\"title\":\"t\"}]}"
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", pair)?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.is_empty()
+    let .Some(snapshot) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert snapshot.items.len() == 1
+    assert snapshot.items[0] == first
+    // The request limit bounds adapted items in callback order.
+    let limited = SearchCoordinator.new(7)
+    let .Some(limited_request) = limited.begin([ytm], 1) else { fail NotFound {} }
+    let both = "{\"query\":\"q\",\"items\":[{\"providerId\":\"a\",\"kind\":\"track\",\"title\":\"t\"},{\"providerId\":\"b\",\"kind\":\"track\",\"title\":\"t\"}]}"
+    let limited_reply = limited.receive_provider_search(refs, catalog, limited_request, "org.vehicoule.ytm", both)?
+    let .Received { unresolved: limited_unresolved } = limited_reply else { fail NotFound {} }
+    assert limited_unresolved.is_empty()
+    let .Some(bounded) = limited.snapshot(limited_request) else { fail NotFound {} }
+    assert bounded.items.len() == 1
+    assert bounded.items[0] == first
+}
+
+test "media IDs stay scoped to their plugin" {
+    let ytm = ps_provider(8)
+    let other = ps_provider(9)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    refs.bind_provider("org.vehicoule.other", other)?
+    refs.bind_media("org.vehicoule.other", "shared", 7)?
+    let track: vehicoule.Item = .Track(vehicoule.Recording { id: 9 })
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(track, .Stream { provider: other, entry: 7 })?
+    let coordinator = SearchCoordinator.new(8)
+    let .Some(request) = coordinator.begin([ytm, other], 8) else { fail NotFound {} }
+    let payload = "{\"query\":\"q\",\"items\":[{\"providerId\":\"shared\",\"kind\":\"track\",\"title\":\"t\"}]}"
+    // The same media string under the other plugin does not resolve here.
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", payload)?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.len() == 1
+    assert unresolved[0].media == "shared"
+    let .Some(snapshot) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert snapshot.items.is_empty()
+    // Under its own plugin the same string resolves to the canonical item.
+    let own = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.other", payload)?
+    let .Received { unresolved: own_unresolved } = own else { fail NotFound {} }
+    assert own_unresolved.is_empty()
+    let .Some(after) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert after.items.len() == 1
+    assert after.items[0] == track
+}
+
+test "an empty items array settles the provider with no items" {
+    let ytm = ps_provider(8)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("org.vehicoule.ytm", ytm)?
+    let catalog = vehicoule.Catalog.new()
+    let coordinator = SearchCoordinator.new(9)
+    let .Some(request) = coordinator.begin([ytm], 8) else { fail NotFound {} }
+    let reply = coordinator.receive_provider_search(refs, catalog, request, "org.vehicoule.ytm", "{\"query\":\"q\",\"items\":[]}")?
+    let .Received { unresolved } = reply else { fail NotFound {} }
+    assert unresolved.is_empty()
+    assert coordinator.is_complete(request)
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.items.is_empty()
+    assert result.providers[0].status == .Succeeded
+}
+
+test "a reused opaque id cannot turn an album hit into a track" {
+    let provider = ps_provider(1)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("p", provider)?
+    refs.bind_media("p", "same", 7)?
+    let catalog = vehicoule.Catalog.new()
+    catalog.link(.Track(vehicoule.Recording { id: 8 }), .Stream { provider, entry: 7 })?
+    let search = SearchCoordinator.new(1)
+    let .Some(request) = search.begin([provider], 1) else { fail NotFound {} }
+    let payload = "{\"items\":[{\"kind\":\"album\",\"providerId\":\"same\",\"title\":\"A\"}]}"
+    let .Received { unresolved } = search.receive_provider_search(refs, catalog, request, "p", payload)? else { fail NotFound {} }
+    let .Some(result) = search.results(request) else { fail NotFound {} }
+    assert unresolved.is_empty() && result.items.is_empty()
+}
+
+test "unbound results respect the planned media filter" {
+    let provider = ps_provider(1)
+    let refs = vehicoule.ProviderRefs.new()
+    refs.bind_provider("p", provider)?
+    let caps = SearchCapabilities { search: true, track: true, album: true, video: false, book: false }
+    let plan = plan_search([SearchProvider { provider, capabilities: caps, enabled: true, priority: 1 }], .Album)
+    let search = SearchCoordinator.new(1)
+    let .Some(request) = search.begin_plan(plan, 1) else { fail NotFound {} }
+    let .Received { unresolved } = search.receive_provider_search(refs, vehicoule.Catalog.new(), request, "p", ps_mixed_payload())? else { fail NotFound {} }
+    assert unresolved.is_empty()
+}

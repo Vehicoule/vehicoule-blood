@@ -1,0 +1,61 @@
+namespace webcheck
+
+@derive(Copy, Eq)
+priv enum Msg { Toggle }
+
+priv struct Labels {
+    play: str
+    pause: str
+}
+
+/// The parent owns selection and playback. This control only emits its caller's message.
+priv fn playback_button<Msg>(mut v: ui.View<Msg>, key: str, playing: bool, labels: Labels, move toggle: Msg) {
+    v.button(key, if playing { labels.pause } else { labels.play }, move toggle)
+}
+
+priv struct Player {
+    labels: Labels
+    playing: bool = false
+}
+
+impl ui.App<Msg> for Player {
+    fn draw(s: Player, mut v: ui.View<Msg>) {
+        playback_button(mut v, "play", s.playing, s.labels, Msg.Toggle)
+    }
+
+    fn on(mut s: Player, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg { .Toggle => s.playing = !s.playing }
+    }
+}
+
+priv fn button_label(surface: ui.web.Surface<Msg>) -> str {
+    if surface.controls.len() != 1 { return "" }
+    let control = surface.controls[0]
+    let start = control.label_at.to_u64()
+    let end = start + control.label_len.to_u64()
+    let names = ui.engine.SemTree.name_bytes(surface.win.a11y.curr)
+    if end > names.len() { return "" }
+    std.text.from_utf8_slice(names[start..end]) catch { std.Malformed { .. } => "<invalid UTF-8>" }
+}
+
+/// Drive the actual pointer path without a browser, audio device or fixed pixel position.
+@export("toggle_playback")
+pub fn toggle(french: u32) -> u32 {
+    let surface = ui.web.Surface.open<Msg>(480.0, 320.0, false)
+    let player = Player { labels: Labels { play: if french != 0 { "Lire" } else { "Play" }, pause: "Pause" } }
+    let first = surface.step(mut player, 0, ui.engine.EV_TICK, 0, 0, 0)
+    if first.runs == 0 || button_label(surface) != player.labels.play { return 0 }
+    let control = surface.controls[0]
+    // The web adapter takes pointer positions in sixteenths of a point.
+    let x = ((control.x + control.w * 0.5) * 16.0).to_i32()
+    let y = ((control.y + control.h * 0.5) * 16.0).to_i32()
+    let _ = surface.step(mut player, 1000, ui.engine.EV_DOWN, 0, x, y)
+    let _ = surface.step(mut player, 2000, ui.engine.EV_UP, 0, x, y)
+    if !player.playing || button_label(surface) != "Pause" { return 0 }
+    1
+}
+
+test "a click switches the localized play action to Pause" {
+    assert toggle(0) == 1
+    assert toggle(1) == 1
+}

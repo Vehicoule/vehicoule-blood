@@ -1,0 +1,214 @@
+namespace vehicoule
+
+priv fn books_snapshot_fixture() -> Books {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let edition = Edition { id: 10 }
+    books.put_work(work, BookWorkInfo { title: "Work", author: "Author" })
+    books.put_edition(edition, EditionInfo { work, title: "Edition", language: .Some("en") })
+    assert books.set_chapters(edition, [Chapter { section: 5, title: "Chapter", byte_len: 12 }])
+    assert books.set_layout_count(Layout { edition, id: 20 }, 3)
+    move books
+}
+
+test "books snapshot round-trip preserves works, editions, chapters and layouts" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let standalone = BookWork { id: 2 }
+    let missing = BookWork { id: 99 }
+    let english = Edition { id: 10 }
+    let french = Edition { id: 11 }
+    let orphan = Edition { id: 12 }
+    books.put_work(work, BookWorkInfo { title: "Dune \"é\"", author: "Frank Herbert" })
+    books.put_work(standalone, BookWorkInfo { title: "", author: "" })
+    books.put_edition(english, EditionInfo { work, title: "Dune", language: .Some("en") })
+    books.put_edition(french, EditionInfo { work, title: "Dune", language: .None })
+    books.put_edition(orphan, EditionInfo { work: missing, title: "", language: .Some("") })
+    assert books.set_chapters(english, [])
+    assert books.set_chapters(orphan, [
+        Chapter { section: 20, title: "Second", byte_len: 0 },
+        Chapter { section: 10, title: "Première", byte_len: std.u64.MAX },
+    ])
+    let empty_layout = Layout { edition: english, id: 40 }
+    let max_layout = Layout { edition: english, id: 41 }
+    let other_layout = Layout { edition: orphan, id: 40 }
+    assert books.set_layout_count(empty_layout, 0)
+    assert books.set_layout_count(max_layout, std.u64.MAX)
+    assert books.set_layout_count(other_layout, 7)
+
+    let data = books.encode()
+    let restored = Books.decode(data)?
+    assert restored.encode() == data
+    let .Some(work_info) = restored.work(work) else { fail NotFound {} }
+    assert work_info.title == "Dune \"é\"" && work_info.author == "Frank Herbert"
+    let .Some(standalone_info) = restored.work(standalone) else { fail NotFound {} }
+    assert standalone_info.title == "" && standalone_info.author == ""
+    assert restored.work(missing).is_none()
+    let .Some(en) = restored.edition(english) else { fail NotFound {} }
+    let .Some(fr) = restored.edition(french) else { fail NotFound {} }
+    let .Some(other) = restored.edition(orphan) else { fail NotFound {} }
+    assert en.work == work && en.language == .Some("en")
+    assert fr.work == work && fr.language.is_none()
+    assert other.work == missing && other.title == "" && other.language == .Some("")
+    let .Some(empty) = restored.chapters(english) else { fail NotFound {} }
+    assert empty.is_empty()
+    assert restored.chapters(french).is_none()
+    let .Some(rows) = restored.chapters(orphan) else { fail NotFound {} }
+    assert rows.len() == 2
+    assert rows[0].section == 20 && rows[0].title == "Second" && rows[0].byte_len == 0
+    assert rows[1].section == 10 && rows[1].title == "Première" && rows[1].byte_len == std.u64.MAX
+    assert restored.layout_count(empty_layout) == .Some(0)
+    assert restored.layout_count(max_layout) == .Some(std.u64.MAX)
+    assert restored.layout_count(other_layout) == .Some(7)
+    assert restored.layout_count(Layout { edition: french, id: 40 }).is_none()
+    assert restored.chapters(Edition { id: 100 }).is_none()
+    assert restored.layout_count(Layout { edition: Edition { id: 100 }, id: 40 }).is_none()
+}
+
+test "books snapshot round-trips empty state and deterministic replacements" {
+    let empty = Books.new()
+    let empty_data = empty.encode()
+    assert empty_data == "{\"version\":1,\"works\":[],\"editions\":[],\"chapters\":[],\"layouts\":[]}"
+    assert Books.decode(empty_data)?.encode() == empty_data
+
+    let books = Books.new()
+    let first_work = BookWork { id: 7 }
+    let second_work = BookWork { id: 3 }
+    let first_edition = Edition { id: 7 }
+    let second_edition = Edition { id: 3 }
+    books.put_work(first_work, BookWorkInfo { title: "Old", author: "Old" })
+    books.put_work(second_work, BookWorkInfo { title: "Second", author: "Second" })
+    books.put_work(first_work, BookWorkInfo { title: "New", author: "New" })
+    books.put_edition(first_edition, EditionInfo { work: first_work, title: "Old", language: .None })
+    books.put_edition(second_edition, EditionInfo { work: second_work, title: "Second", language: .Some("fr") })
+    books.put_edition(first_edition, EditionInfo { work: first_work, title: "New", language: .Some("en") })
+    assert books.set_chapters(first_edition, [Chapter { section: 1, title: "Old", byte_len: 1 }])
+    assert books.set_chapters(second_edition, [])
+    assert books.set_chapters(first_edition, [Chapter { section: 2, title: "New", byte_len: 2 }])
+    let first_layout = Layout { edition: first_edition, id: 4 }
+    let second_layout = Layout { edition: second_edition, id: 4 }
+    assert books.set_layout_count(first_layout, 1)
+    assert books.set_layout_count(second_layout, 0)
+    assert books.set_layout_count(first_layout, 2)
+
+    let data = books.encode()
+    assert books.encode() == data
+    let restored = Books.decode(data)?
+    assert restored.encode() == data
+    let .Some(work_info) = restored.work(first_work) else { fail NotFound {} }
+    assert work_info.title == "New" && work_info.author == "New"
+    let .Some(edition_info) = restored.edition(first_edition) else { fail NotFound {} }
+    assert edition_info.title == "New" && edition_info.language == .Some("en")
+    let .Some(rows) = restored.chapters(first_edition) else { fail NotFound {} }
+    assert rows.len() == 1 && rows[0].section == 2 && rows[0].title == "New"
+    assert restored.layout_count(first_layout) == .Some(2)
+    assert restored.layout_count(second_layout) == .Some(0)
+}
+
+test "books snapshot identity scopes allow equal numbers and repeated sections" {
+    let books = Books.new()
+    let work = BookWork { id: 1 }
+    let first = Edition { id: 1 }
+    let second = Edition { id: 2 }
+    books.put_work(work, BookWorkInfo { title: "Work", author: "Author" })
+    books.put_edition(first, EditionInfo { work, title: "First", language: .None })
+    books.put_edition(second, EditionInfo { work, title: "Second", language: .None })
+    assert books.set_chapters(first, [Chapter { section: 7, title: "One", byte_len: 1 }])
+    assert books.set_chapters(second, [Chapter { section: 7, title: "Two", byte_len: 2 }])
+    assert books.set_layout_count(Layout { edition: first, id: 4 }, 0)
+    assert books.set_layout_count(Layout { edition: second, id: 4 }, 2)
+    let data = books.encode()
+    let restored = Books.decode(data)?
+    assert restored.encode() == data
+    assert restored.work(work).is_some() && restored.edition(first).is_some()
+    assert restored.layout_count(Layout { edition: first, id: 4 }) == .Some(0)
+    assert restored.layout_count(Layout { edition: second, id: 4 }) == .Some(2)
+}
+
+test "books snapshot decoder rejects malformed json and unsupported versions" {
+    let books = books_snapshot_fixture()
+    let data = books.encode()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        "${data} {}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":\"1\"")
+    ] {
+        assert bad != data
+        assert (try Books.decode(bad)).is_err()
+    }
+}
+
+test "books snapshot decoder rejects unknown fields, missing fields and wrong types" {
+    let books = books_snapshot_fixture()
+    let data = books.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"extra\":1"),
+        data.replace("{\"id\":1,", "{\"id\":1,\"extra\":1,"),
+        data.replace("{\"id\":10,", "{\"id\":10,\"extra\":1,"),
+        data.replace("{\"edition\":10,\"rows\"", "{\"edition\":10,\"extra\":1,\"rows\""),
+        data.replace("{\"section\":5,", "{\"section\":5,\"extra\":1,"),
+        data.replace("{\"edition\":10,\"id\":20", "{\"edition\":10,\"extra\":1,\"id\":20"),
+        data.replace(",\"author\":\"Author\"", ""),
+        data.replace("\"work\":1,", ""),
+        data.replace(",\"byte_len\":12", ""),
+        data.replace(",\"count\":3", ""),
+        data.replace("\"language\":\"en\"", "\"language\":1"),
+        data.replace("\"count\":3", "\"count\":-1"),
+        data.replace("\"rows\":[", "\"rows\":{")
+    ] {
+        assert bad != data
+        assert (try Books.decode(bad)).is_err()
+    }
+}
+
+test "books snapshot decoder rejects duplicate IDs and chapter sections" {
+    let books = books_snapshot_fixture()
+    let data = books.encode()
+    let work = "{\"id\":1,\"title\":\"Work\",\"author\":\"Author\"}"
+    let edition = "{\"id\":10,\"work\":1,\"title\":\"Edition\",\"language\":\"en\"}"
+    let chapters = "{\"edition\":10,\"rows\":[{\"section\":5,\"title\":\"Chapter\",\"byte_len\":12}]}"
+    let layout = "{\"edition\":10,\"id\":20,\"count\":3}"
+    for bad in [
+        data.replace(work, "${work},${work}"),
+        data.replace(edition, "${edition},${edition}"),
+        data.replace(chapters, "${chapters},${chapters}"),
+        data.replace(layout, "${layout},${layout}"),
+        data.replace(
+            "{\"section\":5,\"title\":\"Chapter\",\"byte_len\":12}",
+            "{\"section\":5,\"title\":\"Chapter\",\"byte_len\":12},{\"section\":5,\"title\":\"Duplicate\",\"byte_len\":1}"
+        )
+    ] {
+        assert bad != data
+        assert (try Books.decode(bad)).is_err()
+    }
+}
+
+test "books snapshot decoder rejects chapters and layouts for unknown editions" {
+    let books = books_snapshot_fixture()
+    let data = books.encode()
+    for bad in [
+        data.replace("\"chapters\":[{\"edition\":10", "\"chapters\":[{\"edition\":11"),
+        data.replace("\"chapters\":[{\"edition\":10,\"rows\":[{\"section\":5,\"title\":\"Chapter\",\"byte_len\":12}]}]", "\"chapters\":[{\"edition\":11,\"rows\":[]}]"),
+        data.replace("\"layouts\":[{\"edition\":10", "\"layouts\":[{\"edition\":11")
+    ] {
+        assert bad != data
+        assert (try Books.decode(bad)).is_err()
+    }
+}
+
+test "books snapshot decoder rejects duplicate object keys" {
+    let books = books_snapshot_fixture()
+    let data = books.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        data.replace("{\"id\":1,", "{\"id\":1,\"id\":1,"),
+        data.replace("\"language\":\"en\"", "\"language\":\"en\",\"language\":null")
+    ] {
+        assert bad != data
+        assert (try Books.decode(bad)).is_err()
+    }
+}

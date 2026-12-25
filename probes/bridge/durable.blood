@@ -1,0 +1,142 @@
+namespace bridgeprobe
+
+priv struct Checkpoint {
+    path: str
+    history: vehicoule.History
+    resources: storage.Resources
+}
+
+priv fn open_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
+    let state = storage.load(path, session) catch {
+        bsqlite.Error.NotFound => {
+            // Fresh fixture: a three-entry duplicate-occurrence queue so OS
+            // skip commands walk real transitions (42 -> 43 -> 42 duplicate).
+            let sessions = vehicoule.Sessions.new(session)
+            let _ = sessions.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            let _ = sessions.enqueue(vehicoule.Recording { id: 43 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            let _ = sessions.enqueue(vehicoule.Recording { id: 42 }) catch { vehicoule.QueueExhausted { .. } => return 0 }
+            storage.Restored {
+                library: vehicoule.Library.new(), sessions: move sessions,
+                metadata: vehicoule.Metadata.new(), history: vehicoule.History.new(0),
+                resources: storage.Resources.new()
+            }
+        }
+        e => return open_failed(e)
+    }
+    let settings_copy = state.resources.settings.clone()
+    let model = app.Application.restore_with_settings(
+        move state.library, move state.sessions, move state.metadata, move settings_copy
+    )
+    let queue = model.queue()
+    if !queue.is_empty() {
+        for entry in queue {
+            if model.queued_track(entry).is_none() { return 0 }
+        }
+        // Resume the persisted selection so a cold restart restores whichever
+        // queue entry was active before shutdown; a fresh queue starts on entry 0.
+        // An existing empty queue stays empty and paused instead of being reseeded.
+        let target = model.selected() ?? queue[0]
+        if model.play_music(target).is_none() { return 0 }
+    }
+    let checkpoint = Checkpoint { path: path.clone(), history: move state.history, resources: move state.resources }
+    let bridge = WireBridge {
+        session: app.WireSession.new(move model), pending: .None, checkpoint: .Some(move checkpoint)
+    }
+    match std.hot.try_box_new<WireBridge>(move bridge) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_persistent_open")
+pub fn persistent_open(session: u64, input: [u8]) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { open_checkpoint(session, path) }
+}
+
+priv fn open_app_checkpoint(session: u64, path: str) -> u64 needs { std.sys.Fs } {
+    let state = storage.load(path, session) catch {
+        bsqlite.Error.NotFound => {
+            storage.Restored {
+                library: vehicoule.Library.new(),
+                sessions: vehicoule.Sessions.new(session),
+                metadata: vehicoule.Metadata.new(),
+                // Match the Flutter recent-play limit on new app checkpoints.
+                history: vehicoule.History.new(200),
+                resources: storage.Resources.new()
+            }
+        }
+        e => return open_failed(e)
+    }
+    let settings_copy = state.resources.settings.clone()
+    let model = app.Application.restore_with_settings(
+        move state.library, move state.sessions, move state.metadata, move settings_copy
+    )
+    let checkpoint = Checkpoint { path: path.clone(), history: move state.history, resources: move state.resources }
+    let bridge = WireBridge {
+        session: app.WireSession.new(move model), pending: .None, checkpoint: .Some(move checkpoint)
+    }
+    match std.hot.try_box_new<WireBridge>(move bridge) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("vc_app_open")
+pub fn app_open(session: u64, input: [u8]) -> u64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 0 }
+    if !path.starts_with("/") || path.contains("\0") { return 0 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { open_app_checkpoint(session, path) }
+}
+
+priv fn persist(mut checkpoint: Checkpoint, model: app.Application) -> bool needs { std.sys.Fs } {
+    let prior = checkpoint.resources.settings.clone()
+    checkpoint.resources.settings = model.settings_view().to_owned()
+    let ok = (try storage.save(checkpoint.path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), checkpoint.history, checkpoint.resources)).is_ok()
+    if !ok {
+        checkpoint.resources.settings = move prior
+    }
+    ok
+}
+
+/// True for any API v1 command that may mutate persisted application state.
+priv fn is_mutating_command(text: str) -> bool {
+    // download.* ops (app/wire_downloads.blood) are session-local per D59:
+    // live jobs expire on restart and published-copy durability lives in the
+    // host catalog, so they never write the checkpoint. Classify them before
+    // the core decoder, which does not know these op names.
+    if app.wire_download_op_name(text) is .Some(_) { return false }
+    // local_file.* ops (app/wire_local_files.blood) are session-local per D59:
+    // live verifications expire on restart and link durability lives in the
+    // host catalog, so they never write the checkpoint.
+    if app.wire_local_file_op_name(text) is .Some(_) { return false }
+    let .Ok(cmd) = try app.WireCommand.decode(text) else { return false }
+    match cmd.op {
+        .Hello => false
+        .Attach => false
+        .QueueList => false
+        .QueueListMode => false
+        .QueuePage(_) => false
+        .LibrarySavedPage(_) => false
+        .PlaylistList => false
+        .PlaylistPage(_) => false
+        .PlaylistDirectoryPage(_) => false
+        .BookmarkList(_) => false
+        .BookmarkPage(_) => false
+        .SettingsGet => false
+        .HistoryRecent(_) => false
+        // lyrics.project stages chunks in the session and applies them to the
+        // in-memory projection only; the checkpoint is never written for it.
+        .LyricsProject(_) => false
+        .PlaybackEnded(_) => true
+        _ => true
+    }
+}
+
+// Zero is the ABI sentinel for every non-recoverable storage failure.
+priv fn open_failed(error: bsqlite.Error) -> u64 {
+    let _ = error
+    0
+}

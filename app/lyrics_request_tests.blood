@@ -1,0 +1,251 @@
+namespace app
+
+priv fn lyrics_provider(id: u64) -> vehicoule.Provider {
+    vehicoule.Provider { id }
+}
+
+priv fn lyrics_app(session: u64, track_id: u64) -> Application fails { vehicoule.QueueExhausted, NotFound } {
+    let sessions = vehicoule.Sessions.new(session)
+    let entry = sessions.enqueue(vehicoule.Recording { id: track_id })?
+    if sessions.play_music(entry).is_none() { fail NotFound {} }
+    Application.new(vehicoule.Library.new(), move sessions)
+}
+
+test "ordered fallback advances on unavailable and applies the first valid timeline" {
+    let app = lyrics_app(1, 1)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    // A has no lyrics; the chain advances to B.
+    assert app.lyrics_failed(mut coordinator, request, a, .Unavailable) == .Fetch { request, provider: b }
+    // B supplies a valid timeline; it is applied.
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[00:01]hello") == .Applied { load: request.load }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(1000) else { fail NotFound {} }
+    assert line.text == "hello"
+    assert coordinator.current().is_none()
+}
+
+test "transient failure stops the chain and preserves the typed error" {
+    let app = lyrics_app(2, 2)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    // A transient failure stops the chain; B is never tried.
+    assert app.lyrics_failed(mut coordinator, request, a, .Transient) == .Ended { load: request.load, failure: .Transient }
+    assert coordinator.current().is_none()
+    // Late replies from B are ignored.
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[00:01]late") == .Ignored
+    assert app.lyrics().is_none()
+}
+
+test "policy denial stops the chain without fallback" {
+    let app = lyrics_app(3, 3)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert app.lyrics_failed(mut coordinator, request, a, .PolicyDenied) == .Ended { load: request.load, failure: .PolicyDenied }
+    assert coordinator.current().is_none()
+    assert app.lyrics_failed(mut coordinator, request, b, .Unavailable) == .Ignored
+}
+
+test "all providers unavailable ends the chain as unavailable" {
+    let app = lyrics_app(4, 4)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    assert app.lyrics_failed(mut coordinator, request, a, .Unavailable) == .Fetch { request, provider: b }
+    assert app.lyrics_failed(mut coordinator, request, b, .Unavailable) == .Ended { load: request.load, failure: .Unavailable }
+    assert coordinator.current().is_none()
+}
+
+test "empty and metadata-only timelines fall through as unavailable" {
+    let app = lyrics_app(5, 5)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    // Empty source parses to zero lines.
+    assert app.receive_lyrics_text(mut coordinator, request, a, "") == .Fetch { request, provider: b }
+    // Metadata-only source also parses to zero lines.
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[offset:0]\n[la:en]") == .Ended { load: request.load, failure: .Unavailable }
+    assert app.lyrics().is_none()
+}
+
+test "oversized LRC source falls through as unavailable" {
+    let app = lyrics_app(6, 6)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    let big = std.text.repeat("[00:01]x\n", 30000)
+    assert big.len() > vehicoule.MAX_SOURCE_BYTES
+    assert app.receive_lyrics_text(mut coordinator, request, a, big) == .Fetch { request, provider: b }
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[00:02]ok") == .Applied { load: request.load }
+}
+
+test "cancellation ignores every late reply" {
+    let app = lyrics_app(7, 7)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert coordinator.cancel(request)
+    assert !coordinator.cancel(request)
+    assert !coordinator.is_current(request)
+    assert app.receive_lyrics_text(mut coordinator, request, a, "[00:01]late") == .Ignored
+    assert app.lyrics_failed(mut coordinator, request, a, .Unavailable) == .Ignored
+    assert app.lyrics_failed(mut coordinator, request, a, .Transient) == .Ignored
+    assert app.lyrics().is_none()
+}
+
+test "a new begin supersedes the previous request" {
+    let app = lyrics_app(8, 8)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request: first, provider }) = app.begin_lyrics(mut coordinator, [a]) else { fail NotFound {} }
+    let .Some(.Fetch { request: second, provider: next }) = app.begin_lyrics(mut coordinator, [b]) else { fail NotFound {} }
+    assert first != second
+    assert next == b
+    // Replies for the superseded request are ignored.
+    assert app.receive_lyrics_text(mut coordinator, first, a, "[00:01]old") == .Ignored
+    assert app.lyrics_failed(mut coordinator, first, a, .Unavailable) == .Ignored
+    // The current request still works.
+    assert app.receive_lyrics_text(mut coordinator, second, b, "[00:01]new") == .Applied { load: second.load }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(1000) else { fail NotFound {} }
+    assert line.text == "new"
+}
+
+test "a stale load cannot apply lyrics or advance the chain" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(9))
+    let entry = model.enqueue(vehicoule.Recording { id: 9 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    let a = lyrics_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = coordinator.begin(first.load, [a]) else { fail NotFound {} }
+    // Switch to a new load before the reply arrives.
+    let .Some(second) = model.play_music(entry) else { fail NotFound {} }
+    assert first.load != second.load
+    assert model.receive_lyrics_text(mut coordinator, request, a, "[00:01]stale") == .Ignored
+    assert model.lyrics().is_none()
+    assert coordinator.current().is_none()
+}
+
+test "a superseded request cannot overwrite fresh lyrics" {
+    let app = lyrics_app(10, 10)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request: old_request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    // The first provider answers; lyrics are applied.
+    assert app.receive_lyrics_text(mut coordinator, old_request, a, "[00:01]fresh") == .Applied { load: old_request.load }
+    // A new request starts for the same load.
+    let .Some(.Fetch { request: new_request, provider: next }) = app.begin_lyrics(mut coordinator, [b]) else { fail NotFound {} }
+    assert next == b
+    // A late duplicate reply from the old chain is ignored.
+    assert app.receive_lyrics_text(mut coordinator, old_request, b, "[00:02]stale") == .Ignored
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(1000) else { fail NotFound {} }
+    assert line.text == "fresh"
+    // The new request can still apply its own lyrics.
+    assert app.receive_lyrics_text(mut coordinator, new_request, b, "[00:03]newer") == .Applied { load: new_request.load }
+    let .Some(updated) = app.lyrics() else { fail NotFound {} }
+    let .Some(line2) = updated.line_at(3000) else { fail NotFound {} }
+    assert line2.text == "newer"
+}
+
+test "a reply from an unexpected provider is ignored" {
+    let app = lyrics_app(11, 11)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let c = lyrics_provider(3)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert provider == a
+    // C is not in the chain.
+    assert app.receive_lyrics_text(mut coordinator, request, c, "[00:01]wrong") == .Ignored
+    assert app.lyrics_failed(mut coordinator, request, c, .Unavailable) == .Ignored
+    assert app.lyrics_failed(mut coordinator, request, c, .Transient) == .Ignored
+    // B is in the chain but not yet awaited.
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[00:01]early") == .Ignored
+    assert app.lyrics_failed(mut coordinator, request, b, .Unavailable) == .Ignored
+    // A is the awaited provider.
+    assert app.lyrics_failed(mut coordinator, request, a, .Unavailable) == .Fetch { request, provider: b }
+    // Now B is awaited; a second reply from A is ignored.
+    assert app.receive_lyrics_text(mut coordinator, request, a, "[00:01]duplicate") == .Ignored
+    assert app.receive_lyrics_text(mut coordinator, request, b, "[00:01]right") == .Applied { load: request.load }
+}
+
+test "duplicate providers and empty lists are rejected at begin" {
+    let app = lyrics_app(12, 12)?
+    let a = lyrics_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    // Duplicate providers return None.
+    assert app.begin_lyrics(mut coordinator, [a, a]).is_none()
+    // An empty list ends immediately as unavailable.
+    let empty: [vehicoule.Provider] = []
+    let .Some(.Ended { load, failure }) = app.begin_lyrics(mut coordinator, empty) else { fail NotFound {} }
+    assert failure == .Unavailable
+    let .Some(current) = app.active() else { fail NotFound {} }
+    assert load == current.load
+}
+
+test "video playback and paused sessions cannot begin a lyrics fetch" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(13))
+    let a = lyrics_provider(1)
+    let coordinator = LyricsCoordinator.new()
+    // No active playback.
+    assert model.begin_lyrics(mut coordinator, [a]).is_none()
+    // Video playback.
+    let .Some(video) = model.play_video(vehicoule.Cut { id: 1 }) else { fail NotFound {} }
+    assert model.begin_lyrics(mut coordinator, [a]).is_none()
+    // Paused music.
+    let entry = model.enqueue(vehicoule.Recording { id: 1 })?
+    let .Some(music) = model.play_music(entry) else { fail NotFound {} }
+    assert model.pause(music.load)
+    assert model.begin_lyrics(mut coordinator, [a]).is_none()
+}
+
+test "identical lyrics from a second provider are applied without change" {
+    let app = lyrics_app(14, 14)?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    let .Some(.Fetch { request, provider }) = app.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+    assert app.receive_lyrics_text(mut coordinator, request, a, "[00:01]same") == .Applied { load: request.load }
+    // A new request for the same load; the second provider sends identical lyrics.
+    let .Some(.Fetch { request: second, provider: next }) = app.begin_lyrics(mut coordinator, [b]) else { fail NotFound {} }
+    assert next == b
+    assert app.receive_lyrics_text(mut coordinator, second, b, "[00:01]same") == .Applied { load: second.load }
+    let .Some(timeline) = app.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(1000) else { fail NotFound {} }
+    assert line.text == "same"
+}
+
+test "paused music cannot trigger another provider from empty or failed replies" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(11))
+    let entry = model.enqueue(vehicoule.Recording { id: 8 })?
+    let a = lyrics_provider(1)
+    let b = lyrics_provider(2)
+    let coordinator = LyricsCoordinator.new()
+    for empty in [true, false] {
+        let .Some(song) = model.play_music(entry) else { fail NotFound {} }
+        let .Some(.Fetch { request, provider }) = model.begin_lyrics(mut coordinator, [a, b]) else { fail NotFound {} }
+        assert model.pause(song.load)
+        if empty {
+            assert model.receive_lyrics_text(mut coordinator, request, provider, "") == .Ignored
+        } else {
+            assert model.lyrics_failed(mut coordinator, request, provider, .Unavailable) == .Ignored
+        }
+        assert coordinator.current().is_none()
+    }
+}

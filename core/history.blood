@@ -1,0 +1,91 @@
+namespace vehicoule
+
+/// Bounded recently accessed history keyed by canonical Item across all media.
+/// The host tags each access with a strictly increasing sequence starting at 1;
+/// late or duplicate sequences are rejected, including after a clear. Pure
+/// state: no I/O, no clock, independent of progress and favorites.
+pub struct History {
+    priv capacity: u64
+    priv recording: bool
+    priv last_sequence: u64
+    priv accesses: Set<Item>
+}
+
+/// Recording starts on. Clamp retention to the durable limit. Zero stores none.
+pub fn History.new(capacity: u64) -> History {
+    History { capacity: std.num.min(capacity, MAX_HISTORY_SNAPSHOT_ITEMS), recording: true, last_sequence: 0, accesses: Set.new() }
+}
+
+/// Store one access. Returns false and stores no row when the sequence is late
+/// or duplicate, when recording is off, or when the capacity is zero. Every
+/// fresh sequence advances the watermark even when no row is stored, so delayed
+/// events stay rejected after a clear or a disabled period. Re-accessing a
+/// stored item moves it to most recent; a new item at capacity evicts the least
+/// recently accessed one.
+pub fn History.record(mut h: History, item: Item, sequence: u64) -> bool {
+    if !h.advance(sequence) { return false }
+    if !h.recording || h.capacity == 0 { return false }
+    if h.accesses.contains(item) {
+        let _ = h.accesses.shift_remove(item)
+        let _ = h.accesses.insert(item)
+        return true
+    }
+    if h.accesses.len() == h.capacity {
+        let keys = h.accesses.items_view()
+        let oldest = keys[0]
+        let _ = h.accesses.shift_remove(oldest)
+    }
+    let _ = h.accesses.insert(item)
+    true
+}
+
+priv fn History.advance(mut h: History, sequence: u64) -> bool {
+    if sequence == std.u64.MAX || sequence <= h.last_sequence { return false }
+    h.last_sequence = sequence
+    true
+}
+
+/// Remove one item, keeping the relative order of the rest. Returns false when
+/// the item is absent. Retire queued observations even when there is no row.
+pub fn History.remove(mut h: History, item: Item, sequence: u64) -> bool {
+    if !h.advance(sequence) || !h.accesses.contains(item) { return false }
+    let _ = h.accesses.shift_remove(item)
+    true
+}
+
+/// Drop every row. The sequence watermark and the recording flag survive, so
+/// late or duplicate events stay rejected afterwards.
+pub fn History.clear(mut h: History, sequence: u64) -> bool {
+    if !h.advance(sequence) || h.accesses.len() == 0 { return false }
+    h.accesses.clear()
+    true
+}
+
+/// Turn recording on or off without deleting existing rows. While off, fresh
+/// sequences still advance the watermark but store nothing.
+pub fn History.set_recording(mut h: History, on: bool, sequence: u64) -> bool {
+    if !h.advance(sequence) || h.recording == on { return false }
+    h.recording = on
+    true
+}
+
+pub fn History.recording(h: History) -> bool { h.recording }
+
+pub fn History.len(h: History) -> u64 { h.accesses.len() }
+
+pub fn History.contains(h: History, item: Item) -> bool { h.accesses.contains(item) }
+
+/// Items from most to least recently accessed.
+pub fn History.items(h: History) -> Vec<Item> {
+    let keys = h.accesses.items_view()
+    let n = keys.len()
+    let items = Vec.with_capacity<Item>(n)
+    for i in 0..n { items.push(keys[n - 1 - i]) }
+    items
+}
+
+/// Resume host sequencing after a restart. MAX is reserved for exhaustion.
+pub fn History.next_sequence(h: History) -> Option<u64> {
+    if h.last_sequence >= std.u64.MAX - 1 { return .None }
+    .Some(h.last_sequence + 1)
+}

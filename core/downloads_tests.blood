@@ -1,0 +1,274 @@
+namespace vehicoule
+
+test "start begins attempt one and exposes its identity" {
+    let d = Download.new(1, 100, .Album(8))
+    assert d.phase() == .Idle
+    assert d.attempt().is_none()
+    assert d.source().is_none()
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.phase() == .Active
+    assert d.attempt() == .Some(a1)
+    assert d.bytes() == 0
+    assert d.error().is_none()
+}
+
+test "start is refused while a transfer or verification is in flight" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.start().is_none()
+    d.update(mut catalog, .Pause { attempt: a1 })?
+    assert d.start().is_none()
+    d.update(mut catalog, .Resume { attempt: a1 })?
+    let .Some(a2) = d.attempt() else { fail NotFound {} }
+    assert d.update(mut catalog, .Complete { attempt: a2 })? == .Applied
+    assert d.start().is_none()
+    assert d.update(mut catalog, .Verified { attempt: a2 })? == .Published
+    assert d.start().is_none()
+}
+
+test "progress updates bytes only for the current attempt" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Progress { attempt: a1, bytes: 50 })? == .Applied
+    assert d.bytes() == 50
+    let stale = DownloadAttempt { job: 1, serial: 99 }
+    assert d.update(mut catalog, .Progress { attempt: stale, bytes: 99 })? == .Ignored
+    assert d.bytes() == 50
+}
+
+test "pause freezes progress and resume retires the previous transfer" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Progress { attempt: a1, bytes: 30 })?
+    assert d.update(mut catalog, .Pause { attempt: a1 })? == .Applied
+    assert d.phase() == .Paused
+    assert d.attempt() == .Some(a1)
+    assert d.bytes() == 30
+    assert d.update(mut catalog, .Progress { attempt: a1, bytes: 40 })? == .Ignored
+    assert d.update(mut catalog, .Complete { attempt: a1 })? == .Ignored
+    assert d.bytes() == 30
+    assert d.update(mut catalog, .Resume { attempt: a1 })? == .Applied
+    assert d.phase() == .Active
+    let .Some(a2) = d.attempt() else { fail NotFound {} }
+    assert a2 != a1
+    assert d.update(mut catalog, .Complete { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Progress { attempt: a2, bytes: 29 })? == .Ignored
+    assert d.update(mut catalog, .Progress { attempt: a2, bytes: 60 })? == .Applied
+    assert d.bytes() == 60
+}
+
+test "pause and resume reject stale or out-of-phase attempts" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    assert d.update(mut catalog, .Pause { attempt: DownloadAttempt { job: 1, serial: 1 } })? == .Ignored
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Resume { attempt: a1 })? == .Ignored
+    d.update(mut catalog, .Pause { attempt: a1 })?
+    assert d.update(mut catalog, .Pause { attempt: a1 })? == .Ignored
+    let stale = DownloadAttempt { job: 1, serial: 2 }
+    assert d.update(mut catalog, .Resume { attempt: stale })? == .Ignored
+    assert d.phase() == .Paused
+}
+
+test "verification gates publication of the source" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    assert d.source().is_none()
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Progress { attempt: a1, bytes: 100 })?
+    assert d.source().is_none()
+    assert d.update(mut catalog, .Complete { attempt: a1 })? == .Applied
+    assert d.phase() == .Verifying
+    assert d.source().is_none()
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Published
+    assert d.phase() == .Published
+    assert d.source() == .Some(.Download(100))
+}
+
+test "failed verification leaves no usable source" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Complete { attempt: a1 })?
+    assert d.update(mut catalog, .VerificationFailed { attempt: a1 })? == .Applied
+    assert d.phase() == .Failed
+    assert d.error() == .Some(.Corrupted)
+    assert d.source().is_none()
+}
+
+test "verified and verification-failed are ignored outside verifying" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .VerificationFailed { attempt: a1 })? == .Ignored
+    assert d.phase() == .Active
+    d.update(mut catalog, .Complete { attempt: a1 })?
+    assert d.update(mut catalog, .Complete { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Published
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Ignored
+}
+
+test "cancellation is terminal for the attempt and records the error" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Progress { attempt: a1, bytes: 40 })?
+    assert d.update(mut catalog, .Cancel { attempt: a1 })? == .Applied
+    assert d.phase() == .Cancelled
+    assert d.error() == .Some(.Cancelled)
+    assert d.source().is_none()
+    assert d.update(mut catalog, .Progress { attempt: a1, bytes: 50 })? == .Ignored
+    assert d.update(mut catalog, .Cancel { attempt: a1 })? == .Ignored
+}
+
+test "cancel from idle or published is ignored" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    assert d.update(mut catalog, .Cancel { attempt: DownloadAttempt { job: 1, serial: 1 } })? == .Ignored
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Complete { attempt: a1 })?
+    d.update(mut catalog, .Verified { attempt: a1 })?
+    assert d.update(mut catalog, .Cancel { attempt: a1 })? == .Ignored
+    assert d.phase() == .Published
+}
+
+test "revoked access during transfer ends the attempt" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Revoked { attempt: a1 })? == .Applied
+    assert d.phase() == .Revoked
+    assert d.error() == .Some(.Revoked)
+    assert d.source().is_none()
+}
+
+test "revoked access invalidates a published source" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Complete { attempt: a1 })?
+    d.update(mut catalog, .Verified { attempt: a1 })?
+    assert d.source() == .Some(.Download(100))
+    assert d.update(mut catalog, .Revoked { attempt: a1 })? == .Applied
+    assert d.phase() == .Revoked
+    assert d.error() == .Some(.Revoked)
+    assert d.source().is_none()
+}
+
+test "transfer failure records the host-supplied error" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Failed { attempt: a1, error: .IdentityMismatch })? == .Applied
+    assert d.phase() == .Failed
+    assert d.error() == .Some(.IdentityMismatch)
+    assert d.source().is_none()
+    assert d.update(mut catalog, .Failed { attempt: a1, error: .Transfer })? == .Ignored
+}
+
+test "an unsupported stream refusal is distinct from a transfer failure" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Failed { attempt: a1, error: .Unsupported })? == .Applied
+    assert d.phase() == .Failed
+    assert d.error() == .Some(.Unsupported)
+    assert d.error() != .Some(.Transfer)
+    assert d.source().is_none()
+    // A dead registration restarts cleanly and clears the unsupported error.
+    let .Some(a2) = d.start() else { fail NotFound {} }
+    assert d.error().is_none()
+    assert d.update(mut catalog, .Failed { attempt: a2, error: .Transfer })? == .Applied
+    assert d.error() == .Some(.Transfer)
+}
+
+test "restart after a terminal phase begins a fresh attempt" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Cancel { attempt: a1 })?
+    let .Some(a2) = d.start() else { fail NotFound {} }
+    assert a2 != a1
+    assert d.phase() == .Active
+    assert d.attempt() == .Some(a2)
+    assert d.bytes() == 0
+    assert d.error().is_none()
+    d.update(mut catalog, .Failed { attempt: a2, error: .Transfer })?
+    let .Some(a3) = d.start() else { fail NotFound {} }
+    assert a3 != a2 && a3 != a1
+    d.update(mut catalog, .Revoked { attempt: a3 })?
+    let .Some(a4) = d.start() else { fail NotFound {} }
+    assert a4 != a3
+    assert d.phase() == .Active
+}
+
+test "stale callbacks from older attempts are ignored after restart" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Progress { attempt: a1, bytes: 70 })?
+    d.update(mut catalog, .Cancel { attempt: a1 })?
+    let .Some(a2) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Progress { attempt: a1, bytes: 90 })? == .Ignored
+    assert d.update(mut catalog, .Pause { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Complete { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Cancel { attempt: a1 })? == .Ignored
+    assert d.update(mut catalog, .Revoked { attempt: a1 })? == .Ignored
+    assert d.bytes() == 0
+    assert d.phase() == .Active
+    assert d.update(mut catalog, .Progress { attempt: a2, bytes: 10 })? == .Applied
+    assert d.bytes() == 10
+}
+
+test "a stale verified cannot publish over a newer attempt" {
+    let catalog = Catalog.new()
+    let d = Download.new(1, 100, .Album(8))
+    let .Some(a1) = d.start() else { fail NotFound {} }
+    d.update(mut catalog, .Complete { attempt: a1 })?
+    d.update(mut catalog, .Cancel { attempt: a1 })?
+    let .Some(a2) = d.start() else { fail NotFound {} }
+    assert d.update(mut catalog, .Verified { attempt: a1 })? == .Ignored
+    assert d.phase() == .Active
+    assert d.source().is_none()
+    d.update(mut catalog, .Complete { attempt: a2 })?
+    assert d.update(mut catalog, .Verified { attempt: a2 })? == .Published
+    assert d.source() == .Some(.Download(100))
+}
+
+test "two jobs keep independent attempt identities" {
+    let catalog = Catalog.new()
+    let a = Download.new(1, 100, .Album(8))
+    let b = Download.new(2, 200, .Album(8))
+    let .Some(a1) = a.start() else { fail NotFound {} }
+    let .Some(b1) = b.start() else { fail NotFound {} }
+    assert a1 != b1
+    assert a.update(mut catalog, .Progress { attempt: b1, bytes: 50 })? == .Ignored
+    assert a.bytes() == 0
+    assert b.update(mut catalog, .Progress { attempt: b1, bytes: 50 })? == .Applied
+    assert b.bytes() == 50
+    a.update(mut catalog, .Complete { attempt: a1 })?
+    a.update(mut catalog, .Verified { attempt: a1 })?
+    b.update(mut catalog, .Complete { attempt: b1 })?
+    b.update(mut catalog, .Verified { attempt: b1 })?
+    assert a.source() == .Some(.Download(100))
+    assert b.source() == .Some(.Download(200))
+}
+
+test "two jobs for one item cannot claim the same published source" {
+    let catalog = Catalog.new()
+    let a = Download.new(1, 100, .Album(8))
+    let b = Download.new(2, 100, .Album(8))
+    let .Some(first) = a.start() else { fail NotFound {} }
+    let .Some(second) = b.start() else { fail NotFound {} }
+    assert a.update(mut catalog, .Complete { attempt: first })? == .Applied
+    assert b.update(mut catalog, .Complete { attempt: second })? == .Applied
+    assert a.update(mut catalog, .Verified { attempt: first })? == .Published
+    assert (try b.update(mut catalog, .Verified { attempt: second })).is_err()
+    assert b.update(mut catalog, .Revoked { attempt: second })? == .Applied
+    assert catalog.resolve(.Album(8)) == .Some(.Download(100))
+}

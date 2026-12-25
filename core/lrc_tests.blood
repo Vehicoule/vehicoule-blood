@@ -1,0 +1,205 @@
+namespace vehicoule
+
+test "lrc parses repeated timestamps with offset and keeps inline brackets" {
+    let source = "[00:30.2]Coda\n[00:01.50][00:14]Refrain\n[ar:Artist]\n[00:04.007]Words [01:00] in lyrics\n[offset:-250]\n"
+    let lyrics = Lyrics.parse_lrc(source)?
+    let lines = lyrics.lines()
+    assert lines.len() == 4
+    assert lines[0].start_ms == 1250 && lines[0].text == "Refrain"
+    assert lines[1].start_ms == 3757 && lines[1].text == "Words [01:00] in lyrics"
+    assert lines[2].start_ms == 13750 && lines[2].text == "Refrain"
+    assert lines[3].start_ms == 29950 && lines[3].text == "Coda"
+    assert lyrics.line_at(1249).is_none()
+    let .Some(active) = lyrics.line_at(1250) else { fail NotFound {} }
+    assert active.text == "Refrain"
+}
+
+test "lrc skips malformed lines and keeps timed breaks and tie order" {
+    let empty = Lyrics.parse_lrc("No timestamp\n[00:60]Invalid")?
+    assert empty.lines().is_empty()
+    let breaks = Lyrics.parse_lrc("[00:00.2]First\n[00:01]\n[offset:-500]")?
+    let bl = breaks.lines()
+    assert bl.len() == 2
+    assert bl[0].start_ms == 0 && bl[0].text == "First"
+    assert bl[1].start_ms == 500 && bl[1].text == ""
+    let tied = Lyrics.parse_lrc("[00:05:10]Alpha\n[00:05.10]Beta")?
+    let tl = tied.lines()
+    assert tl.len() == 2
+    assert tl[0].start_ms == 5100 && tl[0].text == "Alpha"
+    assert tl[1].start_ms == 5100 && tl[1].text == "Beta"
+}
+
+test "lrc treats CRLF like LF line endings" {
+    let lf = Lyrics.parse_lrc("[00:30.2]Coda\n[00:01.50][00:14]Refrain\n[offset:-250]\n")?
+    let crlf = Lyrics.parse_lrc("[00:30.2]Coda\r\n[00:01.50][00:14]Refrain\r\n[offset:-250]\r\n")?
+    assert crlf == lf
+    let trailing = Lyrics.parse_lrc("[00:01.00]Hi\r")?
+    assert trailing.lines().len() == 1
+    assert trailing.lines()[0].text == "Hi"
+}
+
+test "lrc parses enhanced word sync into absolute word times" {
+    let lyrics = Lyrics.parse_lrc("[00:01.00]<00:01.00>Hello <00:01.50>world")?
+    let lines = lyrics.lines()
+    assert lines.len() == 1
+    assert lines[0].start_ms == 1000
+    assert lines[0].text == "Hello world"
+    assert lines[0].words.len() == 2
+    assert lines[0].words[0].start_ms == 1000 && lines[0].words[0].text == "Hello"
+    assert lines[0].words[1].start_ms == 1500 && lines[0].words[1].text == "world"
+    assert lyrics.word_at(999).is_none()
+    let .Some(w1) = lyrics.word_at(1200) else { fail NotFound {} }
+    assert w1.text == "Hello"
+    let .Some(w2) = lyrics.word_at(1500) else { fail NotFound {} }
+    assert w2.text == "world"
+    let plain = Lyrics.parse_lrc("[00:01.00]Hello world")?
+    assert plain.lines()[0].words.is_empty()
+    assert plain.lines()[0].text == "Hello world"
+    let bare = Lyrics.parse_lrc("[00:01.00]<00:01.00>")?
+    assert bare.lines()[0].text == ""
+    assert bare.lines()[0].words.is_empty()
+}
+
+test "lrc shifts word times with offset and saturates at zero" {
+    let lyrics = Lyrics.parse_lrc("[offset:-500]\n[00:01.00]<00:00.20>Hi <00:01.00>there")?
+    let line = lyrics.lines()[0]
+    assert line.start_ms == 500
+    assert line.text == "Hi there"
+    assert line.words.len() == 2
+    assert line.words[0].start_ms == 0 && line.words[0].text == "Hi"
+    assert line.words[1].start_ms == 500 && line.words[1].text == "there"
+}
+
+test "lrc keeps malformed word tags and untagged leading text literal" {
+    let lyrics = Lyrics.parse_lrc("[00:01.00]<00:99.00>Hey <00:01.50>you")?
+    let line = lyrics.lines()[0]
+    assert line.text == "<00:99.00>Hey you"
+    assert line.words.len() == 1
+    assert line.words[0].start_ms == 1500 && line.words[0].text == "you"
+    let lead = Lyrics.parse_lrc("[00:01.00]Hey <00:01.50>you")?
+    assert lead.lines()[0].text == "Hey you"
+    assert lead.lines()[0].words.len() == 1
+    assert lead.lines()[0].words[0].text == "you"
+}
+
+test "lrc reads language tags case-insensitively and keeps the first non-empty" {
+    let lyrics = Lyrics.parse_lrc("[la:]\n[LA:fr]\n[la:en]\n[00:01.00]Hi")?
+    let .Some(tag) = lyrics.language() else { fail NotFound {} }
+    assert tag == "fr"
+    assert lyrics.lines().len() == 1
+    let blank = Lyrics.parse_lrc("[la:  ]\n[00:01.00]Hi")?
+    assert blank.language().is_none()
+    let none = Lyrics.parse_lrc("[00:01.00]Hi")?
+    assert none.language().is_none()
+}
+
+test "lrc saturates overflowing offsets and ignores malformed offset tags" {
+    let high = Lyrics.parse_lrc("[offset:99999999999999999999999]\n[00:01.00]Hi")?
+    assert high.lines()[0].start_ms == 9223372036854776807
+    let low = Lyrics.parse_lrc("[offset:-99999999999999999999999]\n[00:01.00]Hi")?
+    assert low.lines()[0].start_ms == 0
+    let bad = Lyrics.parse_lrc("[offset:abc]\n[offset:100]x\n[00:01.00]Hi")?
+    assert bad.lines()[0].start_ms == 1000
+    let first = Lyrics.parse_lrc("[offset:100]\n[offset:200]\n[00:01.00]Hi")?
+    assert first.lines()[0].start_ms == 1100
+    let plus = Lyrics.parse_lrc("[offset:+100]\n[00:01.00]Hi")?
+    assert plus.lines()[0].start_ms == 1100
+}
+
+test "lrc rejects oversized sources and accepts the byte boundary" {
+    let big = std.text.repeat("x", MAX_SOURCE_BYTES + 1)
+    assert (try Lyrics.parse_lrc(big)).is_err()
+    let edge = std.text.repeat("x", MAX_SOURCE_BYTES)
+    let ok = Lyrics.parse_lrc(edge)?
+    assert ok.lines().is_empty()
+}
+
+test "lrc caps timestamps per line and total emitted lines" {
+    let many = std.text.repeat("[00:01.00]", 100)
+    many.push("x")
+    let lyrics = Lyrics.parse_lrc(many)?
+    assert lyrics.lines().len() == MAX_TIMESTAMPS_PER_LINE
+    assert lyrics.lines()[0].start_ms == 1000 && lyrics.lines()[0].text == "x"
+    let lots = std.text.repeat("[00:01.00]x\n", MAX_LINES + 100)
+    let capped = Lyrics.parse_lrc(lots)?
+    assert capped.lines().len() == MAX_LINES
+}
+
+test "lrc caps word sync per line and against the total budget" {
+    let over = "[00:01.00]${std.text.repeat("<00:01.00>a", MAX_WORDS_PER_LINE + 1)}"
+    let literal = Lyrics.parse_lrc(over)?
+    assert literal.lines()[0].words.is_empty()
+    assert literal.lines()[0].text == std.text.repeat("<00:01.00>a", MAX_WORDS_PER_LINE + 1)
+    let line = "${std.text.repeat("[00:01.00]", 32)}${std.text.repeat("<0:0.0>a", 1024)}"
+    let source = "${line}\n${line}\n${line}"
+    let lyrics = Lyrics.parse_lrc(source)?
+    let lines = lyrics.lines()
+    assert lines.len() == 96
+    assert lines[0].words.len() == 1024
+    assert lines[63].words.len() == 1024
+    assert lines[64].words.is_empty()
+    assert lines[64].text.contains("<0:0.0>")
+    assert lines[95].words.is_empty()
+}
+
+test "lrc handles extreme valid timestamps without overflow" {
+    let lyrics = Lyrics.parse_lrc("[99999:59.999]End\n[0:0.0]Start")?
+    let lines = lyrics.lines()
+    assert lines.len() == 2
+    assert lines[0].start_ms == 0 && lines[0].text == "Start"
+    assert lines[1].start_ms == 5999999999 && lines[1].text == "End"
+}
+
+test "lrc skips malformed timestamp grammar" {
+    let source = "[]\n[:]\n[00:]\n[00:60]x\n[123456:00]x\n[00:01.1234]x\n[00:01]x\n[1:2:3:4]x\n[00:01)x\n[00:01\n[00:01]ok"
+    let lyrics = Lyrics.parse_lrc(source)?
+    let lines = lyrics.lines()
+    assert lines.len() == 2
+    assert lines[0].start_ms == 1000 && lines[0].text == "x"
+    assert lines[1].start_ms == 1000 && lines[1].text == "ok"
+}
+
+test "lrc reads dot and colon fractions right-padded to milliseconds" {
+    let lyrics = Lyrics.parse_lrc("[00:01.5]a\n[00:01.50]b\n[00:01.500]c\n[00:01:007]d\n[00:01.07]e")?
+    let lines = lyrics.lines()
+    assert lines.len() == 5
+    assert lines[0].start_ms == 1007 && lines[0].text == "d"
+    assert lines[1].start_ms == 1070 && lines[1].text == "e"
+    assert lines[2].start_ms == 1500 && lines[2].text == "a"
+    assert lines[3].start_ms == 1500 && lines[3].text == "b"
+    assert lines[4].start_ms == 1500 && lines[4].text == "c"
+}
+
+test "lrc keeps unicode text intact across tag stripping" {
+    let lyrics = Lyrics.parse_lrc("[00:01.00]<00:01.00>Héllo <00:01.50>wörld ✓")?
+    let line = lyrics.lines()[0]
+    assert line.text == "Héllo wörld ✓"
+    assert line.words.len() == 2
+    assert line.words[0].text == "Héllo"
+    assert line.words[1].text == "wörld ✓"
+}
+
+test "lrc parses empty and blank sources to empty timelines" {
+    let empty = Lyrics.parse_lrc("")?
+    assert empty.lines().is_empty()
+    assert empty.language().is_none()
+    let blank = Lyrics.parse_lrc("  \n\t\n\r\n")?
+    assert blank.lines().is_empty()
+}
+
+test "lrc replicates word sync across repeated timestamps" {
+    let lyrics = Lyrics.parse_lrc("[00:01.00][00:02.00]<00:01.50>Hi")?
+    let lines = lyrics.lines()
+    assert lines.len() == 2
+    assert lines[0].start_ms == 1000 && lines[1].start_ms == 2000
+    assert lines[0].text == "Hi" && lines[1].text == "Hi"
+    assert lines[0].words.len() == 1 && lines[1].words.len() == 1
+    assert lines[0].words[0].start_ms == 1500 && lines[0].words[0].text == "Hi"
+    assert lines[1].words[0].start_ms == 1500
+}
+
+test "repeated timestamps respect the remaining line budget" {
+    let prefix = std.text.repeat("[00:01]x\n", MAX_LINES - 1)
+    let result = Lyrics.parse_lrc("${prefix}[00:02][00:03]end")?
+    assert result.lines().len() == MAX_LINES
+}

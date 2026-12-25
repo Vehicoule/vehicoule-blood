@@ -1,0 +1,56 @@
+namespace app
+
+/// The host supplies a history with its chosen capacity and a shared event
+/// sequence. Record actual consumption, never merely opening a search result.
+pub fn Application.record_playback(app: Application, mut history: vehicoule.History, load: vehicoule.Load, sequence: u64) -> bool {
+    let .Some(active) = app.active() else { return false }
+    if active.load != load { return false }
+    let .Some(item) = app.playing_item() else { return false }
+    history.record(item, sequence)
+}
+
+pub fn Application.record_reading(app: Application, mut history: vehicoule.History, edition: vehicoule.Edition, sequence: u64) -> bool {
+    history.record(.Book(edition), sequence)
+}
+
+/// Only explicit edits cross devices. Missing rows may reflect local eviction.
+/// Never export a local sequence, recording preference or device capacity.
+@derive(Copy, Eq)
+pub enum HistoryEdit {
+    Access { item: vehicoule.Item }
+    Remove { item: vehicoule.Item }
+    Clear
+}
+
+@derive(Copy, Eq)
+pub enum HistoryResult {
+    Stale
+    Conflict
+    Suppressed
+    Applied
+    Unchanged
+}
+
+/// Use the receiving device's sequence for every command, including privacy
+/// changes. Persist the watermark even when no visible row changed.
+pub fn history_recording(mut history: vehicoule.History, enabled: bool, sequence: u64) -> HistoryResult {
+    let .Some(next) = history.next_sequence() else { return .Stale }
+    if sequence < next || sequence == std.u64.MAX { return .Stale }
+    if history.set_recording(enabled, sequence) { .Applied } else { .Unchanged }
+}
+
+/// The host retains the receiving replica's next sequence at the last
+/// common base. Never automatically replay a conflicting batch on a new base.
+/// A clear racing another edit requires reconciliation on the other device.
+pub fn sync_history(mut history: vehicoule.History, base_next: u64, sequence: u64, edit: HistoryEdit) -> HistoryResult {
+    let .Some(next) = history.next_sequence() else { return .Stale }
+    if sequence < next || sequence == std.u64.MAX { return .Stale }
+    if edit is .Access && !history.recording() { return .Suppressed }
+    if next != base_next { return .Conflict }
+    let changed = match edit {
+        .Access(item) => history.record(item, sequence)
+        .Remove(item) => history.remove(item, sequence)
+        .Clear => history.clear(sequence)
+    }
+    if changed { .Applied } else { .Unchanged }
+}

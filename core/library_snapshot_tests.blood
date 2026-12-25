@@ -1,0 +1,253 @@
+namespace vehicoule
+
+test "snapshot round-trip preserves saved, favorites, playlists, order and serials" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let b = Recording { id: 2 }
+    let p1 = Playlist { id: 10 }
+    let p2 = Playlist { id: 20 }
+    lib.save(.Track(a))
+    lib.save(.Album(5))
+    lib.save(.Video(Cut { id: 7 }))
+    lib.save(.Book(Edition { id: 9 }))
+    lib.set_favorite(.Track(b), true)
+    lib.set_favorite(.Album(5), true)
+    lib.set_favorite(.Book(Edition { id: 9 }), true)
+    lib.create_playlist(p1, "Road Trip")
+    lib.create_playlist(p2, "Focus")
+    lib.append(p1, a)
+    lib.append(p1, b)
+    lib.append(p1, a)
+    lib.append(p2, b)
+    let data = lib.encode()
+    let restored = Library.decode(data)?
+    assert restored.encode() == data
+    assert restored.items().len() == 4
+    assert restored.is_favorite(.Track(b))
+    assert restored.is_favorite(.Album(5))
+    assert restored.is_favorite(.Book(Edition { id: 9 }))
+    assert !restored.is_favorite(.Track(a))
+    assert restored.playlist_name(p1) == .Some("Road Trip")
+    assert restored.playlist_name(p2) == .Some("Focus")
+    let .Some(rows1) = restored.tracks(p1) else { fail NotFound {} }
+    assert rows1.len() == 3
+    assert rows1[0].track == a && rows1[1].track == b && rows1[2].track == a
+    let .Some(rows2) = restored.tracks(p2) else { fail NotFound {} }
+    assert rows2.len() == 1 && rows2[0].track == b
+}
+
+test "snapshot preserves original entry serials and duplicate rows" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let p = Playlist { id: 1 }
+    lib.create_playlist(p, "Mix")
+    lib.append(p, a)
+    lib.append(p, a)
+    lib.append(p, a)
+    let .Some(before) = lib.tracks(p) else { fail NotFound {} }
+    let e0 = before[0].entry
+    let e1 = before[1].entry
+    let e2 = before[2].entry
+    assert e0 != e1 && e1 != e2 && e0 != e2
+    let restored = Library.decode(lib.encode())?
+    let .Some(after) = restored.tracks(p) else { fail NotFound {} }
+    assert after.len() == 3
+    assert after[0].entry == e0 && after[1].entry == e1 && after[2].entry == e2
+    assert after[0].track == a && after[1].track == a && after[2].track == a
+}
+
+test "snapshot preserves the serial high water mark after deletion" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let p = Playlist { id: 1 }
+    lib.create_playlist(p, "Mix")
+    lib.append(p, a)
+    lib.append(p, a)
+    lib.append(p, a)
+    let first = PlaylistEntry { serial: 0 }
+    let middle = PlaylistEntry { serial: 0 }
+    let last = PlaylistEntry { serial: 0 }
+    if lib.tracks(p) is .Some(rows) {
+        first = rows[0].entry
+        middle = rows[1].entry
+        last = rows[2].entry
+    }
+    assert lib.remove_entry(p, middle)
+    let data = lib.encode()
+    let restored = Library.decode(data)?
+    assert restored.encode() == data
+    let remaining_first = PlaylistEntry { serial: 0 }
+    let remaining_last = PlaylistEntry { serial: 0 }
+    if restored.tracks(p) is .Some(remaining) {
+        assert remaining.len() == 2
+        remaining_first = remaining[0].entry
+        remaining_last = remaining[1].entry
+    }
+    assert remaining_first == first
+    assert remaining_last == last
+    restored.append(p, a)
+    if restored.tracks(p) is .Some(grown) {
+        assert grown.len() == 3
+        assert grown[2].entry != first
+        assert grown[2].entry != last
+        assert grown[2].entry != middle
+    }
+}
+
+test "snapshot keeps favorites independent from saves" {
+    let lib = Library.new()
+    let saved_only = Recording { id: 1 }
+    let fav_only = Recording { id: 2 }
+    let both = Recording { id: 3 }
+    lib.save(.Track(saved_only))
+    lib.set_favorite(.Track(fav_only), true)
+    lib.save(.Track(both))
+    lib.set_favorite(.Track(both), true)
+    let restored = Library.decode(lib.encode())?
+    assert restored.items().len() == 2
+    assert restored.is_favorite(.Track(saved_only)) == false
+    assert restored.is_favorite(.Track(fav_only))
+    assert restored.is_favorite(.Track(both))
+}
+
+test "snapshot round-trips an empty library" {
+    let lib = Library.new()
+    let data = lib.encode()
+    let restored = Library.decode(data)?
+    assert restored.encode() == data
+    assert restored.items().len() == 0
+    assert restored.playlists().len() == 0
+}
+
+test "snapshot decoder rejects malformed json and unsupported versions" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let p = Playlist { id: 1 }
+    lib.create_playlist(p, "Mix")
+    lib.append(p, a)
+    let data = lib.encode()
+    for bad in [
+        "{}",
+        "not json at all",
+        data.replace("\"version\":2", "\"version\":3"),
+        data.replace("\"version\":2", "\"version\":0")
+    ] {
+        assert (try Library.decode(bad)).is_err()
+    }
+}
+
+test "snapshot decoder rejects duplicate playlist ids and entry serials" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let p = Playlist { id: 1 }
+    lib.create_playlist(p, "Mix")
+    lib.append(p, a)
+    lib.append(p, a)
+    let data = lib.encode()
+    let dup_playlist = data.replace(
+        "\"playlists\":[{\"id\":1",
+        "\"playlists\":[{\"id\":1,\"name\":\"Mix\",\"rows\":[{\"serial\":1,\"recording\":1}]},{\"id\":1"
+    )
+    assert (try Library.decode(dup_playlist)).is_err()
+    let dup_serial = data.replace(
+        "{\"serial\":2,\"recording\":1}",
+        "{\"serial\":1,\"recording\":1}"
+    )
+    assert (try Library.decode(dup_serial)).is_err()
+}
+
+test "snapshot decoder rejects out-of-range and zero entry serials" {
+    let lib = Library.new()
+    let a = Recording { id: 1 }
+    let p = Playlist { id: 1 }
+    lib.create_playlist(p, "Mix")
+    lib.append(p, a)
+    let data = lib.encode()
+    let too_high = data.replace("\"serial\":1,\"recording\":1", "\"serial\":99,\"recording\":1")
+    assert (try Library.decode(too_high)).is_err()
+    let zero = data.replace("\"serial\":1,\"recording\":1", "\"serial\":0,\"recording\":1")
+    assert (try Library.decode(zero)).is_err()
+}
+
+test "snapshot decoder rejects duplicate saved items and unknown kinds" {
+    let lib = Library.new()
+    lib.save(.Track(Recording { id: 1 }))
+    let data = lib.encode()
+    let dup_saved = data.replace(
+        "\"saved\":[{\"kind\":\"track\",\"id\":1}]",
+        "\"saved\":[{\"kind\":\"track\",\"id\":1},{\"kind\":\"track\",\"id\":1}]"
+    )
+    assert (try Library.decode(dup_saved)).is_err()
+    let unknown_kind = data.replace("\"kind\":\"track\"", "\"kind\":\"podcast\"")
+    assert (try Library.decode(unknown_kind)).is_err()
+}
+
+test "snapshot decoder accepts unnamed playlists" {
+    let data = "{\"version\":1,\"serial\":0,\"saved\":[],\"favorites\":[],\"playlists\":[{\"id\":5,\"name\":null,\"rows\":[]}]}"
+    let lib = Library.decode(data)?
+    assert lib.playlists().len() == 1
+    assert lib.playlists()[0] == Playlist { id: 5 }
+    assert lib.playlist_name(Playlist { id: 5 }).is_none()
+    let .Some(rows) = lib.tracks(Playlist { id: 5 }) else { fail NotFound {} }
+    assert rows.len() == 0
+}
+
+test "library rejects exhausted entry serials and invalid playlist names" {
+    let lib = Library.new()
+    assert lib.create_playlist(Playlist { id: 8 }, "Road")
+    let data = lib.encode()
+    for bad in [
+        data.replace("\"serial\":0", "\"serial\":18446744073709551615"),
+        data.replace("\"Road\"", "\"\""),
+        data.replace("\"Road\"", "\"   \""),
+        data.replace("\"Road\"", "\" Road \""),
+        data.replace("\"version\":2", "\"version\":2,\"extra\":true"),
+        data.replace("\"name\":", "\"extra\":42,\"name\":")
+    ] {
+        assert bad != data
+        assert (try Library.decode(bad)).is_err()
+    }
+}
+
+test "entry exhaustion rejects the whole batch and keeps the final valid serial readable" {
+    let source = Library.new()
+    let p = Playlist { id: 1 }
+    assert source.create_playlist(p, "Mix")
+    let data = source.encode().replace("\"serial\":0", "\"serial\":18446744073709551613")
+    let lib = Library.decode(data)?
+    let track = Recording { id: 5 }
+    assert !lib.append_many(p, [track, track])
+    assert lib.encode() == data
+    assert lib.append(p, track)
+    assert !lib.append(p, track)
+    let restored = Library.decode(lib.encode())?
+    let .Some(rows) = restored.tracks(p) else { fail NotFound {} }
+    assert rows.len() == 1
+}
+
+test "v1 upgrades without losing library data and v2 requires valid bookmarks" {
+    let legacy = "{\"version\":1,\"serial\":4,\"saved\":[{\"kind\":\"book\",\"id\":12}],\"favorites\":[],\"playlists\":[]}"
+    let library = Library.decode(legacy)?
+    assert library.bookmarks.len() == 0
+    assert (try Library.decode(legacy.replace("\"version\":1", "\"version\":2"))).is_err()
+    let edition = Edition { id: 12 }
+    let place: BookmarkLocation = .Passage { edition, passage: Passage { section: 3, offset: 75 } }
+    assert library.bookmarks.add(BookmarkId { id: 41 }, "Opening", place)
+    assert library.bookmarks.add(BookmarkId { id: 42 }, "Return", place)
+    let data = library.encode()
+    let restored = Library.decode(data)?
+    assert restored.items()[0] == .Book(edition)
+    assert restored.bookmarks.len() == 2
+    assert restored.encode() == data
+    for bad in [
+        data.replace("\"version\":2", "\"version\":1"),
+        data.replace("\"id\":42", "\"id\":41"),
+        data.replace("\"passage\"", "\"unknown\""),
+        data.replace("\"Return\"", "\" Return\""),
+        data.replace("\"Opening\"", "\"\""),
+        data.replace("\"anchor\":3", "\"anchor\":3,\"extra\":1")
+    ] {
+        assert bad != data
+        assert (try Library.decode(bad)).is_err()
+    }
+}

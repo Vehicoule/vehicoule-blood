@@ -1,0 +1,13 @@
+namespace vehicoule
+
+/// Append every track or none when the serial range is exhausted.
+/// Return the first appended occurrence, or None without changing the queue.
+pub fn Sessions.enqueue_many(mut s: Sessions, tracks: [Recording]) -> Option<Entry> fails { QueueExhausted } {
+    if tracks.is_empty() { return .None }
+    if tracks.len() >= std.u64.MAX - s.state.queue.serial { fail QueueExhausted {} }
+    let first = s.enqueue(tracks[0])?
+    for i in 1..tracks.len() {
+        let _ = s.enqueue(tracks[i])?
+    }
+    .Some(first)
+}

@@ -1,0 +1,61 @@
+namespace vehicoule
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_rows(lib: Library, catalog: Catalog, playlist: Playlist) -> u64 {
+    let .Some(tracks) = lib.tracks(playlist) else { return 0 }
+    let count = 0u64
+    for row in tracks {
+        let item: Item = .Track(row.track)
+        if catalog.resolve(item).is_some() && lib.is_favorite(item) { count += 1 }
+    }
+    count
+}
+
+priv fn populate(mut library: Library, mut catalog: Catalog, playlist: Playlist, size: u64) fails { SourceConflict } {
+    let provider = Provider { id: 1 }
+    catalog.set_enabled(provider, true)
+    for id in 0..size {
+        let track = Recording { id }
+        let item: Item = .Track(track)
+        library.append(playlist, track)
+        library.set_favorite(item, id % 2 == 0)
+        catalog.link(item, .Stream { provider, entry: id })?
+    }
+}
+
+test "reading a populated playlist borrows rows and sources without allocations" {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    populate(mut library, mut catalog, playlist, 1_000)?
+    assert read_rows(library, catalog, playlist) == 500
+}
+
+pub fn bench_playlist_10k(mut b: std.perf.Bencher) -> u64 {
+    let catalog = Catalog.new()
+    let library = Library.new()
+    let playlist = Playlist { id: 1 }
+    let setup = try populate(mut library, mut catalog, playlist, 10_000)
+    assert setup.is_ok()
+    let total = 0u64
+    while b.step() {
+        let count = read_rows(library, catalog, playlist)
+        assert count == 5_000
+        total += count
+    }
+    total
+}
+
+pub fn bench_playback_position(mut b: std.perf.Bencher) -> u64 {
+    let s = Sessions.new(1)
+    let .Some(video) = s.play_video(Cut { id: 4 }) else { return 0 }
+    s.position(video.load, 0)
+    let ms = 0u64
+    while b.step() {
+        ms += 1
+        s.position(video.load, ms)
+        let .Some(current) = s.active() else { return 0 }
+        ms = current.position_ms
+    }
+    ms
+}

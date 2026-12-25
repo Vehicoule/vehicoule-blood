@@ -1,0 +1,6 @@
+Package {
+    name: "compat"
+    entry: "compat.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "vehicoule" }, Dep { name: "app" }]
+}

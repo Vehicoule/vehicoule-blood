@@ -1,0 +1,52 @@
+namespace rendercheck
+
+
+priv fn sea_pixels(late: bool, bgra: bool) -> Vec<u8> {
+    sea_at(if late { 8 } else { 0 }, bgra)
+}
+
+// Nine synthetic samples, from left to right.
+priv fn sea_at(index: u32, bgra: bool) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(320 * 180 * 4)
+    for y in 0..180 {
+        for x in 0..320 {
+            let dx = x.to_i32() - (96 + index.to_i32() * 16)
+            let dy = y.to_i32() - 69
+            let band = (x / 10 + y * 31 + (x * y) / 137) % 17
+            let r = 65 + y * 17 / 10
+            let g = 89 + y
+            let b = 128 + y / 3
+            if y >= 106 {
+                let shimmer = (180 - y) / 3 + band
+                r = 9 + shimmer / 2
+                g = 26 + shimmer
+                b = 43 + shimmer
+                if dx * dx < (band * 32).to_i32() && band > 9 && y < 143 {
+                    r = 213
+                    g = 151
+                    b = 103
+                }
+            } else if dx * dx + dy * dy <= 23 * 23 {
+                r = 255
+                g = 232
+                b = 172
+            }
+            if y >= 95 + x / 5 + (x / 17) % 3 && x < 128 {
+                r = 18
+                g = 32
+                b = 41
+            }
+            if x >= 42 && x <= 47 && y >= 73 && y < 109 {
+                r = 25
+                g = 39
+                b = 52
+                if y >= 75 && y < 78 { r = 255; g = 226; b = 131 }
+            }
+            bytes.push((if bgra { b } else { r }).to_u8())
+            bytes.push(g.to_u8())
+            bytes.push((if bgra { r } else { b }).to_u8())
+            bytes.push(255u8)
+        }
+    }
+    bytes
+}

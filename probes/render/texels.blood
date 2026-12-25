@@ -1,0 +1,30 @@
+namespace rendercheck
+
+// The optional Vulkan pass calls this during setup, outside frame dispatch.
+// A short buffer is a size query and must remain untouched.
+@export("vehicoule_texels")
+pub fn texels(id: u32, mut dst: [u8]) -> u64 {
+    if id == 0 || id > 10 { return 0 }
+    let need = if id == 1 { 144u64 * 144 * 4 } else { 320u64 * 180 * 4 }
+    if dst.len < need { return need }
+    let bytes = if id == 1 { cover_rgba() } else { sea_at(id - 2, false) }
+    for i in 0..need { dst[i] = bytes[i] }
+    need
+}
+
+test "Vulkan size queries never write and full uploads return RGBA" {
+    let short = [13u8]
+    assert texels(0, mut short) == 0
+    assert texels(1, mut short) == 144 * 144 * 4
+    assert texels(2, mut short) == 320 * 180 * 4
+    assert short[0] == 13
+    let dst = sea_pixels(false, true)
+    assert texels(1, mut dst.view_of_mut()) == 144 * 144 * 4
+    assert dst[0] == 248 && dst[1] == 236 && dst[2] == 214 && dst[3] == 255
+    assert texels(11, mut short) == 0
+    for index in 0..9 {
+        assert texels(index.to_u32() + 2, mut dst.view_of_mut()) == 320 * 180 * 4
+        let i = (69u64 * 320 + (96 + index * 16)) * 4
+        assert dst[i] == 255 && dst[i + 1] == 232 && dst[i + 2] == 172 && dst[i + 3] == 255
+    }
+}

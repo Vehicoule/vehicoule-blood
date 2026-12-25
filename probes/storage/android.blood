@@ -1,0 +1,197 @@
+namespace storageprobe
+
+// Android JNI entry point for the dense v5 storage benchmark and cross-process
+// restart verification. Steps:
+//   1 = save dense v5 (10,000 mixed items, 2,500 recording details, 10,000 media bindings)
+//   2 = reopen and verify every item, catalogue and bidirectional provider binding
+//   3 = load, clear one favorite and rewrite the full checkpoint transactionally
+//   4 = reopen after edit, verify restored search binding and grant enforcement
+//   5 = verify single-row twelve-column database schema v5
+@export("vc_storage_dense_step")
+pub fn android_dense_step(input: [u8], step: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { run_android_step(path, step) }
+}
+
+priv fn run_android_step(path: str, step: u64) -> i64 needs { std.sys.Fs } {
+    let result = try {
+        match step {
+            1 => save_large(path, true)?
+            2 => restore_large(path, true)?
+            3 => mutate_large(path)?
+            4 => verify_mutation(path, true)?
+            5 => check_schema_v5(path)?
+            _ => fail bsqlite.Error.Corrupt
+        }
+    }
+    match result {
+        .Ok(_) => 0
+        .Err(_) => -2
+    }
+}
+
+priv fn check_schema_v5(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT * FROM vehicoule_state")?
+    let .Some(version) = rows.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+    if rows.rows.len() != 1 || rows.columns.len() != 12 || version.as_i64() != .Some(5) {
+        fail bsqlite.Error.Mismatch
+    }
+    if rows.columns[11].name != "provider_refs" { fail bsqlite.Error.Mismatch }
+}
+
+// Android JNI entry point for the SQLite v1 -> v5 and v4 -> v5 migration and
+// corruption refusal suite. Returns 0 on a full pass, 1 on invalid input or an
+// unusable directory, or the failing phase: 2 = v1 upgrade, 3 = v4 upgrade,
+// 4 = zero-byte file, 5 = garbage header, 6 = foreign schema,
+// 7 = duplicate provider refs.
+@export("vc_storage_android_migration_check")
+pub fn android_migration_check(input: [u8]) -> i64 {
+    let dir = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return 1 }
+    if !dir.starts_with("/") || dir.contains("\0") { return 1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } { run_migration_suite(dir) }
+}
+
+priv fn run_migration_suite(dir: str) -> i64 needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { return 1 }
+    let v1 = try migration_v1_upgrade(std.path.join(dir, "v1.db"))
+    if v1 is .Err(_) { return 2 }
+    let v4 = try migration_v4_upgrade(std.path.join(dir, "v4.db"))
+    if v4 is .Err(_) { return 3 }
+    let zero = try refusal_zero_byte(std.path.join(dir, "zero.db"))
+    if zero is .Err(_) { return 4 }
+    let garbage = try refusal_garbage(std.path.join(dir, "garbage.db"))
+    if garbage is .Err(_) { return 5 }
+    let foreign = try refusal_foreign(std.path.join(dir, "foreign.db"))
+    if foreign is .Err(_) { return 6 }
+    let dup = try refusal_duplicate_refs(std.path.join(dir, "dup_refs.db"))
+    if dup is .Err(_) { return 7 }
+    0
+}
+
+/// Build a real four-column v1 checkpoint whose library is a legacy version 1
+/// snapshot with one saved and favorited book, load it in session 2, add a
+/// named bookmark and save: the row must upgrade to the twelve-column schema
+/// v5 with the item, favorite, bookmark and empty grants intact.
+priv fn migration_v1_upgrade(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let legacy = "{\"version\":1,\"serial\":0,\"saved\":[{\"kind\":\"book\",\"id\":9}],\"favorites\":[{\"kind\":\"book\",\"id\":9}],\"playlists\":[]}"
+    let sessions = vehicoule.Sessions.new(1).encode()
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE vehicoule_state (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT)")?
+        let changed = db.exec_params("INSERT INTO vehicoule_state (id, version, library, sessions) VALUES(1,1,?,?)", [bsqlite.OwnedVal.text(legacy), bsqlite.OwnedVal.text(sessions)])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+    }
+    let old = storage.load(path, 2)?
+    let edition = vehicoule.Edition { id: 9 }
+    let item: vehicoule.Item = .Book(edition)
+    if old.library.items().len() != 1 || old.library.items()[0] != item { fail bsqlite.Error.Corrupt }
+    if !old.library.is_favorite(item) { fail bsqlite.Error.Corrupt }
+    check_no_new_grants(old.resources)?
+    let place: vehicoule.BookmarkLocation = .Passage { edition, passage: vehicoule.Passage { section: 2, offset: 64 } }
+    if !old.library.bookmarks.add(vehicoule.BookmarkId { id: 5 }, "Reprise", place) { fail bsqlite.Error.Corrupt }
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
+    let state = storage.load(path, 3)?
+    check_schema_v5(path)?
+    if state.library.items().len() != 1 || state.library.items()[0] != item { fail bsqlite.Error.Corrupt }
+    if !state.library.is_favorite(item) { fail bsqlite.Error.Corrupt }
+    let .Some(mark) = state.library.bookmarks.get(vehicoule.BookmarkId { id: 5 }) else { fail bsqlite.Error.Corrupt }
+    if mark.name != "Reprise" || mark.location != place { fail bsqlite.Error.Corrupt }
+    check_no_new_grants(state.resources)?
+}
+
+/// Save a v5 checkpoint with stream links, DeviceSettings and ProviderRefs,
+/// rewrite it as an eleven-column v4 database, then load it in session 4,
+/// rebind the provider refs and save back to v5: stream links and settings
+/// survive without invented grants and the refs round-trip in session 5.
+priv fn migration_v4_upgrade(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let expected = resource_fixture()?
+    let want_streams = expected.streams.encode_streams()
+    let want_settings = expected.settings.encode()
+    let want_refs = refs_encode(expected.provider_refs)?
+    let library = vehicoule.Library.new()
+    let song = vehicoule.Recording { id: 8 }
+    let _ = library.save(.Track(song))
+    storage.save(path, library, vehicoule.Sessions.new(1), vehicoule.Metadata.new(), vehicoule.History.new(0), expected)?
+    install_v4(path)?
+    let old = storage.load(path, 4)?
+    require_empty_refs(old.resources.provider_refs)?
+    if old.resources.streams.encode_streams() != want_streams { fail bsqlite.Error.Corrupt }
+    if old.resources.settings.encode() != want_settings { fail bsqlite.Error.Corrupt }
+    let provider = vehicoule.Provider { id: 2 }
+    if old.resources.settings.r#region() != "FR" { fail bsqlite.Error.Corrupt }
+    if !old.resources.settings.is_disabled(provider) { fail bsqlite.Error.Corrupt }
+    let item: vehicoule.Item = .Track(song)
+    if old.resources.streams.resolve(item).is_some() { fail bsqlite.Error.Corrupt }
+    bind_fixture_refs(mut old.resources.provider_refs)?
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
+    let state = storage.load(path, 5)?
+    check_schema_v5(path)?
+    if state.library.items().len() != 1 || state.library.items()[0] != item { fail bsqlite.Error.Corrupt }
+    if state.resources.streams.encode_streams() != want_streams { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.encode() != want_settings { fail bsqlite.Error.Corrupt }
+    if state.resources.settings.r#region() != "FR" || !state.resources.settings.is_disabled(provider) { fail bsqlite.Error.Corrupt }
+    if refs_encode(state.resources.provider_refs)? != want_refs { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.provider_for("org.vehicoule.ytm") != .Some(provider) { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.plugin_for(provider) != .Some("org.vehicoule.ytm") { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.entry_for("org.vehicoule.ytm", "dQw4w9WgXcQ") != .Some(3) { fail bsqlite.Error.Corrupt }
+    if state.resources.provider_refs.media_for("org.vehicoule.ytm", 3) != .Some("dQw4w9WgXcQ") { fail bsqlite.Error.Corrupt }
+}
+
+/// A zero-byte file is not a checkpoint: load and save both refuse with
+/// Corrupt and the file stays empty.
+priv fn refusal_zero_byte(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty: Vec<u8> = []
+    std.sys.Fs.write(path, empty) catch { _ => fail bsqlite.Error.Io }
+    check_refusal(path, "zero_bytes")?
+    let bytes = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+    if !bytes.is_empty() { fail bsqlite.Error.Corrupt }
+}
+
+/// A garbage header refuses load and save with Corrupt, exact bytes unchanged.
+priv fn refusal_garbage(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let junk = std.bytes.of_str("not a sqlite db")
+    std.sys.Fs.write(path, junk) catch { _ => fail bsqlite.Error.Io }
+    check_refusal(path, "garbage")?
+    let bytes = std.sys.Fs.read(path) catch { _ => fail bsqlite.Error.Io }
+    if bytes != junk { fail bsqlite.Error.Corrupt }
+}
+
+/// A valid SQLite database without the vehicoule_state table is foreign:
+/// load and save both refuse with Corrupt, exact bytes unchanged.
+priv fn refusal_foreign(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE unrelated(x INTEGER)")?
+    }
+    check_refusal(path, "foreign")?
+}
+
+/// A duplicate provider_refs binding injected directly into the checkpoint
+/// refuses load and save with Corrupt without overwriting the damaged file.
+priv fn refusal_duplicate_refs(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = initial_state()?
+    storage.save(path, clean.library, clean.sessions, clean.metadata, clean.history, clean.resources)?
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let dup = "{\"version\":1,\"providers\":[{\"plugin\":\"org.vehicoule.ytm\",\"provider\":2},{\"plugin\":\"org.vehicoule.ytm\",\"provider\":3}],\"media\":[]}"
+        let changed = db.exec_params("UPDATE vehicoule_state SET provider_refs = ?", [bsqlite.OwnedVal.text(dup)])?
+        if changed != 1 { fail bsqlite.Error.Corrupt }
+    }
+    check_refusal(path, "refs_conflict")?
+}
+
+test "android migration check upgrades v1 and v4 checkpoints and refuses corrupt files in a temp dir" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-migration-")?
+        defer { let _ = try dir.close() }
+        let bytes = std.bytes.of_str(dir.path())
+        assert android_migration_check(bytes.view_of()) == 0
+    }
+}

@@ -1,0 +1,121 @@
+namespace app
+
+priv fn plan_caps(search: bool, track: bool, album: bool, video: bool, book: bool) -> SearchCapabilities {
+    SearchCapabilities { search, track, album, video, book }
+}
+
+priv fn plan_candidate(id: u64, enabled: bool, capabilities: SearchCapabilities, priority: u64) -> SearchProvider {
+    SearchProvider { provider: vehicoule.Provider { id }, enabled, capabilities, priority }
+}
+
+priv fn plan_track(id: u64) -> vehicoule.Item {
+    .Track(vehicoule.Recording { id })
+}
+
+test "plan filters explicit capabilities and keeps priority ties stable" {
+    let first = plan_candidate(1, true, plan_caps(true, true, false, false, false), 10)
+    let second = plan_candidate(2, true, plan_caps(true, true, false, false, false), 5)
+    let third = plan_candidate(3, true, plan_caps(true, true, false, false, false), 10)
+    let disabled = plan_candidate(4, false, plan_caps(true, true, false, false, false), 0)
+    let no_search = plan_candidate(5, true, plan_caps(false, true, false, false, false), 0)
+    let wrong_media = plan_candidate(6, true, plan_caps(true, false, true, false, false), 0)
+    let plan = plan_search([first, second, third, disabled, no_search, wrong_media], .Track)
+    assert plan.providers.len() == 3
+    assert plan.providers[0].id == 2
+    assert plan.providers[1].id == 1
+    assert plan.providers[2].id == 3
+    assert plan.skipped.len() == 3
+    assert plan.skipped[0].provider.id == 4 && plan.skipped[0].reason == .Disabled
+    assert plan.skipped[1].provider.id == 5 && plan.skipped[1].reason == .Unsupported
+    assert plan.skipped[2].provider.id == 6 && plan.skipped[2].reason == .Unsupported
+}
+
+test "media filters require search and the requested medium" {
+    let all = plan_candidate(1, true, plan_caps(true, true, true, true, true), 0)
+    let track_only = plan_candidate(2, true, plan_caps(true, true, false, false, false), 0)
+    let search_only = plan_candidate(3, true, plan_caps(true, false, false, false, false), 0)
+    let no_search = plan_candidate(4, true, plan_caps(false, true, true, true, true), 0)
+
+    let any = plan_search([search_only, track_only, all, no_search], .Any)
+    assert any.providers.len() == 2
+    assert any.providers[0].id == 2 && any.providers[1].id == 1
+    assert any.skipped.len() == 2
+    assert any.skipped[0].reason == .Unsupported && any.skipped[1].reason == .Unsupported
+
+    assert plan_search([all, track_only], .Track).providers.len() == 2
+    let albums = plan_search([all, track_only], .Album)
+    assert albums.providers.len() == 1 && albums.providers[0].id == 1
+    assert plan_search([track_only], .Video).providers.is_empty()
+    assert plan_search([all], .Video).providers.len() == 1
+    assert plan_search([track_only], .Book).providers.is_empty()
+    assert plan_search([all], .Book).providers.len() == 1
+}
+
+test "planned partial replies omit skipped providers instead of failing them" {
+    let coordinator = SearchCoordinator.new(70)
+    let first = plan_candidate(1, true, plan_caps(true, true, false, false, false), 20)
+    let second = plan_candidate(2, true, plan_caps(true, true, false, false, false), 10)
+    let unsupported = plan_candidate(3, true, plan_caps(true, false, true, false, false), 0)
+    let disabled = plan_candidate(4, false, plan_caps(true, true, false, false, false), 0)
+    let plan = plan_search([first, second, unsupported, disabled], .Track)
+    let .Some(request) = coordinator.begin_plan(plan, 8) else { fail NotFound {} }
+    assert coordinator.status(request, unsupported.provider).is_none()
+    assert coordinator.status(request, disabled.provider).is_none()
+
+    assert coordinator.succeed(request, second.provider, [plan_track(2)])
+    let .Some(partial) = coordinator.snapshot(request) else { fail NotFound {} }
+    assert partial.providers.len() == 2
+    assert partial.providers[0].provider == second.provider
+    assert partial.providers[0].status == .Succeeded
+    assert partial.providers[1].provider == first.provider
+    assert partial.providers[1].status == .Pending
+    assert partial.items.len() == 1 && partial.items[0] == plan_track(2)
+    assert coordinator.results(request).is_none()
+
+    assert coordinator.failure(request, first.provider)
+    let .Some(result) = coordinator.results(request) else { fail NotFound {} }
+    assert result.providers.len() == 2
+    assert result.providers[0].status == .Succeeded
+    assert result.providers[1].status == .Failed
+    assert coordinator.status(request, unsupported.provider).is_none()
+    assert coordinator.status(request, disabled.provider).is_none()
+}
+
+test "cancellation retires a planned request and ignores late replies" {
+    let coordinator = SearchCoordinator.new(71)
+    let first = plan_candidate(1, true, plan_caps(true, true, false, false, false), 0)
+    let second = plan_candidate(2, true, plan_caps(true, true, false, false, false), 1)
+    let plan = plan_search([first, second], .Track)
+    let .Some(request) = coordinator.begin_plan(plan, 4) else { fail NotFound {} }
+    assert coordinator.succeed(request, first.provider, [plan_track(1)])
+    assert coordinator.cancel(request)
+    assert coordinator.is_cancelled(request)
+    assert coordinator.snapshot(request).is_none()
+    assert coordinator.results(request).is_none()
+    assert !coordinator.succeed(request, second.provider, [plan_track(2)])
+    assert !coordinator.failure(request, first.provider)
+    assert !coordinator.cancel(request)
+}
+
+test "begin_plan preserves duplicate rejection without replacing the active search" {
+    let coordinator = SearchCoordinator.new(72)
+    let provider = plan_candidate(1, true, plan_caps(true, true, false, false, false), 0)
+    let .Some(current) = coordinator.begin([provider.provider], 4) else { fail NotFound {} }
+    let duplicate = plan_search([provider, provider], .Track)
+    assert coordinator.begin_plan(duplicate, 4).is_none()
+    assert coordinator.succeed(current, provider.provider, [plan_track(1)])
+    let .Some(result) = coordinator.results(current) else { fail NotFound {} }
+    assert result.items.len() == 1 && result.items[0] == plan_track(1)
+}
+
+test "planned search filters unsupported reply kinds before the result limit" {
+    let c = SearchCoordinator.new(75)
+    let candidate = plan_candidate(8, true, plan_caps(true, true, false, false, false), 0)
+    for filter in [SearchMediaFilter.Any, SearchMediaFilter.Track] {
+        let plan = plan_search([candidate], filter)
+        let .Some(request) = c.begin_plan(plan, 1) else { fail NotFound {} }
+        assert c.succeed(request, candidate.provider, [.Album(1), plan_track(2)])
+        let .Some(result) = c.results(request) else { fail NotFound {} }
+        assert result.items.len() == 1 && result.items[0] == plan_track(2)
+    }
+}

@@ -1,0 +1,101 @@
+namespace vehicoule
+
+test "one recording survives provider loss and removal of the final source" {
+    let library = Library.new()
+    let catalog = Catalog.new()
+    let studio = Recording { id: 1 }
+    let track: Item = .Track(studio)
+    let live: Item = .Track(Recording { id: 2 })
+    let playlist = Playlist { id: 7 }
+    let a = Provider { id: 1 }
+    let b = Provider { id: 2 }
+    let stream: Source = .Stream { provider: a, entry: 3 }
+    let other: Source = .Stream { provider: b, entry: 3 }
+    let flac: Source = .File(3)
+    catalog.link(track, stream)?
+    assert catalog.resolve(track).is_none()
+    catalog.set_enabled(a, true)
+    catalog.set_enabled(b, true)
+    assert catalog.resolve(track) == .Some(stream)
+    assert library.items().is_empty()
+    assert library.save(track)
+    library.set_favorite(track, true)
+    library.append(playlist, studio)
+    catalog.link(track, other)?
+    catalog.link(track, flac)?
+    catalog.link(track, flac)?
+    catalog.link(live, .File(4))?
+    catalog.set_enabled(a, false)
+    assert catalog.resolve(track) == .Some(other)
+    catalog.set_enabled(b, false)
+    assert catalog.resolve(track) == .Some(flac)
+    catalog.unlink(flac)
+    assert catalog.resolve(track).is_none()
+    assert catalog.resolve(live) == .Some(.File(4))
+    assert !library.is_favorite(live)
+    assert library.items().len() == 1
+    assert library.items()[0] == track
+    assert library.is_favorite(track)
+    let .Some(tracks) = library.tracks(playlist) else { fail NotFound {} }
+    assert tracks.len() == 1 && tracks[0].track == studio
+    catalog.set_enabled(a, true)
+    assert catalog.resolve(track) == .Some(stream)
+}
+
+test "a source cannot silently move to a remaster" {
+    let c = Catalog.new()
+    let original: Item = .Track(Recording { id: 1 })
+    let remaster: Item = .Track(Recording { id: 2 })
+    c.link(original, .File(1))?
+    let conflict = try c.link(remaster, .File(1))
+    assert conflict.is_err()
+    assert c.resolve(original) == .Some(.File(1))
+    assert c.resolve(remaster).is_none()
+    c.unlink(.File(1))
+    c.link(remaster, .File(1))?
+    assert c.resolve(original).is_none()
+    assert c.resolve(remaster) == .Some(.File(1))
+}
+
+test "two devices share an album and only the phone has a download" {
+    let phone = Catalog.new()
+    let laptop = Catalog.new()
+    let saved = Library.new()
+    let album: Item = .Album(42)
+    let provider = Provider { id: 9 }
+    let stream: Source = .Stream { provider, entry: 20 }
+    phone.set_enabled(provider, true)
+    laptop.set_enabled(provider, true)
+    assert saved.save(album)
+    let synced = saved.clone()
+    phone.link(album, stream)?
+    laptop.link(album, stream)?
+    phone.link(album, .Download(8))?
+    assert phone.resolve(saved.items()[0]) == .Some(.Download(8))
+    assert laptop.resolve(synced.items()[0]) == .Some(stream)
+    laptop.set_enabled(provider, false)
+    assert laptop.resolve(album).is_none()
+    phone.unlink(.Download(8))
+    assert phone.resolve(saved.items()[0]) == .Some(stream)
+    assert saved.items()[0] == album
+}
+
+test "failed copies are skipped for one attempt and provider access is rechecked" {
+    let catalog = Catalog.new()
+    let item: Item = .Video(Cut { id: 8 })
+    let provider = Provider { id: 3 }
+    let stream: Source = .Stream { provider, entry: 7 }
+    let file: Source = .File(2)
+    let copy: Source = .Download(5)
+    catalog.link(item, file)?
+    catalog.link(item, stream)?
+    catalog.link(item, copy)?
+    catalog.set_enabled(provider, true)
+    assert catalog.resolve(item) == .Some(copy)
+    assert catalog.resolve_excluding(item, [copy]) == .Some(file)
+    assert catalog.resolve_excluding(item, [copy, file]) == .Some(stream)
+    assert catalog.resolve_excluding(item, [copy, file, stream]).is_none()
+    catalog.set_enabled(provider, false)
+    assert catalog.resolve_excluding(item, [copy, file]).is_none()
+    assert catalog.resolve(item) == .Some(copy)
+}

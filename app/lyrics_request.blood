@@ -1,0 +1,191 @@
+namespace app
+
+/// Why one lyrics provider could not supply a timeline. Only Unavailable
+/// advances the fallback chain; Transient and PolicyDenied stop it with
+/// the typed error preserved end to end.
+@derive(Copy, Eq)
+pub enum LyricsFailure {
+    /// No lyrics exist for this track here. Try the next provider.
+    Unavailable
+    /// Temporary failure. Stop the chain; the host may retry later.
+    Transient
+    /// Access refused by policy. Stop the chain; do not retry.
+    PolicyDenied
+    RateLimited
+    ProviderError
+    ProviderUnavailable
+}
+
+/// Identity of one lyrics fetch. The host tags every provider callback
+/// with this request; any mismatch is stale.
+@derive(Copy, Eq)
+pub struct LyricsRequest {
+    pub load: vehicoule.Load
+    priv generation: u64
+}
+
+/// What the host should do after one provider reply.
+@derive(Copy, Eq)
+pub enum LyricsReply {
+    /// Stale, cancelled, or superseded. Ignore the reply.
+    Ignored
+    /// Contact this provider next.
+    Fetch { request: LyricsRequest, provider: vehicoule.Provider }
+    /// Lyrics were applied to this load.
+    Applied { load: vehicoule.Load }
+    /// The chain ended with this typed outcome.
+    Ended { load: vehicoule.Load, failure: LyricsFailure }
+}
+
+priv struct LyricsAttempt {
+    priv request: LyricsRequest
+    priv providers: Vec<vehicoule.Provider>
+    priv next: u64
+}
+
+/// Ordered provider fallback for lyrics on one load. Each provider is
+/// attempted at most once per request. A new begin supersedes the previous
+/// request, making its callbacks stale.
+pub struct LyricsCoordinator {
+    priv generation: u64
+    priv attempt: Option<LyricsAttempt>
+}
+
+pub fn LyricsCoordinator.new() -> LyricsCoordinator {
+    LyricsCoordinator { generation: 0, attempt: .None }
+}
+
+/// Begin a fetch, trying providers in order. Returns the first provider
+/// to contact, or Ended.Unavailable when the list is empty. None means
+/// duplicate providers or an exhausted generation space. Supersedes any
+/// previous request.
+pub fn LyricsCoordinator.begin(mut c: LyricsCoordinator, load: vehicoule.Load, providers: [vehicoule.Provider]) -> Option<LyricsReply> {
+    if providers.is_empty() {
+        c.attempt = .None
+        return .Some(.Ended { load, failure: .Unavailable })
+    }
+    let ordered: Vec<vehicoule.Provider> = Vec.new()
+    let seen: Set<vehicoule.Provider> = Set.new()
+    for provider in providers {
+        if !seen.insert(provider) { return .None }
+        ordered.push(provider)
+    }
+    if c.generation == std.u64.MAX { return .None }
+    c.generation += 1
+    let request = LyricsRequest { load, generation: c.generation }
+    c.attempt = .Some(LyricsAttempt { request, providers: move ordered, next: 1 })
+    .Some(.Fetch { request, provider: providers[0] })
+}
+
+/// The current request, if any.
+pub fn LyricsCoordinator.current(c: LyricsCoordinator) -> Option<LyricsRequest> {
+    let .Some(a) = c.attempt else { return .None }
+    .Some(a.request)
+}
+
+/// Whether this request can still receive replies.
+pub fn LyricsCoordinator.is_current(c: LyricsCoordinator, request: LyricsRequest) -> bool {
+    let .Some(a) = c.attempt else { return false }
+    a.request == request
+}
+
+/// Whether the reply matches the provider currently awaited.
+priv fn lyrics_expected(c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider) -> bool {
+    let .Some(a) = c.attempt else { return false }
+    if a.request != request { return false }
+    if a.next == 0 || a.next > a.providers.len() { return false }
+    a.providers[a.next - 1] == provider
+}
+
+/// The provider had no lyrics. Advance to the next, or end Unavailable
+/// when the chain is exhausted.
+priv fn LyricsCoordinator.unavailable(mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider) -> LyricsReply {
+    if !lyrics_expected(c, request, provider) { return .Ignored }
+    let taken = std.mem.take(mut c.attempt)
+    let .Some(a) = taken else { return .Ignored }
+    if a.next >= a.providers.len() {
+        return .Ended { load: request.load, failure: .Unavailable }
+    }
+    let next_provider = a.providers[a.next]
+    a.next += 1
+    c.attempt = .Some(move a)
+    .Fetch { request, provider: next_provider }
+}
+
+/// The provider failed with a typed error. Unavailable advances the
+/// chain; Transient and PolicyDenied stop it.
+priv fn LyricsCoordinator.failed(mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, failure: LyricsFailure) -> LyricsReply {
+    if failure == .Unavailable { return c.unavailable(request, provider) }
+    if !lyrics_expected(c, request, provider) { return .Ignored }
+    let _ = std.mem.take(mut c.attempt)
+    .Ended { load: request.load, failure }
+}
+
+/// Cancel the current request. Late replies are ignored. Returns false
+/// when the request is already stale or cancelled.
+pub fn LyricsCoordinator.cancel(mut c: LyricsCoordinator, request: LyricsRequest) -> bool {
+    if !c.is_current(request) { return false }
+    c.attempt = .None
+    true
+}
+
+/// Check the active load before parsing, advancing fallback or reporting an error.
+priv fn accept_lyrics(app: Application, mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider) -> bool {
+    if !lyrics_expected(c, request, provider) { return false }
+    if app.active() is .Some(current) {
+        if current.load == request.load && current.playing is .Music { return true }
+    }
+    let _ = c.cancel(request)
+    false
+}
+
+pub fn Application.lyrics_failed(app: Application, mut c: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, failure: LyricsFailure) -> LyricsReply {
+    if !accept_lyrics(app, mut c, request, provider) { return .Ignored }
+    c.failed(request, provider, failure)
+}
+
+/// Empty provider lists end immediately as unavailable.
+pub fn Application.begin_lyrics(app: Application, mut coordinator: LyricsCoordinator, providers: [vehicoule.Provider]) -> Option<LyricsReply> {
+    let .Some(current) = app.active() else { return .None }
+    if current.playing is .Video { return .None }
+    coordinator.begin(current.load, providers)
+}
+
+/// Handle a provider's LRC text reply. Empty or too-large timelines fall
+/// through as Unavailable so the next provider is tried. A valid timeline
+/// is applied only when the load is still the active music load; a stale
+/// load or a superseded request leaves fresh lyrics untouched.
+pub fn Application.receive_lyrics_text(mut app: Application, mut coordinator: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, text: str) -> LyricsReply {
+    if !accept_lyrics(app, mut coordinator, request, provider) { return .Ignored }
+    let timeline = try {
+        vehicoule.Lyrics.parse_lrc(text)?
+    } catch {
+        vehicoule.LrcTooLarge { .. } => return coordinator.unavailable(request, provider)
+    }
+    if timeline.lines().is_empty() {
+        return coordinator.unavailable(request, provider)
+    }
+    let _ = app.set_lyrics(request.load, timeline)
+    let _ = coordinator.cancel(request)
+    .Applied { load: request.load }
+}
+
+/// Only dispatch the returned provider while its device grant remains valid.
+pub fn Application.plan_lyrics(app: Application, mut coordinator: LyricsCoordinator, catalog: vehicoule.Catalog, providers: [vehicoule.Provider]) -> Option<LyricsReply> {
+    let eligible: Vec<vehicoule.Provider> = []
+    for provider in providers {
+        if catalog.can_fetch_lyrics(provider) { eligible.push(provider) }
+    }
+    app.begin_lyrics(mut coordinator, eligible.view_of())
+}
+
+/// Skip a provider disabled after planning, before the next dispatch.
+pub fn Application.authorize_lyrics(app: Application, mut c: LyricsCoordinator, catalog: vehicoule.Catalog, reply: LyricsReply) -> LyricsReply {
+    let next = reply
+    loop {
+        let .Fetch { request, provider } = next else { return next }
+        if !accept_lyrics(app, mut c, request, provider) { return .Ignored }
+        if catalog.can_fetch_lyrics(provider) { return next }
+        next = c.unavailable(request, provider)
+    }
+}

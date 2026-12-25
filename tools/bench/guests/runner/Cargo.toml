@@ -1,0 +1,16 @@
+[package]
+name = "vehicoule-guest-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Matched offline recorded-fixture benchmark for Vehicoule Wasm guests (Blood vs Rust builds) on the wasmi runner"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+wasmi = { version = "=2.0.4", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wasmparser = "=0.228.0"
+# Pin the wasmi family to the exact versions the reference and error runners lock to.
+wasmi_collections = "=2.0.4"
+wasmi_core = "=2.0.4"
+wasmi_ir = "=2.0.4"

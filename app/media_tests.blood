@@ -1,0 +1,167 @@
+namespace app
+
+test "reading coexists with music and video restores independently by cut" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let entry = model.enqueue(vehicoule.Recording { id: 5 })?
+    let .Some(music) = model.play_music(entry) else { fail NotFound {} }
+    assert model.position(music.load, 450) == .Position(music.load)
+    let edition = vehicoule.Edition { id: 6 }
+    let point = vehicoule.Passage { section: 2, offset: 75 }
+    let layout = vehicoule.Layout { edition, id: 7 }
+    assert model.mark_passage(edition, point) == .PassageChanged(edition)
+    assert model.mark_passage(edition, point) == .None
+    assert model.mark_page(layout, 12) == .PageChanged(layout)
+    assert model.mark_page(layout, 12) == .None
+    assert model.passage(vehicoule.Edition { id: 8 }).is_none()
+    assert model.page(vehicoule.Layout { edition, id: 8 }).is_none()
+    let .Some(request) = model.seek(music.load, 900) else { fail NotFound {} }
+    let cut = vehicoule.Cut { id: 4 }
+    let .Some(video) = model.play_video(cut) else { fail NotFound {} }
+    assert model.pending_seek().is_none()
+    assert !model.finish_seek(request, .Some(899))
+    assert model.ended(music.load) == .Ignored
+    assert model.playing_item() == .Some(.Video(cut))
+    assert model.position(video.load, 1200) == .Position(video.load)
+    let saved = model.sessions_view().encode()
+    let restored = Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(saved, 2)?)
+    assert restored.active().is_none()
+    assert restored.page(layout) == .Some(12)
+    assert restored.passage(edition) == .Some(point)
+    assert restored.video_ms(cut) == .Some(1200)
+    let .Some(other) = restored.play_video(vehicoule.Cut { id: 5 }) else { fail NotFound {} }
+    assert other.position_ms == 0
+    let .Some(resumed) = restored.play_video(cut) else { fail NotFound {} }
+    assert resumed.position_ms == 1200
+    assert restored.ended(resumed.load) == .Stopped
+    assert restored.active().is_none()
+    let .Some(selected) = restored.selected() else { fail NotFound {} }
+    let .Some(back) = restored.play_music(selected) else { fail NotFound {} }
+    assert back.position_ms == 450
+}
+
+test "bookmarks survive a library restart independently of reading progress" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let edition = vehicoule.Edition { id: 1 }
+    let layout = vehicoule.Layout { edition, id: 8 }
+    let mark = vehicoule.BookmarkId { id: 2 }
+    let place: vehicoule.BookmarkLocation = .Page { layout, page: 17 }
+    assert model.add_bookmark(mark, "Map", place) == .BookmarkChanged(mark)
+    assert model.add_bookmark(mark, "Other", place) == .None
+    assert model.rename_bookmark(mark, " Plan ") == .BookmarkChanged(mark)
+    assert model.mark_page(layout, 99) == .PageChanged(layout)
+    let library = vehicoule.Library.decode(model.library_view().encode())?
+    let restored = Application.new(move library, vehicoule.Sessions.new(2))
+    let .Some(saved) = restored.bookmarks().get(mark) else { fail NotFound {} }
+    assert saved.name == "Plan" && saved.location == place
+    assert restored.page(layout).is_none()
+    assert restored.remove_bookmark(mark) == .BookmarkChanged(mark)
+    assert restored.remove_bookmark(mark) == .None
+}
+
+test "audio and subtitle choices follow the active video load without moving its playhead" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(10))
+    let cut = vehicoule.Cut { id: 2 }
+    let .Some(first) = model.play_video(cut) else { fail NotFound {} }
+    let audio = vehicoule.AudioTrack { id: 1 }
+    let sub = vehicoule.SubtitleTrack { id: 1 }
+    assert model.refresh_video_tracks(first.load, [audio], [sub])
+    assert model.position(first.load, 850) == .Position(first.load)
+    assert model.select_audio(first.load, audio)
+    assert model.select_subtitle(first.load, .Some(sub))
+    let .Some(tracks) = model.video_tracks() else { fail NotFound {} }
+    assert tracks.audio_selection() == .Some(audio) && tracks.subtitle_selection() == .Some(sub)
+    let .Some(second) = model.play_video(cut) else { fail NotFound {} }
+    assert second.position_ms == 850
+    assert !model.refresh_video_tracks(first.load, [audio], [sub])
+    assert !model.select_audio(second.load, audio)
+    assert model.ended(first.load) == .Ignored
+    assert model.refresh_video_tracks(second.load, [audio], [])
+    assert model.pause(second.load)
+    assert model.video_tracks().is_none()
+    assert !model.select_audio(second.load, audio)
+}
+
+priv fn sample_lyrics() -> vehicoule.Lyrics {
+    vehicoule.Lyrics.new([vehicoule.LyricLine { start_ms: 10, text: "Bonjour", words: [] }], .Some("fr"))
+}
+
+test "lyrics expire on repeat and video never accepts a music timeline" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(10))
+    let entry = model.enqueue(vehicoule.Recording { id: 8 })?
+    let .Some(first) = model.play_music(entry) else { fail NotFound {} }
+    assert model.set_lyrics(first.load, sample_lyrics()) == .LyricsChanged(first.load)
+    assert model.set_lyrics(first.load, sample_lyrics()) == .None
+    let .Some(timeline) = model.lyrics() else { fail NotFound {} }
+    let .Some(line) = timeline.line_at(10) else { fail NotFound {} }
+    assert line.text == "Bonjour"
+    assert model.set_repeat(.One)
+    let .Advanced(repeated) = model.ended(first.load) else { fail NotFound {} }
+    assert model.lyrics().is_none()
+    assert model.set_lyrics(first.load, sample_lyrics()) == .None
+    assert model.set_lyrics(repeated.load, sample_lyrics()) == .LyricsChanged(repeated.load)
+    let .Some(video) = model.play_video(vehicoule.Cut { id: 1 }) else { fail NotFound {} }
+    assert model.lyrics().is_none()
+    assert model.set_lyrics(video.load, sample_lyrics()) == .None
+}
+
+test "history accepts only active playback and never resets independent reading progress" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let history = vehicoule.History.new(3)
+    let cut = vehicoule.Cut { id: 8 }
+    let .Some(first) = model.play_video(cut) else { fail NotFound {} }
+    let .Some(current) = model.play_video(cut) else { fail NotFound {} }
+    assert !model.record_playback(mut history, first.load, 1)
+    assert model.record_playback(mut history, current.load, 2)
+    let edition = vehicoule.Edition { id: 4 }
+    let place = vehicoule.Passage { section: 1, offset: 2 }
+    assert model.mark_passage(edition, place) == .PassageChanged(edition)
+    assert model.record_reading(mut history, edition, 3)
+    assert history.clear(5)
+    assert !model.record_playback(mut history, current.load, 4)
+    assert model.passage(edition) == .Some(place)
+    assert history.len() == 0
+}
+
+test "opening a bookmark respects edition and updated chapter bounds" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let books = vehicoule.Books.new()
+    let edition = vehicoule.Edition { id: 4 }
+    let work = vehicoule.BookWork { id: 1 }
+    books.put_work(work, vehicoule.BookWorkInfo { title: "Work", author: "A" })
+    books.put_edition(edition, vehicoule.EditionInfo { work, title: "Book" })
+    let mark = vehicoule.BookmarkId { id: 2 }
+    let passage = vehicoule.Passage { section: 7, offset: 20 }
+    assert model.add_bookmark(mark, "Start", .Passage { edition, passage }) == .BookmarkChanged(mark)
+    assert model.open_bookmark(books, mark) == .None
+    assert books.set_chapters(edition, [vehicoule.Chapter { section: 7, title: "Intro", byte_len: 19 }])
+    assert model.open_bookmark(books, mark) == .None
+    assert model.passage(edition).is_none()
+    assert books.set_chapters(edition, [vehicoule.Chapter { section: 7, title: "Intro", byte_len: 24 }])
+    assert model.open_bookmark(books, mark) == .PassageChanged(edition)
+    assert model.passage(edition) == .Some(passage)
+}
+
+test "removed episode selections cannot interrupt music or erase a cut's position" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(55))
+    let catalog = vehicoule.VideoCatalog.new()
+    let series = vehicoule.Series { id: 1 }
+    let season = vehicoule.Season { id: 1 }
+    let episode = vehicoule.Episode { id: 1 }
+    let cut = vehicoule.Cut { id: 7 }
+    assert catalog.put_series(series)
+    assert catalog.put_season(series, season)
+    assert catalog.set_episodes(season, [episode])
+    assert catalog.set_episode_cuts(episode, [cut])
+    let .Some(video) = model.play_catalog_video(catalog, .Episode(episode), cut) else { fail NotFound {} }
+    assert model.position(video.load, 850) == .Position(video.load)
+    let entry = model.enqueue(vehicoule.Recording { id: 7 })?
+    let .Some(song) = model.play_music(entry) else { fail NotFound {} }
+    assert catalog.set_episodes(season, [])
+    assert model.play_catalog_video(catalog, .Episode(episode), cut).is_none()
+    assert model.video_ms(cut) == .Some(850)
+    assert model.receive_lrc(song.load, "[00:01]one")? == .LyricsChanged(song.load)
+    let .Some(replay) = model.play_music(entry) else { fail NotFound {} }
+    assert model.receive_lrc(song.load, "[00:02]old")? == .None
+    assert model.lyrics().is_none()
+    assert model.receive_lrc(replay.load, "[00:02]new")? == .LyricsChanged(replay.load)
+}

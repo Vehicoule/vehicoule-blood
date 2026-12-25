@@ -1,0 +1,195 @@
+namespace vehicoule
+
+/// A standalone film. Its cuts are separately identifiable versions.
+@derive(Copy, Eq, Hash)
+pub struct Film { pub id: u64 }
+
+/// A series owns seasons; each season owns episodes in explicit order.
+@derive(Copy, Eq, Hash)
+pub struct Series { pub id: u64 }
+
+@derive(Copy, Eq, Hash)
+pub struct Season { pub id: u64 }
+
+@derive(Copy, Eq, Hash)
+pub struct Episode { pub id: u64 }
+
+/// The single parent that owns a cut: a standalone film or one episode.
+@derive(Copy, Eq)
+pub enum CutOwner {
+    Film { film: Film }
+    Episode { episode: Episode }
+}
+
+/// Film/series/season/episode hierarchy with separately owned cuts.
+/// Identities are flat and typed; the catalog records ownership plus the
+/// explicit order of episodes per season and cuts per parent. Every list is
+/// validated as a whole before any mutation, so a rejected call changes
+/// nothing. Views borrow the stored lists.
+pub struct VideoCatalog {
+    priv films: Set<Film>
+    priv series: Set<Series>
+    priv series_seasons: Map<Series, Vec<Season>>
+    priv season_owners: Map<Season, Series>
+    priv season_episodes: Map<Season, Vec<Episode>>
+    priv episode_owners: Map<Episode, Season>
+    priv film_cuts: Map<Film, Vec<Cut>>
+    priv episode_cuts: Map<Episode, Vec<Cut>>
+    priv cut_owners: Map<Cut, CutOwner>
+}
+
+pub fn VideoCatalog.new() -> VideoCatalog {
+    VideoCatalog {
+        films: Set.new(),
+        series: Set.new(),
+        series_seasons: Map.new(),
+        season_owners: Map.new(),
+        season_episodes: Map.new(),
+        episode_owners: Map.new(),
+        film_cuts: Map.new(),
+        episode_cuts: Map.new(),
+        cut_owners: Map.new()
+    }
+}
+
+/// Register a film. Returns false when it is already known.
+pub fn VideoCatalog.put_film(mut c: VideoCatalog, film: Film) -> bool {
+    c.films.insert(film)
+}
+
+/// Register a series. Returns false when it is already known.
+pub fn VideoCatalog.put_series(mut c: VideoCatalog, series: Series) -> bool {
+    c.series.insert(series)
+}
+
+/// Attach a season to a registered series, preserving attachment order.
+/// Returns false when the series is unknown or the season belongs to another
+/// series; repeating the same attachment changes nothing.
+pub fn VideoCatalog.put_season(mut c: VideoCatalog, series: Series, season: Season) -> bool {
+    if !c.series.contains(series) { return false }
+    if c.season_owners.lookup(season) is .Some(owner) { return owner == series }
+    c.season_owners.insert(season, series)
+    c.series_seasons.push_entry(series, season)
+    true
+}
+
+/// Set the explicit episode order of a known season, replacing any previous
+/// list. Returns false and changes nothing when the season is unknown, the
+/// list repeats an episode, or an episode belongs to another season.
+/// Episodes dropped from the previous list are released with their cuts.
+pub fn VideoCatalog.set_episodes(mut c: VideoCatalog, season: Season, move episodes: Vec<Episode>) -> bool {
+    if !c.season_owners.contains(season) { return false }
+    let seen: Set<Episode> = Set.new()
+    for episode in episodes.view_of() {
+        if !seen.insert(episode) { return false }
+        if c.episode_owners.lookup(episode) is .Some(owner) {
+            if owner != season { return false }
+        }
+    }
+    let old = c.season_episodes.remove(season) ?? []
+    for episode in old.view_of() {
+        if !seen.contains(episode) {
+            let _ = c.episode_owners.remove(episode)
+            let released = c.episode_cuts.remove(episode) ?? []
+            for cut in released.view_of() {
+                let _ = c.cut_owners.remove(cut)
+            }
+        }
+    }
+    for episode in episodes.view_of() {
+        c.episode_owners.insert(episode, season)
+    }
+    c.season_episodes.insert(season, move episodes)
+    true
+}
+
+/// Set the explicit cut order of a registered film, replacing any previous
+/// list. Returns false and changes nothing when the film is unknown, the
+/// list repeats a cut, or a cut belongs to another parent. Cuts dropped from
+/// the previous list are released.
+pub fn VideoCatalog.set_film_cuts(mut c: VideoCatalog, film: Film, move cuts: Vec<Cut>) -> bool {
+    if !c.films.contains(film) { return false }
+    let seen: Set<Cut> = Set.new()
+    for cut in cuts.view_of() {
+        if !seen.insert(cut) { return false }
+        if c.cut_owners.lookup(cut) is .Some(owner) {
+            if owner != .Film(film) { return false }
+        }
+    }
+    let old = c.film_cuts.remove(film) ?? []
+    for cut in old.view_of() {
+        if !seen.contains(cut) { let _ = c.cut_owners.remove(cut) }
+    }
+    for cut in cuts.view_of() {
+        c.cut_owners.insert(cut, .Film(film))
+    }
+    c.film_cuts.insert(film, move cuts)
+    true
+}
+
+/// Set the explicit cut order of an episode that currently belongs to a
+/// season, replacing any previous list. Returns false and changes nothing
+/// when the episode is unknown, the list repeats a cut, or a cut belongs to
+/// another parent. Cuts dropped from the previous list are released.
+pub fn VideoCatalog.set_episode_cuts(mut c: VideoCatalog, episode: Episode, move cuts: Vec<Cut>) -> bool {
+    if !c.episode_owners.contains(episode) { return false }
+    let seen: Set<Cut> = Set.new()
+    for cut in cuts.view_of() {
+        if !seen.insert(cut) { return false }
+        if c.cut_owners.lookup(cut) is .Some(owner) {
+            if owner != .Episode(episode) { return false }
+        }
+    }
+    let old = c.episode_cuts.remove(episode) ?? []
+    for cut in old.view_of() {
+        if !seen.contains(cut) { let _ = c.cut_owners.remove(cut) }
+    }
+    for cut in cuts.view_of() {
+        c.cut_owners.insert(cut, .Episode(episode))
+    }
+    c.episode_cuts.insert(episode, move cuts)
+    true
+}
+
+/// The seasons of a series in attachment order. .None when the series is
+/// unknown or has no season yet.
+pub fn VideoCatalog.seasons(c: VideoCatalog, series: Series) -> Option<[Season]> from { c } {
+    let .Some(list) = c.series_seasons.get_view(series) else { return .None }
+    .Some(list.view_of())
+}
+
+/// The explicit episode order of a season. .None when the season is unknown
+/// or no list was supplied.
+pub fn VideoCatalog.episodes(c: VideoCatalog, season: Season) -> Option<[Episode]> from { c } {
+    let .Some(list) = c.season_episodes.get_view(season) else { return .None }
+    .Some(list.view_of())
+}
+
+/// The explicit cut order of a film. .None when the film is unknown or no
+/// list was supplied.
+pub fn VideoCatalog.film_cuts(c: VideoCatalog, film: Film) -> Option<[Cut]> from { c } {
+    let .Some(list) = c.film_cuts.get_view(film) else { return .None }
+    .Some(list.view_of())
+}
+
+/// The explicit cut order of an episode. .None when the episode is unknown
+/// or no list was supplied.
+pub fn VideoCatalog.episode_cuts(c: VideoCatalog, episode: Episode) -> Option<[Cut]> from { c } {
+    let .Some(list) = c.episode_cuts.get_view(episode) else { return .None }
+    .Some(list.view_of())
+}
+
+/// The single owner of a cut, if any.
+pub fn VideoCatalog.cut_owner(c: VideoCatalog, cut: Cut) -> Option<CutOwner> {
+    c.cut_owners.lookup(cut)
+}
+
+/// The series that owns a season, if any.
+pub fn VideoCatalog.season_series(c: VideoCatalog, season: Season) -> Option<Series> {
+    c.season_owners.lookup(season)
+}
+
+/// The season that owns an episode, if any.
+pub fn VideoCatalog.episode_season(c: VideoCatalog, episode: Episode) -> Option<Season> {
+    c.episode_owners.lookup(episode)
+}

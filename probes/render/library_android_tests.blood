@@ -1,0 +1,101 @@
+namespace rendercheck
+
+priv fn library_fav(parent: ui.Id) -> ui.Id { parent.child("fav").child("action") }
+
+/// The host scene opens at 1x1; replay a resize like enter_library does on device.
+priv fn sized_library_host(light: bool, french: bool) -> Option<LibraryHost> {
+    let .Some(host) = open_library_host(light, french) else { return .None }
+    let w: f32 = 412.0
+    let h: f32 = 800.0
+    let resize = ui.engine.HostEvent {
+        kind: ui.engine.EV_RESIZE, mods: 0u32,
+        a: (w * 16.0).to_i32(), b: (h * 16.0).to_i32(), t_ns: 0u64,
+    }
+    ui.android.route(mut host.surface.inner.window, mut host.app, resize)
+    .Some(host)
+}
+
+priv fn wire_press(mut host: LibraryHost, mut sh: ui.FakeShell, id: ui.Id, t_ns: u64) {
+    let .Some(r) = host.surface.inner.window.rect_of(id) else { assert false; return }
+    let x = ((r.x + r.w / 2.0) * 16.0).to_i32()
+    let y = ((r.y + r.h / 2.0) * 16.0).to_i32()
+    let down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: x, b: y, t_ns }
+    let up = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: x, b: y, t_ns: t_ns + 1000u64 }
+    ui.android.route(mut host.surface.inner.window, mut host.app, down)
+    ui.android.route(mut host.surface.inner.window, mut host.app, up)
+    let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
+}
+
+test "android library keeps the diagnostic snapshot byte" {
+    let handle = open_activity([5u8])
+    assert handle != 0
+    let .Claimed(pair) = std.hot.try_box_lease<Activity>(handle, std.hot.box_key<Activity>()) else { assert false; return }
+    let (lease, state) = move pair
+    assert enter_library(mut state)
+    std.hot.box_restore(move lease, move state)
+    let entered = std.hot.try_with_box<Activity, bool>(handle) { state =>
+        if state.library is .Some(host) {
+            state.sample.light && state.sample.large && state.sample.french
+                && host.app.model.is_favorite(.Track(vehicoule.Recording { id: 1 }))
+        } else { false }
+    } ?? false
+    assert entered
+    // The diagnostic payload still carries the settings, so the snapshot byte is unchanged.
+    let out = [255u8]
+    assert save_activity(handle, mut out) == 1 && out[0] == 5u8
+    assert close_activity(handle)
+}
+
+test "android library mode routes a favorite press into the shared application state" {
+    let .Some(host) = sized_library_host(false, true) else { assert false; return }
+    host.surface.inner.window.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
+    let rows = ui.key("edge").child("music").child("scroll").child("tracks")
+    let row_fav = library_fav(rows.child("track-1"))
+    let player_fav = library_fav(ui.key("edge").child("music").child("player"))
+    assert host.surface.inner.window.a11y.speak(row_fav) == "Retirer des favoris, button, selected"
+    let heart = rows.child("track-1").child("fav").child("overlay").child("heart")
+    assert compact_text(host.surface.inner.window, heart) == "♥"
+    wire_press(mut host, mut sh, row_fav, 1000u64)
+    assert compact_text(host.surface.inner.window, heart) == "♡"
+    // Every occurrence reads the same model state, so the row and the player agree.
+    assert !host.app.model.is_favorite(.Track(vehicoule.Recording { id: 1 }))
+    assert host.surface.inner.window.a11y.speak(row_fav) == "Ajouter aux favoris, button"
+    assert host.surface.inner.window.a11y.speak(player_fav) == "Ajouter aux favoris, button"
+    wire_press(mut host, mut sh, player_fav, 3000u64)
+    assert host.app.model.is_favorite(.Track(vehicoule.Recording { id: 1 }))
+    assert host.surface.inner.window.a11y.speak(row_fav) == "Retirer des favoris, button, selected"
+}
+
+test "android library mode routes the transport button to pause and resume" {
+    let .Some(host) = sized_library_host(true, false) else { assert false; return }
+    host.surface.inner.window.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
+    let button = ui.key("edge").child("music").child("player").child("transport")
+    assert host.app.model.active().is_some()
+    wire_press(mut host, mut sh, button, 1000u64)
+    assert host.app.model.active().is_none()
+    wire_press(mut host, mut sh, button, 3000u64)
+    assert host.app.model.active().is_some()
+}
+
+test "android library and return are reachable without a hardware keyboard" {
+    let diagnostic = sample(false)
+    let w = ui.Scene.open<Msg>(48, 412.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(diagnostic, mut sh, ui.OutlineText {})
+    let button = ui.key("edge").child("viewport").child("probe").child("library")
+    let .Some(r) = w.rect_of(button) else { fail NotFound {} }
+    let x = ((r.x + r.w * 0.5) * 16.0).to_i32()
+    let y = ((r.y + r.h * 0.5) * 16.0).to_i32()
+    ui.android.route(mut w, mut diagnostic, ev(ui.engine.EV_DOWN, x, y, 1000))
+    ui.android.route(mut w, mut diagnostic, ev(ui.engine.EV_UP, x, y, 2000))
+    assert diagnostic.library_requested
+    let .Some(host) = sized_library_host(false, true) else { fail NotFound {} }
+    let _ = host.surface.inner.window.step(host.app, mut sh, ui.OutlineText {})
+    wire_press(mut host, mut sh, ui.key("edge").child("music").child("header").child("diagnostics"), 3000)
+    assert host.app.diagnostics
+}

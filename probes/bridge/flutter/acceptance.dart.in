@@ -1,0 +1,894 @@
+part of 'blood_probe.dart';
+
+// Debug builds only. Operate exclusively in a fresh private directory.
+Future<void> runAcceptance(DynamicLibrary lib, String root) async {
+  final dir = Directory(root).createTempSync('lifecycle-');
+  final file = File(selectShellPath(dir.path, 'controlled'));
+  final gate = lib.lookupFunction<Void Function(Bool), void Function(bool)>(
+    'vca_set_gate',
+  );
+  final pending = lib.lookupFunction<Int32 Function(), int Function()>(
+    'vca_pending',
+  );
+  final key = GlobalKey<_BloodShellState>();
+  final closed = Completer<void>();
+  final ready = Completer<void>();
+  final prevOnError = FlutterError.onError;
+  final flutterErrors = <FlutterErrorDetails>[];
+  FlutterError.onError = (details) {
+    flutterErrors.add(details);
+    debugPrint(
+      'Blood FlutterError: ${details.exceptionAsString()}\n'
+      'context=${details.context}',
+    );
+    prevOnError?.call(details);
+  };
+  final owner = WireOwner(lib, 61, checkpoint: file.path);
+  final slot = ValueNotifier<Widget>(
+    BloodShell(owner, '61', key: key, ready: ready, closed: closed),
+  );
+  try {
+    runApp(
+      VehicouleApp(
+        home: ValueListenableBuilder<Widget>(
+          valueListenable: slot,
+          builder: (context, child, _) => child,
+        ),
+      ),
+    );
+    await ready.future.timeout(const Duration(seconds: 10));
+    final state = key.currentState!;
+    if (state.liked || state.positionMs != 0) {
+      throw StateError('Unexpected initial state');
+    }
+    // Save the fixture recording while it plays; the restart must restore it.
+    if (await owner.setSaved(true) != 0) {
+      throw StateError('setSaved(true) failed');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != true) {
+      throw StateError('Save did not apply');
+    }
+    final sought = await state.send(
+      PlaybackCommand(
+        action: PlaybackAction.seek,
+        mediaId: 'vehicoule-sillage',
+        loadId: state.loadId,
+        playing: false,
+        liked: false,
+        positionMs: 90000,
+      ),
+    );
+    if (sought != null || state.positionMs != 90000) {
+      throw StateError('Seek command failed: $sought pos=${state.positionMs}');
+    }
+
+    // ─── Audible playback & MediaSession phase ───
+    await runAudioPhase(state);
+
+    // ─── API v1 save.set & DeviceSettings phase ───
+    // save.set through the shell's own lifecycle (API v1 wire) persists to
+    // the SQLite v5 checkpoint in both directions; the fixture ends saved so
+    // the cold restart below proves persistence.
+    final savedOff = await state.lifecycle.setSaved(false);
+    if (!savedOff.changed || savedOff.saved != false) {
+      throw StateError('API v1 save.set(false) did not apply');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != false) {
+      throw StateError('API v1 unsave did not apply');
+    }
+    final savedOn = await state.lifecycle.setSaved(true);
+    if (!savedOn.changed || savedOn.saved != true) {
+      throw StateError('API v1 save.set(true) did not apply');
+    }
+    if ((await owner.deviceCheck(2, false))['saved'] != true) {
+      throw StateError('API v1 save did not apply');
+    }
+    // Durable DeviceSettings: region and provider opt-out persist as well.
+    if (await owner.setRegion('FR') != 0) {
+      throw StateError('setRegion(FR) failed');
+    }
+    if (await owner.setProviderDisabled(2, true) != 0) {
+      throw StateError('setProviderDisabled(2, true) failed');
+    }
+    final settings = await owner.deviceCheck(2, false);
+    if (settings['region'] != 'FR' || settings['disabled'] != true) {
+      throw StateError('DeviceSettings did not apply: $settings');
+    }
+
+    // ─── API v1 queue & library.saved_page phase ───
+    // Exercise queue.list, queue.enqueue, queue.remove, and library.saved_page
+    // (including stale_revision refusal) through the shell's lifecycle, then
+    // leave the fixture queue at [42, 43, 42] and track 42 saved for the
+    // downstream load-replacement, disposal, and cold-restart phases.
+    final queueBefore = await state.lifecycle.queueList();
+    if (queueBefore.entries.map((e) => e.trackId).join(',') != '42,43,42') {
+      throw StateError(
+        'Unexpected acceptance queue before enqueue: ${queueBefore.entries}',
+      );
+    }
+    final enqueued = await state.lifecycle.enqueueTrack('44');
+    if (enqueued.trackId != '44') {
+      throw StateError('API v1 queue.enqueue(44) returned $enqueued');
+    }
+    final queueAfterEnqueue = await state.lifecycle.queueList();
+    if (queueAfterEnqueue.entries.map((e) => e.trackId).join(',') !=
+        '42,43,42,44') {
+      throw StateError(
+        'API v1 queue.list after enqueue mismatch: ${queueAfterEnqueue.entries}',
+      );
+    }
+    final removed = await state.lifecycle.removeQueueEntry(enqueued.entry);
+    if (removed.entry != enqueued.entry) {
+      throw StateError('API v1 queue.remove mismatch: $removed');
+    }
+    final queueRestored = await state.lifecycle.queueList();
+    if (queueRestored.entries.map((e) => e.trackId).join(',') != '42,43,42') {
+      throw StateError(
+        'API v1 queue.list after remove mismatch: ${queueRestored.entries}',
+      );
+    }
+    final savedPage1 = await state.lifecycle.savedPage(start: '0', limit: '2');
+    if (savedPage1.total != '1' ||
+        savedPage1.hasMore ||
+        savedPage1.rows.length != 1 ||
+        savedPage1.rows.single !=
+            SavedRow(item: ItemRef('track', '42'), favorite: false)) {
+      throw StateError('Unexpected API v1 library.saved_page: $savedPage1');
+    }
+    await state.lifecycle.setSaved(false);
+    try {
+      await state.lifecycle.savedPage(
+        start: '0',
+        limit: '2',
+        revision: savedPage1.revision,
+      );
+      throw StateError('API v1 library.saved_page accepted stale_revision');
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_revision') rethrow;
+    }
+    final savedPageEmpty = await state.lifecycle.savedPage(
+      start: '0',
+      limit: '2',
+    );
+    if (savedPageEmpty.total != '0' || savedPageEmpty.rows.isNotEmpty) {
+      throw StateError(
+        'Unexpected API v1 empty library.saved_page: $savedPageEmpty',
+      );
+    }
+    await state.lifecycle.setSaved(true);
+
+    // ─── API v1 Wave 6 phase (queue.move/mode, playlists, bookmarks, settings) ───
+    // Reorder and restore queue order so downstream phases still see [42,43,42],
+    // set repeat=all (shuffle stays false), create/edit a playlist, add/remove
+    // bookmarks, and update API v1 settings; verify all persist across restart.
+    final qForMove = await state.lifecycle.queueList();
+    final movedForward = await state.lifecycle.moveQueueEntry(
+      qForMove.entries[1].entry,
+      before: qForMove.entries[0].entry,
+    );
+    if (!movedForward.changed) {
+      throw StateError('API v1 queue.move did not apply');
+    }
+    if ((await state.lifecycle.queueList()).entries
+            .map((e) => e.trackId)
+            .join(',') !=
+        '43,42,42') {
+      throw StateError('API v1 queue.move order mismatch');
+    }
+    final movedBack = await state.lifecycle.moveQueueEntry(
+      qForMove.entries[0].entry,
+      before: qForMove.entries[1].entry,
+    );
+    if (!movedBack.changed) {
+      throw StateError('API v1 queue.move restore did not apply');
+    }
+    final modeSet = await state.lifecycle.setQueueMode(repeat: 'all');
+    if (!modeSet.changed || modeSet.repeat != 'all') {
+      throw StateError('API v1 queue.mode(repeat: all) did not apply');
+    }
+    final createdPl = await state.lifecycle.createPlaylist('  Road  ');
+    final renamedPl = await state.lifecycle.renamePlaylist(
+      playlist: createdPl.playlist,
+      name: 'Trip',
+      revision: createdPl.revision,
+    );
+    final plAdded1 = await state.lifecycle.addPlaylistTrack(
+      playlist: createdPl.playlist,
+      trackId: '42',
+      revision: renamedPl.revision!,
+    );
+    final plAdded2 = await state.lifecycle.addPlaylistTrack(
+      playlist: createdPl.playlist,
+      trackId: '43',
+      revision: plAdded1.revision,
+    );
+    final plMoved = await state.lifecycle.movePlaylistEntry(
+      playlist: createdPl.playlist,
+      entry: plAdded2.entry,
+      before: plAdded1.entry,
+      revision: plAdded2.revision,
+    );
+    if (!plMoved.changed) {
+      throw StateError('API v1 playlist.move did not apply');
+    }
+    final plPage = await state.lifecycle.playlistPage(
+      playlist: createdPl.playlist,
+      revision: plMoved.revision!,
+      start: '0',
+      limit: '5',
+    );
+    if (plPage.rows.map((r) => r.trackId).join(',') != '43,42') {
+      throw StateError('API v1 playlist.page order mismatch: $plPage');
+    }
+    await state.lifecycle.removePlaylistEntry(
+      playlist: createdPl.playlist,
+      entry: plAdded2.entry,
+      revision: plMoved.revision!,
+    );
+    await state.lifecycle.addBookmark(
+      id: '1',
+      name: 'Opening',
+      edition: '10',
+      section: '2',
+      offset: '50',
+    );
+    await state.lifecycle.addBookmark(
+      id: '2',
+      name: 'Page Nine',
+      edition: '20',
+      page: '9',
+    );
+    if ((await state.lifecycle.bookmarkList(edition: '20'))
+            .bookmarks
+            .single
+            .id !=
+        '2') {
+      throw StateError('API v1 bookmark.list filter mismatch');
+    }
+    if (!(await state.lifecycle.removeBookmark('1')).changed) {
+      throw StateError('API v1 bookmark.remove(1) did not apply');
+    }
+    final currentSettings = await state.lifecycle.getSettings();
+    if (currentSettings.region != 'FR' ||
+        !currentSettings.disabledProviders.contains('2')) {
+      throw StateError(
+        'API v1 settings.get did not reflect DeviceSettings: $currentSettings',
+      );
+    }
+    final updatedSettings = await state.lifecycle.setSettings(
+      language: 'fr',
+      theme: 'graphite',
+    );
+    if (!updatedSettings.changed ||
+        updatedSettings.settings?.language != 'fr' ||
+        updatedSettings.settings?.theme != 'graphite') {
+      throw StateError('API v1 settings.set did not apply: $updatedSettings');
+    }
+
+    // Simulate a live backend load replacement while BloodShell holds the
+    // current load: seeking on the old load triggers stale_load -> automatic
+    // reattach onto the fresh load.
+    final preReplaceLoad = state.loadId;
+    final replacedSerial = await owner.replaceLoad();
+    if (replacedSerial != '${preReplaceLoad + 1}') {
+      throw StateError(
+        'Expected replaced load serial ${preReplaceLoad + 1}, got $replacedSerial',
+      );
+    }
+    final soughtAfterReplace = await state.send(
+      PlaybackCommand(
+        action: PlaybackAction.seek,
+        mediaId: state.currentMediaId,
+        loadId: state.loadId,
+        playing: false,
+        liked: false,
+        positionMs: 90000,
+      ),
+    );
+    if (soughtAfterReplace != null ||
+        state.loadId != preReplaceLoad + 1 ||
+        state.positionMs != 90000) {
+      throw StateError(
+        'Seek after load replacement failed: $soughtAfterReplace load=${state.loadId} pos=${state.positionMs}',
+      );
+    }
+    // Simulate background/resume reattachment preserving sought position and
+    // the replaced load.
+    await state.attach();
+    if (state.loadId != preReplaceLoad + 1 || state.positionMs != 90000) {
+      throw StateError(
+        'Resume lost load/position: load=${state.loadId} pos=${state.positionMs}',
+      );
+    }
+    gate(true);
+    final edit = state.send(
+      PlaybackCommand(
+        action: PlaybackAction.favorite,
+        mediaId: 'vehicoule-sillage',
+        playing: false,
+        liked: false,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    if (pending() != 1) throw StateError('Write did not reach native queue');
+    slot.value = const SizedBox.shrink();
+    await closed.future.timeout(const Duration(seconds: 10));
+    if (state.mounted || pending() != 1)
+      throw StateError('Expected disposal during queued edit');
+    gate(false);
+    await edit;
+    await state.shutdown.timeout(const Duration(seconds: 10));
+
+    final next = WireOwner(lib, 62, checkpoint: file.path);
+    final life = ShellLifecycle(
+      BridgeClient(next.exchange),
+      '62',
+      ItemRef('track', '42'),
+    );
+    try {
+      final restored = await life.resume();
+      if (!restored.favorite) throw StateError('Lost write after disposal');
+      if (restored.active?.positionMs != '90000') {
+        throw StateError(
+          'Lost seek after restart: ${restored.active?.positionMs}',
+        );
+      }
+      // The save survived the restart too.
+      if ((await next.deviceCheck(2, false))['saved'] != true) {
+        throw StateError('Lost save after restart');
+      }
+      // DeviceSettings survived the cold restart too.
+      final restoredSettings = await next.deviceCheck(2, false);
+      if (restoredSettings['region'] != 'FR' ||
+          restoredSettings['disabled'] != true) {
+        throw StateError('Lost DeviceSettings after restart: $restoredSettings');
+      }
+      // Wave 6 domains (queue.mode, playlist, bookmark, API v1 settings)
+      // survived the cold restart as well.
+      if ((await life.setQueueMode(repeat: 'all')).changed) {
+        throw StateError('Lost queue.mode(repeat: all) after restart');
+      }
+      final restoredPls = await life.playlistList();
+      if (restoredPls.playlists.length != 1 ||
+          restoredPls.playlists.single.name != 'Trip' ||
+          restoredPls.playlists.single.count != '1') {
+        throw StateError('Lost playlist after restart: ${restoredPls.playlists}');
+      }
+      final restoredPlPage = await life.playlistPage(
+        playlist: restoredPls.playlists.single.id,
+        revision: restoredPls.playlists.single.revision,
+        start: '0',
+        limit: '5',
+      );
+      if (restoredPlPage.rows.single.trackId != '42') {
+        throw StateError('Lost playlist row after restart: $restoredPlPage');
+      }
+      final restoredBms = await life.bookmarkList();
+      if (restoredBms.bookmarks.length != 1 ||
+          restoredBms.bookmarks.single.id != '2' ||
+          restoredBms.bookmarks.single.page != '9') {
+        throw StateError('Lost bookmark after restart: ${restoredBms.bookmarks}');
+      }
+      final restoredV1Settings = await life.getSettings();
+      if (restoredV1Settings.language != 'fr' ||
+          restoredV1Settings.theme != 'graphite' ||
+          restoredV1Settings.region != 'FR' ||
+          !restoredV1Settings.disabledProviders.contains('2')) {
+        throw StateError(
+          'Lost API v1 settings after restart: $restoredV1Settings',
+        );
+      }
+      // D30: unsave while playing keeps the favorite, load and position.
+      final load = restored.active!.load;
+      if (await next.setSaved(false) != 0) {
+        throw StateError('setSaved(false) while playing failed');
+      }
+      if ((await next.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Unsave did not apply');
+      }
+      final afterUnsave = await life.resume();
+      if (!afterUnsave.favorite) {
+        throw StateError('Unsave cleared the favorite');
+      }
+      if (afterUnsave.active?.load != load) {
+        throw StateError('Unsave replaced the active load');
+      }
+      if (afterUnsave.active?.positionMs != '90000') {
+        throw StateError(
+          'Unsave moved the position: ${afterUnsave.active?.positionMs}',
+        );
+      }
+    } finally {
+      await life.dispose();
+      await next.close();
+    }
+    // A cold restart restores saved == false, favorite == true, position 90000.
+    final verify = WireOwner(lib, 64, checkpoint: file.path);
+    final verifyLife = ShellLifecycle(
+      BridgeClient(verify.exchange),
+      '64',
+      ItemRef('track', '42'),
+    );
+    try {
+      final restored = await verifyLife.resume();
+      if (!restored.favorite) {
+        throw StateError('Cold restart lost the favorite');
+      }
+      if (restored.active?.positionMs != '90000') {
+        throw StateError(
+          'Cold restart lost the position: ${restored.active?.positionMs}',
+        );
+      }
+      if ((await verify.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Cold restart resurrected the save');
+      }
+      file.writeAsStringSync('invalid checkpoint', flush: true);
+      try {
+        await verifyLife.setFavorite(false);
+        throw StateError('Accepted failed save');
+      } on BridgeTransportException {
+        if (!(await verifyLife.resume()).favorite)
+          throw StateError('Failed rollback');
+      }
+      try {
+        await verifyLife.seek('120000');
+        throw StateError('Accepted failed seek save');
+      } on BridgeTransportException {
+        final rolledBack = await verifyLife.resume();
+        if (rolledBack.active?.positionMs != '90000') {
+          throw StateError(
+            'Failed seek rollback: ${rolledBack.active?.positionMs}',
+          );
+        }
+      }
+      // A damaged checkpoint also refuses the save and rolls the library back.
+      if (await verify.setSaved(true) != -4) {
+        throw StateError('Damaged checkpoint accepted a save');
+      }
+      if ((await verify.deviceCheck(2, false))['saved'] != false) {
+        throw StateError('Failed save was not rolled back');
+      }
+    } finally {
+      await verifyLife.dispose();
+      await verify.close();
+    }
+    try {
+      final invalid = WireOwner(lib, 63, checkpoint: file.path);
+      await invalid.close();
+      throw Exception('Opened corrupt file');
+    } on StateError catch (e) {
+      if (!e.toString().contains('start owner (4)')) rethrow;
+    }
+    if (file.readAsStringSync() != 'invalid checkpoint')
+      throw StateError('Replaced damaged file');
+    if (flutterErrors.isNotEmpty) {
+      throw StateError(
+        'Unexpected FlutterError during acceptance: '
+        '${flutterErrors.first.exceptionAsString()}',
+      );
+    }
+  } finally {
+    FlutterError.onError = prevOnError;
+    gate(false);
+    await owner.close();
+    dir.deleteSync(recursive: true);
+  }
+  const summary =
+      'PASS · audio, mediasession, queue skips, queue edit, queue mode, playlists, bookmarks, saved_page, save.set, settings, seek, load change, unsave, resume, disposal, restart, rollback, corruption';
+  debugPrint(summary);
+  slot.value = const Scaffold(
+    body: Center(
+      child: Text(summary),
+    ),
+  );
+}
+
+/// Audible playback & media session acceptance phase. On Android this drives
+/// the real AudioTrack + AudioManager + MediaSession + foreground service
+/// bridge; on macOS the real AVAudioEngine + MPNowPlayingInfoCenter +
+/// MPRemoteCommandCenter bridge. Both verify OS media controller → callback →
+/// Dart → Blood round-trips over the same bloodprobe/audio channels.
+Future<void> runAudioPhase(_BloodShellState state) async {
+  if (Platform.isAndroid) {
+    await runAndroidAudioPhase(state);
+  } else {
+    await runMacosAudioPhase(state);
+  }
+}
+
+Future<void> runAndroidAudioPhase(_BloodShellState state) async {
+  const audio = MethodChannel('bloodprobe/audio');
+
+  // Start audible playback through the shell's toggle command.
+  state.osSeekConfirmed = false;
+  state.osPauseReceived = false;
+  state.lastOsSeekTarget = null;
+  final toggled = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.toggle,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: false,
+      liked: state.liked,
+    ),
+  );
+  if (toggled != null || !state.playing) {
+    throw StateError('Toggle play failed: $toggled playing=${state.playing}');
+  }
+
+  // Verify real AudioTrack + MediaSession state after frames have flowed.
+  await Future<void>.delayed(const Duration(milliseconds: 600));
+  final status = await audio.invokeMethod<Map>('status');
+  if (status == null) throw StateError('Audio status returned null');
+  final playState = status['playState'] as int?;
+  final framesWritten = status['framesWritten'] as int?;
+  final sessionActive = status['sessionActive'] as bool?;
+  final playbackState = status['playbackState'] as int?;
+  final pos1 = status['positionMs'] as int?;
+  if (playState != 3) {
+    throw StateError('AudioTrack not PLAYSTATE_PLAYING(3): $playState');
+  }
+  if (framesWritten == null || framesWritten <= 0) {
+    throw StateError('AudioTrack framesWritten not positive: $framesWritten');
+  }
+  if (sessionActive != true) {
+    throw StateError('MediaSession not active: $sessionActive');
+  }
+  if (playbackState != 3) {
+    throw StateError('MediaSession not STATE_PLAYING(3): $playbackState');
+  }
+
+  // Verify the position advances while playing.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final status2 = await audio.invokeMethod<Map>('status');
+  final pos2 = status2?['positionMs'] as int?;
+  if (pos1 == null || pos2 == null || pos2 <= pos1) {
+    throw StateError('Position did not advance: $pos1 -> $pos2');
+  }
+
+  // Verify the foreground service is active while playing, then simulate the
+  // activity backgrounding: the AudioTrack frame stream must continue
+  // uninterrupted under the mediaPlayback foreground service.
+  final statusForeground = await audio.invokeMethod<Map>('status');
+  if (statusForeground?['foregroundActive'] != true) {
+    throw StateError(
+      'Foreground service not active while playing: ${statusForeground?['foregroundActive']}',
+    );
+  }
+  state.didChangeAppLifecycleState(AppLifecycleState.paused);
+  final framesBefore = status2?['framesWritten'] as int?;
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final statusBackground = await audio.invokeMethod<Map>('status');
+  final framesAfter = statusBackground?['framesWritten'] as int?;
+  if (framesBefore == null || framesAfter == null || framesAfter <= framesBefore) {
+    throw StateError(
+      'AudioTrack frames stalled while backgrounded: $framesBefore -> $framesAfter',
+    );
+  }
+  if (statusBackground?['foregroundActive'] != true) {
+    throw StateError('Foreground service dropped while backgrounded');
+  }
+  if (statusBackground?['playing'] != true) {
+    throw StateError('Playback stopped while backgrounded');
+  }
+
+  // Verify the MediaSession queue skip round-trips walk the real
+  // duplicate-occurrence queue: 42 -> 43 -> 42 (duplicate) -> 43 -> 42, each
+  // transition on a fresh load serial, with the MediaSession metadata and
+  // foreground-service notification following the track title.
+  await runSkipChain(state, audio);
+  if (!state.mounted || !state.playing) {
+    throw StateError('Skip chain broke Blood shell state');
+  }
+
+  // Trigger a real MediaSession transportControls.seekTo(95000) round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'seek',
+    'positionMs': 95000,
+  });
+  var seekOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSeekConfirmed && state.lastOsSeekTarget == 95000) {
+      seekOk = true;
+      break;
+    }
+  }
+  if (!seekOk) {
+    throw StateError(
+      'OS seekTo(95000) not confirmed by Blood: '
+      'confirmed=${state.osSeekConfirmed} target=${state.lastOsSeekTarget} '
+      'pos=${state.positionMs}',
+    );
+  }
+
+  // Trigger a real MediaSession transportControls.pause() round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'pause'});
+  var pauseOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osPauseReceived && !state.playing) {
+      pauseOk = true;
+      break;
+    }
+  }
+  if (!pauseOk) {
+    throw StateError(
+      'OS pause not reflected: received=${state.osPauseReceived} '
+      'playing=${state.playing}',
+    );
+  }
+  final statusPaused = await audio.invokeMethod<Map>('status');
+  if (statusPaused?['playbackState'] != 2) {
+    throw StateError(
+      'MediaSession not STATE_PAUSED(2): ${statusPaused?['playbackState']}',
+    );
+  }
+  if (statusPaused?['playing'] == true) {
+    throw StateError('AudioTrack still playing after OS pause');
+  }
+
+  // Verify focus duck (gain 0.2) and restore (gain 1.0).
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_duck',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusDuck = await audio.invokeMethod<Map>('status');
+  final duckGain = statusDuck?['gain'] as double?;
+  if (duckGain == null || (duckGain - 0.2).abs() > 0.001) {
+    throw StateError('Focus duck gain expected 0.2, got $duckGain');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_gain',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusGain = await audio.invokeMethod<Map>('status');
+  final restoredGain = statusGain?['gain'] as double?;
+  if (restoredGain == null || (restoredGain - 1.0).abs() > 0.001) {
+    throw StateError('Focus restore gain expected 1.0, got $restoredGain');
+  }
+
+  final finalStatus = await audio.invokeMethod<Map>('status');
+  debugPrint(
+    'Android audio verified: framesWritten=${finalStatus?['framesWritten']} '
+    'playState=${finalStatus?['playState']} '
+    'sessionActive=${finalStatus?['sessionActive']} '
+    'playbackState=${finalStatus?['playbackState']} '
+    'pos=${state.positionMs} gain=${finalStatus?['gain']}',
+  );
+}
+
+Future<void> runMacosAudioPhase(_BloodShellState state) async {
+  const audio = MethodChannel('bloodprobe/audio');
+
+  // Start audible playback through the shell's toggle command; the macOS
+  // bridge starts a real AVAudioEngine source node.
+  state.osSeekConfirmed = false;
+  state.osPauseReceived = false;
+  state.osSkipNextReceived = false;
+  state.osSkipPreviousReceived = false;
+  state.lastOsSeekTarget = null;
+  final toggled = await state.send(
+    PlaybackCommand(
+      action: PlaybackAction.toggle,
+      mediaId: 'vehicoule-sillage',
+      loadId: state.loadId,
+      playing: false,
+      liked: state.liked,
+    ),
+  );
+  if (toggled != null || !state.playing) {
+    throw StateError('macOS toggle play failed: $toggled playing=${state.playing}');
+  }
+
+  // Verify real AVAudioEngine + MPNowPlayingInfoCenter state after frames flowed.
+  await Future<void>.delayed(const Duration(milliseconds: 600));
+  final status = await audio.invokeMethod<Map>('status');
+  if (status == null) throw StateError('macOS audio status returned null');
+  final playState = status['playState'] as int?;
+  final framesWritten = status['framesWritten'] as int?;
+  final sessionActive = status['sessionActive'] as bool?;
+  final playbackState = status['playbackState'] as int?;
+  final nowPlayingTitle = status['nowPlayingTitle'] as String?;
+  final pos1 = status['positionMs'] as int?;
+  final engineError = status['engineError'];
+  if (playState != 3) {
+    throw StateError('AVAudioEngine not playing(3): $playState $engineError');
+  }
+  if (framesWritten == null || framesWritten <= 0) {
+    throw StateError('AVAudioEngine framesWritten not positive: $framesWritten $engineError');
+  }
+  if (sessionActive != true) {
+    throw StateError('macOS now-playing session not active: $sessionActive');
+  }
+  if (playbackState != 3) {
+    throw StateError('macOS playbackState not playing(3): $playbackState');
+  }
+  if (nowPlayingTitle != 'Sillage') {
+    throw StateError('MPNowPlayingInfoCenter title missing: $nowPlayingTitle');
+  }
+
+  // Verify the position advances while playing.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  final status2 = await audio.invokeMethod<Map>('status');
+  final pos2 = status2?['positionMs'] as int?;
+  if (pos1 == null || pos2 == null || pos2 <= pos1) {
+    throw StateError('macOS position did not advance: $pos1 -> $pos2');
+  }
+
+  // Trigger a real changePlaybackPosition(95000) round-trip through Blood.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'seek',
+    'positionMs': 95000,
+  });
+  var seekOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osSeekConfirmed && state.lastOsSeekTarget == 95000) {
+      seekOk = true;
+      break;
+    }
+  }
+  if (!seekOk) {
+    throw StateError(
+      'macOS seek(95000) not confirmed by Blood: '
+      'confirmed=${state.osSeekConfirmed} target=${state.lastOsSeekTarget} '
+      'pos=${state.positionMs}',
+    );
+  }
+
+  // Trigger a real pauseCommand round-trip.
+  await audio.invokeMethod<void>('dispatchSessionEvent', {'action': 'pause'});
+  var pauseOk = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    if (state.osPauseReceived && !state.playing) {
+      pauseOk = true;
+      break;
+    }
+  }
+  if (!pauseOk) {
+    throw StateError(
+      'macOS pause not reflected: received=${state.osPauseReceived} '
+      'playing=${state.playing}',
+    );
+  }
+  final statusPaused = await audio.invokeMethod<Map>('status');
+  if (statusPaused?['playbackState'] != 2) {
+    throw StateError(
+      'macOS playbackState not paused(2): ${statusPaused?['playbackState']}',
+    );
+  }
+  if (statusPaused?['playing'] == true) {
+    throw StateError('AVAudioEngine still playing after OS pause');
+  }
+
+  // Verify focus duck (gain 0.2) and restore (gain 1.0).
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_duck',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusDuck = await audio.invokeMethod<Map>('status');
+  final duckGain = statusDuck?['gain'] as double?;
+  if (duckGain == null || (duckGain - 0.2).abs() > 0.001) {
+    throw StateError('Focus duck gain expected 0.2, got $duckGain');
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': 'focus_gain',
+  });
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  final statusGain = await audio.invokeMethod<Map>('status');
+  final restoredGain = statusGain?['gain'] as double?;
+  if (restoredGain == null || (restoredGain - 1.0).abs() > 0.001) {
+    throw StateError('Focus restore gain expected 1.0, got $restoredGain');
+  }
+
+  // Verify the nextTrack/previousTrack skip round-trips walk the real
+  // duplicate-occurrence queue: 42 -> 43 -> 42 (duplicate) -> 43 -> 42, each
+  // transition on a fresh load serial, with MPNowPlayingInfoCenter following
+  // the track title.
+  await runSkipChain(state, audio);
+
+  final finalStatus = await audio.invokeMethod<Map>('status');
+  debugPrint(
+    'macOS audio verified: framesWritten=${finalStatus?['framesWritten']} '
+    'playState=${finalStatus?['playState']} '
+    'sessionActive=${finalStatus?['sessionActive']} '
+    'playbackState=${finalStatus?['playbackState']} '
+    'nowPlayingTitle=${finalStatus?['nowPlayingTitle']} '
+    'pos=${state.positionMs} gain=${finalStatus?['gain']}',
+  );
+}
+
+/// Drives one real OS queue skip through the media session bridge and verifies
+/// the Blood-confirmed track id and load serial transition plus the native
+/// now-playing title. The skip must land on [expectedTrackId] with the load
+/// serial advanced by exactly one and the native bridge publishing
+/// [expectedTitle].
+Future<void> runOsSkip(
+  _BloodShellState state,
+  MethodChannel audio,
+  bool next,
+  String expectedTrackId,
+  String expectedMediaId,
+  String expectedTitle,
+) async {
+  final priorLoad = state.loadId;
+  final priorTrack = state.currentTrackId;
+  if (next) {
+    state.osSkipNextReceived = false;
+  } else {
+    state.osSkipPreviousReceived = false;
+  }
+  await audio.invokeMethod<void>('dispatchSessionEvent', {
+    'action': next ? 'skip_next' : 'skip_previous',
+  });
+  // Wait for the OS event to reach the shell and the Blood confirmation
+  // (including the native metadata push) to settle.
+  var confirmed = false;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final received = next
+        ? state.osSkipNextReceived
+        : state.osSkipPreviousReceived;
+    if (received && !state.busy) {
+      confirmed = true;
+      break;
+    }
+  }
+  if (!confirmed) {
+    throw StateError(
+      'OS skip ${next ? 'next' : 'previous'} not confirmed by Blood',
+    );
+  }
+  if (state.currentTrackId != expectedTrackId ||
+      state.currentMediaId != expectedMediaId) {
+    throw StateError(
+      'Skip landed on track ${state.currentTrackId} (${state.currentMediaId}), '
+      'expected $expectedTrackId ($expectedMediaId)',
+    );
+  }
+  if (state.loadId != priorLoad + 1) {
+    throw StateError(
+      'Skip did not advance the load serial: $priorLoad -> ${state.loadId}',
+    );
+  }
+  // The native bridge must publish the new track title through the real OS
+  // media session / now-playing center.
+  String? title;
+  for (var i = 0; i < 60; i++) {
+    final status = await audio.invokeMethod<Map>('status');
+    title = status?['nowPlayingTitle'] as String?;
+    if (title == expectedTitle) break;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  if (title != expectedTitle) {
+    throw StateError('Native now-playing title $title, expected $expectedTitle');
+  }
+  debugPrint(
+    'OS skip verified: $priorTrack -> $expectedTrackId '
+    'load $priorLoad -> ${state.loadId} title=$title',
+  );
+  // Let PlaybackShell's 300ms AnimatedSwitcher (keyed on mediaId in the
+  // upstream shell) finish its outgoing transition before a duplicate
+  // occurrence of the same mediaId can re-enter the Stack.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+}
+
+/// Exercises the real duplicate-occurrence queue chain through the OS media
+/// session bridge: skipToNext 42 -> 43 "Lisière", skipToNext 43 -> 42
+/// (duplicate occurrence), skipToPrevious back to 43, skipToPrevious back to
+/// 42 "Sillage". Every transition must confirm over API v1 playback.next /
+/// playback.previous on a fresh load serial with the native now-playing title
+/// following along.
+Future<void> runSkipChain(_BloodShellState state, MethodChannel audio) async {
+  if (state.currentTrackId != '42') {
+    throw StateError(
+      'Skip chain must start on track 42, got ${state.currentTrackId}',
+    );
+  }
+  await runOsSkip(state, audio, true, '43', 'vehicoule-lisiere', 'Lisière');
+  await runOsSkip(state, audio, true, '42', 'vehicoule-sillage', 'Sillage');
+  await runOsSkip(state, audio, false, '43', 'vehicoule-lisiere', 'Lisière');
+  await runOsSkip(state, audio, false, '42', 'vehicoule-sillage', 'Sillage');
+}

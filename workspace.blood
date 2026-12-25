@@ -1,0 +1,1 @@
+Workspace { toolchain: "0.0.22", members: ["core", "app", "storage", "probes/storage", "probes/render", "probes/bridge", "probes/compat", "probes/providers", "probes/media"] }

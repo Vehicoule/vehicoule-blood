@@ -1,0 +1,45 @@
+namespace rendercheck
+
+/// Interactive and offscreen runs share the same scene, artwork and initial state.
+priv fn mac_library(light: bool, french: bool, path: Option<str>, smoke: bool) -> u8 needs { ui.WindowHost } {
+    let mode: ui.SurfaceMode = if path.is_some() { .Headless {} } else { .Standard {} }
+    let sh = ui.Window.open(412.0, 800.0, "Vehicoule", if light { .Light } else { .Dark }, mode)
+    if !sh.is_open() { return 30 }
+    defer sh.close()
+    let rgba = cover_rgba()
+    let cover = sh.upload_image(rgba.view_of(), 144, 144)
+    if cover.is_none() { return 31 }
+    defer sh.release_image(cover)
+    let sea = sea_at(1, false)
+    let square = Vec.with_capacity<u8>(180 * 180 * 4)
+    for y in 0..180 {
+        let start = (y * 320 + 16) * 4
+        for byte in sea.view_of()[start..start + 180 * 4] { square.push(byte) }
+    }
+    let coast = sh.upload_image(square.view_of(), 180, 180)
+    if coast.is_none() { return 31 }
+    defer sh.release_image(coast)
+    let sample = music_fixture(light, french, cover, coast) catch { vehicoule.SourceConflict { .. } => return 32, vehicoule.QueueExhausted {} => return 32 }
+    let scene = ui.Scene.open<MusicAction>(128, 412.0, 800.0)
+    if path is .Some(file) {
+        let kind = scene.step_host(sample, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        if !sh.screenshot(file) { return 33 }
+        return 0
+    }
+    if smoke {
+        let kind = scene.step_host(sample, mut sh)
+        let _ = sh.present(mut scene, kind, false)
+        let button = ui.key("music").child("player").child("transport")
+        let .Some(r) = scene.rect_of(button) else { return 34 }
+        // Native host pointer coordinates use sixteenths of a point.
+        let x = ((r.x + r.w * 0.5) * 16.0).to_i32()
+        let y = ((r.y + r.h * 0.5) * 16.0).to_i32()
+        for event in [ui.engine.EV_DOWN, ui.engine.EV_UP, ui.engine.EV_QUIT] {
+            if !sh.post_event(event, 0, x, y) { return 35 }
+        }
+    }
+    sh.run_app(mut scene, mut sample, 16u64)
+    if smoke && sample.model.active().is_some() { return 36 }
+    0
+}

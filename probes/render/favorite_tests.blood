@@ -1,0 +1,198 @@
+namespace rendercheck
+
+@derive(Copy, Eq)
+priv enum FavMsg { Toggle(u64) }
+
+priv struct FavApp {
+    labels: FavoriteLabels
+    theme: ui.tokens.Theme
+    first: bool
+    second: bool
+    duplicate: bool = false
+}
+
+priv fn en_labels() -> FavoriteLabels {
+    FavoriteLabels { add: "Add to favorites", remove: "Remove from favorites" }
+}
+
+priv fn fr_labels() -> FavoriteLabels {
+    FavoriteLabels { add: "Ajouter aux favoris", remove: "Retirer des favoris" }
+}
+
+/// Row keys stay distinct even when both actions target the same recording.
+priv fn fav_draw(s: FavApp, mut v: ui.View<FavMsg>) {
+    v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("row0", ui.Box { h: .Fixed(FAVORITE_PT) }) { mut v =>
+            favorite_toggle(mut v, "fav0", s.first, s.labels, s.theme, FavMsg.Toggle(0u64))
+        }
+        v.row("row1", ui.Box { h: .Fixed(FAVORITE_PT) }) { mut v =>
+            let selected = if s.duplicate { s.first } else { s.second }
+            let recording = if s.duplicate { 0u64 } else { 1u64 }
+            favorite_toggle(mut v, "fav1", selected, s.labels, s.theme, FavMsg.Toggle(recording))
+        }
+    }
+}
+
+priv fn fav_on(mut s: FavApp, move msg: FavMsg, move cmds: ui.Cmds<FavMsg>) -> ui.Cmds<FavMsg> {
+    match msg {
+        .Toggle(i) => {
+            if i == 0u64 { s.first = !s.first } else { s.second = !s.second }
+        }
+    }
+    cmds
+}
+
+priv fn fav_toggle_id(row: str, key: str) -> ui.Id {
+    ui.Id.root().child("rows").child(row).child(key)
+}
+
+priv fn fav_action_id(row: str, key: str) -> ui.Id {
+    fav_toggle_id(row, key).child("action")
+}
+
+priv fn fav_heart_id(row: str, key: str) -> ui.Id {
+    fav_toggle_id(row, key).child("overlay").child("heart")
+}
+
+priv fn fav_open(app: FavApp, mut sh: ui.FakeShell) -> ui.Scene<FavMsg> {
+    let w = ui.Scene.open<FavMsg>(64, 400.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fav_draw)
+    w
+}
+
+priv fn fav_center(w: ui.Scene<FavMsg>, id: ui.Id) -> (f32, f32) {
+    let .Some(ix) = w.slab.shown.find(id) else {
+        assert false
+        return (0.0, 0.0)
+    }
+    let r = w.slab.shown.presented[ix]
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// The symbol name the heart node declared this frame ("heart" or "heart.fill").
+priv fn fav_symbol(w: ui.Scene<FavMsg>, id: ui.Id) -> str {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[ix.to_u64()].to_u64()
+    let len = w.slab.v.decl.text_len[ix.to_u64()].to_u64()
+    let bytes = w.slab.v.decl.bytes.view_of()
+    if at + len > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes[at..at + len]) catch { std.Malformed { .. } => "<invalid UTF-8>" }
+}
+
+priv fn fav_bg(w: ui.Scene<FavMsg>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
+    w.slab.v.decl.style_of(ix.to_u64()).bg
+}
+
+priv fn fav_flags(w: ui.Scene<FavMsg>, id: ui.Id) -> u8 {
+    if w.a11y.node(id) is .Some(sem) { sem.flags } else { 0u8 }
+}
+
+priv fn fav_click(mut w: ui.Scene<FavMsg>, mut app: FavApp, mut sh: ui.FakeShell, x: f32, y: f32) {
+    w.input_with(mut app, ui.Input.Down { x, y }, fav_draw, fav_on)
+    w.input_with(mut app, ui.Input.Up { x, y }, fav_draw, fav_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fav_draw)
+}
+
+priv fn fav_key(mut w: ui.Scene<FavMsg>, mut app: FavApp, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut app, ui.Input.Key { key, mods: ui.Mods {} }, fav_draw, fav_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fav_draw)
+}
+
+/// Rendering contract in one theme and locale: two 56 x 56 occurrences, localized labels,
+/// selected state in semantics, symbol and fill.
+priv fn fav_render_check(move labels: FavoriteLabels, add_say: str, remove_say: str, theme: ui.tokens.Theme) {
+    let app = FavApp { labels, theme, first: false, second: true }
+    let sh = ui.FakeShell {}
+    let w = fav_open(app, mut sh)
+    for pair in [["row0", "fav0"], ["row1", "fav1"]] {
+        let toggle = fav_toggle_id(pair[0], pair[1])
+        let action = fav_action_id(pair[0], pair[1])
+        let .Some(tix) = w.slab.shown.find(toggle) else {
+            assert false
+            return
+        }
+        let trect = w.slab.shown.presented[tix]
+        assert trect.w == 56.0 && trect.h == 56.0
+        let .Some(ax) = w.slab.shown.find(action) else {
+            assert false
+            return
+        }
+        let arect = w.slab.shown.presented[ax]
+        assert arect.w == 56.0 && arect.h == 56.0
+        assert w.slab.v.decl.find(fav_heart_id(pair[0], pair[1])) is .Some(_)
+    }
+    // Occurrence 0 is unselected, occurrence 1 selected: labels, state, glyph and fill follow.
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "$add_say, button"
+    assert w.a11y.speak(fav_action_id("row1", "fav1")) == "$remove_say, button, selected"
+    assert (fav_flags(w, fav_action_id("row0", "fav0")) & ui.SELECTED) == 0u8
+    assert (fav_flags(w, fav_action_id("row1", "fav1")) & ui.SELECTED) != 0u8
+    assert fav_symbol(w, fav_heart_id("row0", "fav0")) == "heart"
+    assert fav_symbol(w, fav_heart_id("row1", "fav1")) == "heart.fill"
+    assert fav_bg(w, fav_action_id("row0", "fav0")) != fav_bg(w, fav_action_id("row1", "fav1"))
+}
+
+test "favorite toggle renders two 56 pt occurrences with localized labels and selected state in both themes" {
+    fav_render_check(move en_labels(), "Add to favorites", "Remove from favorites", ui.tokens.Theme.Light)
+    fav_render_check(move en_labels(), "Add to favorites", "Remove from favorites", ui.tokens.Theme.Dark)
+    fav_render_check(move fr_labels(), "Ajouter aux favoris", "Retirer des favoris", ui.tokens.Theme.Light)
+    fav_render_check(move fr_labels(), "Ajouter aux favoris", "Retirer des favoris", ui.tokens.Theme.Dark)
+}
+
+test "distinct recordings have independent favorites" {
+    let app = FavApp { labels: en_labels(), theme: ui.tokens.Theme.Light, first: false, second: false }
+    let sh = ui.FakeShell {}
+    let w = fav_open(app, mut sh)
+    let (x0, y0) = fav_center(w, fav_action_id("row0", "fav0"))
+    let (x1, y1) = fav_center(w, fav_action_id("row1", "fav1"))
+    assert y1 > y0
+
+    fav_click(mut w, mut app, mut sh, x0, y0)
+    assert app.first && !app.second
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "Remove from favorites, button, selected"
+    assert w.a11y.speak(fav_action_id("row1", "fav1")) == "Add to favorites, button"
+
+    fav_click(mut w, mut app, mut sh, x1, y1)
+    assert app.first && app.second
+    assert w.a11y.speak(fav_action_id("row1", "fav1")) == "Remove from favorites, button, selected"
+
+    fav_click(mut w, mut app, mut sh, x0, y0)
+    assert !app.first && app.second
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "Add to favorites, button"
+
+    // A press outside both occurrences activates nothing.
+    fav_click(mut w, mut app, mut sh, 390.0, 190.0)
+    assert !app.first && app.second
+}
+
+test "duplicates share a favorite and keep separate focus across locale changes" {
+    let app = FavApp { labels: en_labels(), theme: ui.tokens.Theme.Dark, first: false, second: false, duplicate: true }
+    let sh = ui.FakeShell {}
+    let w = fav_open(app, mut sh)
+
+    fav_key(mut w, mut app, mut sh, ui.KeyIn.Tab)
+    assert w.focused() == fav_action_id("row0", "fav0")
+
+    // Enter emits the occurrence's typed action; the label changes but the key keeps focus.
+    fav_key(mut w, mut app, mut sh, ui.KeyIn.Enter)
+    assert app.first
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "Remove from favorites, button, selected"
+    assert w.focused() == fav_action_id("row0", "fav0")
+
+    // Switching locale relabels both occurrences without moving focus.
+    app.labels = fr_labels()
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fav_draw)
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "Retirer des favoris, button, selected"
+    assert w.a11y.speak(fav_action_id("row1", "fav1")) == "Retirer des favoris, button, selected"
+    assert w.focused() == fav_action_id("row0", "fav0")
+
+    fav_key(mut w, mut app, mut sh, ui.KeyIn.Tab)
+    assert w.focused() == fav_action_id("row1", "fav1")
+    fav_key(mut w, mut app, mut sh, ui.KeyIn.Enter)
+    assert !app.first
+    assert w.a11y.speak(fav_action_id("row1", "fav1")) == "Ajouter aux favoris, button"
+    assert w.a11y.speak(fav_action_id("row0", "fav0")) == "Ajouter aux favoris, button"
+    assert w.focused() == fav_action_id("row1", "fav1")
+}

@@ -1,0 +1,121 @@
+namespace app
+
+/// What one successful LRCLIB record means for the timed lyrics workflow.
+/// Unsynced, instrumental and missing records are explicit outcomes: no
+/// timeline is built for them and no timings are ever invented.
+@derive(Eq)
+pub enum ProviderLyrics {
+    /// syncedLyrics parsed into a timeline. word_sync carries the record's
+    /// hasWordSync flag; enhanced-LRC word tags inside the text are parsed
+    /// into the timeline's words by vehicoule.Lyrics.parse_lrc.
+    Synced { timeline: vehicoule.Lyrics, word_sync: bool }
+    /// Only plainLyrics arrived. The text is returned unchanged; it carries
+    /// no timings and none are invented.
+    Unsynced { text: str }
+    /// The record is marked instrumental: it has no lyrics by definition.
+    Instrumental
+    /// Neither plain nor synced lyrics and no instrumental marker.
+    Missing
+}
+
+/// The outcome of adapting one LRCLIB payload into the lyrics workflow.
+@derive(Eq)
+pub enum ProviderLyricsReply {
+    /// Stale request, unexpected provider, or a load that is no longer the
+    /// active music load. Nothing was decoded, applied or advanced.
+    Ignored
+    /// The chain advanced; contact this provider next.
+    Fetch { request: LyricsRequest, provider: vehicoule.Provider }
+    /// Synced lyrics were applied to this load; word_sync is the record's
+    /// hasWordSync flag.
+    Applied { load: vehicoule.Load, word_sync: bool }
+    /// Only plain lyrics exist for this load. The chain stops and the text
+    /// is returned for display; no timings were invented.
+    Unsynced { load: vehicoule.Load, text: str }
+    /// The record is instrumental: the chain stops, no lyrics exist.
+    Instrumental { load: vehicoule.Load }
+    /// The chain ended with this typed outcome.
+    Ended { load: vehicoule.Load, failure: LyricsFailure }
+}
+
+// Projection of vehicoule-contract LyricsOutput after the host has
+// validated the envelope and matched the track. Ignore metadata extensions.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LyricsPayload {
+    priv instrumental: bool
+    priv has_word_sync: Option<bool>
+    priv synced_lyrics: Option<str>
+    priv plain_lyrics: Option<str>
+}
+
+pub fn parse_provider_lyrics(payload: str) -> ProviderLyrics fails { std.json.Bad, vehicoule.LrcTooLarge } {
+    if payload.len() > 1048576 {
+        fail std.json.Bad { at: 0, expected: "lyrics payload up to 1 MiB", found: .End }
+    }
+    let record: LyricsPayload = std.json.decode(payload)?
+    if record.instrumental { return .Instrumental }
+    let word_sync = record.has_word_sync ?? false
+    let synced = record.synced_lyrics
+    if move synced is .Some(text) {
+        if !text.trim().is_empty() {
+            let timeline = vehicoule.Lyrics.parse_lrc(text)?
+            if !timeline.lines().is_empty() { return .Synced { timeline, word_sync } }
+        }
+    }
+    let plain = record.plain_lyrics
+    if move plain is .Some(text) {
+        if plain_within_bounds(text) { return .Unsynced { text } }
+    }
+    .Missing
+}
+
+/// Map a coordinator chain reply onto the provider reply, tagging applied
+/// lyrics with the payload's word-sync flag.
+priv fn provider_lyrics_reply(reply: LyricsReply, word_sync: bool) -> ProviderLyricsReply {
+    match reply {
+        .Ignored => .Ignored
+        .Fetch { request, provider } => .Fetch { request, provider }
+        .Applied { load } => .Applied { load, word_sync }
+        .Ended { load, failure } => .Ended { load, failure }
+    }
+}
+
+/// Adapt one successful LRCLIB payload into the lyrics workflow. The callback
+/// is guarded like any provider reply: a stale request, an unexpected
+/// provider, or a load that is no longer the active music load is Ignored
+/// before the payload is decoded. Synced lyrics are applied to the load with
+/// the word-sync flag preserved; unsynced and instrumental records stop the
+/// chain with their explicit outcome and no invented timings; a record with
+/// no usable lyrics advances the fallback chain as Unavailable, and an
+/// oversized synced source does the same, as the text workflow does.
+///
+/// Fails std.json.Bad on a malformed payload; the contract error mapping owns
+/// that failure.
+pub fn Application.receive_provider_lyrics(mut app: Application, mut coordinator: LyricsCoordinator, request: LyricsRequest, provider: vehicoule.Provider, payload: str) -> ProviderLyricsReply fails { std.json.Bad } {
+    if !accept_lyrics(app, mut coordinator, request, provider) { return .Ignored }
+    let classified = try {
+        parse_provider_lyrics(payload)?
+    } catch {
+        vehicoule.LrcTooLarge { .. } => return provider_lyrics_reply(app.lyrics_failed(mut coordinator, request, provider, .Unavailable), false)
+        _ => ?
+    }
+    match classified {
+        .Synced { timeline, word_sync } => {
+            let _ = app.set_lyrics(request.load, move timeline)
+            let _ = coordinator.cancel(request)
+            .Applied { load: request.load, word_sync }
+        }
+        .Unsynced { text } => {
+            app.lyrics = .None
+            let _ = coordinator.cancel(request)
+            .Unsynced { load: request.load, text }
+        }
+        .Instrumental => {
+            app.lyrics = .None
+            let _ = coordinator.cancel(request)
+            .Instrumental { load: request.load }
+        }
+        .Missing => provider_lyrics_reply(app.lyrics_failed(mut coordinator, request, provider, .Unavailable), false)
+    }
+}

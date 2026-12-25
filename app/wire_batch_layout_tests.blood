@@ -1,0 +1,234 @@
+namespace app
+
+priv fn wire_batch_layout_cmd(id: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn wire_batch_layout_hello(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+}
+
+priv fn wire_batch_layout_attach(id: u64) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+}
+
+priv fn wire_batch_layout_session() -> WireSession {
+    let w = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(6)))
+    let _ = w.dispatch(wire_batch_layout_hello(1))
+    let _ = w.dispatch(wire_batch_layout_attach(2))
+    w
+}
+
+priv fn wire_batch_layout_error(data: str, expected: WireDecodeError) -> bool {
+    let result = try WireCommand.decode(data)
+    match result {
+        .Err(actual) => actual == expected,
+        .Ok(_) => false
+    }
+}
+
+priv fn wire_batch_layout_args(count: u64) -> str {
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let id = ""
+        id.push_u64(i + 1)
+        let quoted = "\""
+        quoted.push(id)
+        quoted.push("\"")
+        ids.push(move quoted)
+    }
+    let joined = std.text.join(ids, ",")
+    "{\"track_ids\":[${joined}]}"
+}
+
+test "wire queue.enqueue_many decodes duplicates and enforces strict batch bounds" {
+    let decoded = WireCommand.decode(wire_batch_layout_cmd(7, "queue.enqueue_many", "{\"track_ids\":[\"42\",\"7\",\"42\"]}"))?
+    let .QueueEnqueueMany { args } = decoded.op else { fail NotFound {} }
+    assert args.track_ids.len() == 3
+    assert args.track_ids[0] == 42 && args.track_ids[1] == 7 && args.track_ids[2] == 42
+
+    let single = WireCommand.decode(wire_batch_layout_cmd(8, "queue.enqueue_many", "{\"track_ids\":[\"18446744073709551615\"]}"))?
+    let .QueueEnqueueMany { args: single_args } = single.op else { fail NotFound {} }
+    assert single_args.track_ids.len() == 1 && single_args.track_ids[0] == std.u64.MAX
+
+    let largest = WireCommand.decode(wire_batch_layout_cmd(9, "queue.enqueue_many", wire_batch_layout_args(64)))?
+    let .QueueEnqueueMany { args: largest_args } = largest.op else { fail NotFound {} }
+    assert largest_args.track_ids.len() == 64
+    assert largest_args.track_ids[0] == 1 && largest_args.track_ids[63] == 64
+
+    for malformed in [
+        "{}",
+        "{\"track_ids\":null}",
+        "{\"track_ids\":{}}",
+        "{\"track_ids\":[]}",
+        wire_batch_layout_args(65),
+        "{\"track_ids\":[1]}",
+        "{\"track_ids\":[null]}",
+        "{\"track_ids\":[[\"1\"]]}",
+        "{\"track_ids\":[\"01\"]}",
+        "{\"track_ids\":[\"-1\"]}",
+        "{\"track_ids\":[\"1\",\"\"]}",
+        "{\"track_ids\":[\"1\"],\"extra\":true}"
+    ] {
+        let expected = if malformed.contains("extra") { WireDecodeError.UnknownField } else { WireDecodeError.Malformed }
+        assert wire_batch_layout_error(wire_batch_layout_cmd(10, "queue.enqueue_many", malformed), expected)
+    }
+    assert wire_batch_layout_error(
+        wire_batch_layout_cmd(11, "queue.enqueue_many", "{\"track_ids\":[\"1\"],\"track_ids\":[\"2\"]}"),
+        WireDecodeError.DuplicateField
+    )
+    assert wire_batch_layout_error(
+        wire_batch_layout_cmd(12, "queue.enqueue_many", "{\"track_ids\":[\"18446744073709551616\"]}"),
+        WireDecodeError.Overflow
+    )
+}
+
+test "wire queue.enqueue_many emits one first-entry change and preserves duplicates" {
+    let w = wire_batch_layout_session()
+    let replies = w.dispatch(wire_batch_layout_cmd(3, "queue.enqueue_many", "{\"track_ids\":[\"42\",\"7\",\"42\"]}"))
+    assert replies.len() == 2
+    let change = "\"change\":{\"kind\":\"enqueued\",\"entry\":{\"session\":\"6\",\"serial\":\"1\"},\"track_id\":\"42\",\"queue_len\":\"3\"}"
+    assert replies[0].contains(change)
+    assert replies[1].contains("\"kind\":\"event\"")
+    assert replies[1].contains("\"seq\":\"1\"")
+    assert replies[1].contains(change)
+
+    let queue = w.model.queue()
+    assert queue.len() == 3
+    assert queue[0].serial_number() == 1 && queue[1].serial_number() == 2 && queue[2].serial_number() == 3
+    assert queue[0] != queue[1] && queue[0] != queue[2] && queue[1] != queue[2]
+    assert w.model.queued_track(queue[0]) == .Some(vehicoule.Recording { id: 42 })
+    assert w.model.queued_track(queue[1]) == .Some(vehicoule.Recording { id: 7 })
+    assert w.model.queued_track(queue[2]) == .Some(vehicoule.Recording { id: 42 })
+
+    // The legacy single enqueue is unchanged and consumes only the next seq.
+    let single = w.dispatch(wire_batch_layout_cmd(4, "queue.enqueue", "{\"track_id\":\"9\"}"))
+    assert single.len() == 2
+    assert single[0].contains("\"entry\":{\"session\":\"6\",\"serial\":\"4\"},\"track_id\":\"9\",\"queue_len\":\"4\"")
+    assert single[1].contains("\"seq\":\"2\"")
+}
+
+test "wire queue.enqueue_many rejects malformed input and exhaustion without partial mutation" {
+    let w = wire_batch_layout_session()
+    let malformed = w.dispatch(wire_batch_layout_cmd(3, "queue.enqueue_many", "{\"track_ids\":[]}"))
+    assert malformed.len() == 1 && malformed[0].contains("\"error\":\"malformed\"")
+    assert w.model.queue().is_empty()
+    let valid = w.dispatch(wire_batch_layout_cmd(4, "queue.enqueue_many", "{\"track_ids\":[\"8\"]}"))
+    assert valid.len() == 2 && valid[1].contains("\"seq\":\"1\"")
+
+    let source = vehicoule.Sessions.new(6)
+    let _ = source.enqueue(vehicoule.Recording { id: 5 })?
+    let encoded = source.encode()
+    let near = encoded.replace("\"last_entry\":1", "\"last_entry\":18446744073709551614")
+    assert near != encoded
+    let exhausted = WireSession.new(Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(near, 6)?))
+    let _ = exhausted.dispatch(wire_batch_layout_hello(1))
+    let _ = exhausted.dispatch(wire_batch_layout_attach(2))
+    let before = exhausted.model.sessions_view().encode()
+    let refused = exhausted.dispatch(wire_batch_layout_cmd(3, "queue.enqueue_many", "{\"track_ids\":[\"8\",\"9\"]}"))
+    assert refused.len() == 1 && refused[0].contains("\"error\":\"not_ready\"")
+    assert exhausted.model.sessions_view().encode() == before
+    assert exhausted.model.queue().len() == 1
+
+    // A failed batch emits no event and consumes no event sequence number.
+    let favorite = exhausted.dispatch(wire_batch_layout_cmd(4, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"5\"},\"value\":true}"))
+    assert favorite.len() == 2 && favorite[1].contains("\"seq\":\"1\"")
+}
+
+test "wire bookmark layout decoding is optional canonical and page-only" {
+    let legacy = WireCommand.decode(wire_batch_layout_cmd(7, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\"}"))?
+    let .BookmarkAdd { args: legacy_args } = legacy.op else { fail NotFound {} }
+    assert legacy_args.location == .Page { page: 3 }
+
+    let zero = WireCommand.decode(wire_batch_layout_cmd(8, "bookmark.add", "{\"id\":\"2\",\"name\":\"B\",\"edition\":\"7\",\"page\":\"4\",\"layout\":\"0\"}"))?
+    let .BookmarkAdd { args: zero_args } = zero.op else { fail NotFound {} }
+    assert zero_args.location == .Page { page: 4 }
+
+    let laid_out = WireCommand.decode(wire_batch_layout_cmd(9, "bookmark.add", "{\"id\":\"3\",\"name\":\"C\",\"edition\":\"7\",\"page\":\"5\",\"layout\":\"40\"}"))?
+    let .BookmarkAdd { args: layout_args } = laid_out.op else { fail NotFound {} }
+    assert layout_args.location == .PageLayout { page: 5, layout: 40 }
+
+    let passage = WireCommand.decode(wire_batch_layout_cmd(10, "bookmark.add", "{\"id\":\"4\",\"name\":\"D\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))?
+    let .BookmarkAdd { args: passage_args } = passage.op else { fail NotFound {} }
+    assert passage_args.location == .Passage { section: 2, offset: 14 }
+
+    for malformed in [
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"layout\":\"4\"}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\",\"layout\":\"4\"}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"section\":\"2\",\"page\":\"3\",\"layout\":\"4\"}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":null}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":4}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":\"04\"}",
+        "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":\"-1\"}"
+    ] {
+        assert wire_batch_layout_error(wire_batch_layout_cmd(11, "bookmark.add", malformed), WireDecodeError.Malformed)
+    }
+    assert wire_batch_layout_error(
+        wire_batch_layout_cmd(12, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":\"4\",\"layout\":\"5\"}"),
+        WireDecodeError.DuplicateField
+    )
+    assert wire_batch_layout_error(
+        wire_batch_layout_cmd(13, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":\"18446744073709551616\"}"),
+        WireDecodeError.Overflow
+    )
+}
+
+test "wire bookmark list preserves multiple layouts and omits zero layout" {
+    let w = wire_batch_layout_session()
+    let legacy = w.dispatch(wire_batch_layout_cmd(3, "bookmark.add", "{\"id\":\"1\",\"name\":\"Legacy\",\"edition\":\"7\",\"page\":\"4\"}"))
+    assert legacy.len() == 2 && legacy[1].contains("\"seq\":\"1\"")
+    let zero = w.dispatch(wire_batch_layout_cmd(4, "bookmark.add", "{\"id\":\"2\",\"name\":\"Zero\",\"edition\":\"7\",\"page\":\"5\",\"layout\":\"0\"}"))
+    assert zero.len() == 2 && zero[1].contains("\"seq\":\"2\"")
+    let forty = w.dispatch(wire_batch_layout_cmd(5, "bookmark.add", "{\"id\":\"3\",\"name\":\"Forty\",\"edition\":\"7\",\"page\":\"6\",\"layout\":\"40\"}"))
+    assert forty.len() == 2 && forty[1].contains("\"seq\":\"3\"")
+    assert !forty[0].contains("\"layout\"") && !forty[1].contains("\"layout\"")
+    let forty_one = w.dispatch(wire_batch_layout_cmd(6, "bookmark.add", "{\"id\":\"4\",\"name\":\"Forty-one\",\"edition\":\"7\",\"page\":\"7\",\"layout\":\"41\"}"))
+    assert forty_one.len() == 2 && forty_one[1].contains("\"seq\":\"4\"")
+    let passage = w.dispatch(wire_batch_layout_cmd(7, "bookmark.add", "{\"id\":\"5\",\"name\":\"Passage\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))
+    assert passage.len() == 2 && passage[1].contains("\"seq\":\"5\"")
+
+    let bookmarks = w.model.bookmarks()
+    let .Some(first) = bookmarks.get(vehicoule.BookmarkId { id: 1 }) else { fail NotFound {} }
+    let .Some(second) = bookmarks.get(vehicoule.BookmarkId { id: 2 }) else { fail NotFound {} }
+    let .Some(third) = bookmarks.get(vehicoule.BookmarkId { id: 3 }) else { fail NotFound {} }
+    let .Some(fourth) = bookmarks.get(vehicoule.BookmarkId { id: 4 }) else { fail NotFound {} }
+    let edition = vehicoule.Edition { id: 7 }
+    assert first.location == .Page { layout: vehicoule.Layout { edition, id: 0 }, page: 4 }
+    assert second.location == .Page { layout: vehicoule.Layout { edition, id: 0 }, page: 5 }
+    assert third.location == .Page { layout: vehicoule.Layout { edition, id: 40 }, page: 6 }
+    assert fourth.location == .Page { layout: vehicoule.Layout { edition, id: 41 }, page: 7 }
+
+    let listed = w.dispatch(wire_batch_layout_cmd(8, "bookmark.list", "{}"))
+    assert listed.len() == 1
+    assert listed[0] == "{\"v\":1,\"kind\":\"result\",\"id\":\"8\",\"session\":\"6\",\"status\":\"applied\",\"change\":null,\"value\":{\"bookmarks\":[{\"id\":\"1\",\"name\":\"Legacy\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"4\"},{\"id\":\"2\",\"name\":\"Zero\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"5\"},{\"id\":\"3\",\"name\":\"Forty\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"6\",\"layout\":\"40\"},{\"id\":\"4\",\"name\":\"Forty-one\",\"edition\":\"7\",\"kind\":\"page\",\"page\":\"7\",\"layout\":\"41\"},{\"id\":\"5\",\"name\":\"Passage\",\"edition\":\"7\",\"kind\":\"passage\",\"section\":\"2\",\"offset\":\"14\"}]}}"
+
+    // Listing consumes no seq; the next mutation is seq 6.
+    let removed = w.dispatch(wire_batch_layout_cmd(9, "bookmark.remove", "{\"id\":\"5\"}"))
+    assert removed.len() == 2 && removed[1].contains("\"seq\":\"6\"")
+}
+
+test "wire batch and layout operations refuse wrong sessions and stale clients" {
+    let w = wire_batch_layout_session()
+    let batch = wire_batch_layout_cmd(3, "queue.enqueue_many", "{\"track_ids\":[\"42\",\"7\"]}")
+    let bookmark = wire_batch_layout_cmd(4, "bookmark.add", "{\"id\":\"1\",\"name\":\"A\",\"edition\":\"7\",\"page\":\"3\",\"layout\":\"40\"}")
+    for command in [batch.clone(), bookmark] {
+        let wrong_session = command.replace("\"session\":\"6\",\"client\"", "\"session\":\"99\",\"client\"")
+        let refused = w.dispatch(wrong_session)
+        assert refused.len() == 1 && refused[0].contains("\"refusal\":\"stale_client\"")
+    }
+    assert w.model.queue().is_empty() && w.model.bookmarks().len() == 0
+
+    // Foreign envelope sessions do not consume request IDs or event seqs.
+    let accepted = w.dispatch(batch)
+    assert accepted.len() == 2 && accepted[1].contains("\"seq\":\"1\"")
+    let queue_len = w.model.queue().len()
+    for command in [
+        wire_batch_layout_cmd(5, "queue.enqueue_many", "{\"track_ids\":[\"9\"]}"),
+        wire_batch_layout_cmd(6, "bookmark.add", "{\"id\":\"2\",\"name\":\"B\",\"edition\":\"7\",\"page\":\"4\",\"layout\":\"41\"}")
+    ] {
+        let stale = command.replace("\"generation\":\"1\"", "\"generation\":\"99\"")
+        let refused = w.dispatch(stale)
+        assert refused.len() == 1 && refused[0].contains("\"refusal\":\"stale_client\"")
+    }
+    assert w.model.queue().len() == queue_len && w.model.bookmarks().len() == 0
+}

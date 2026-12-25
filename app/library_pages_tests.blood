@@ -1,0 +1,236 @@
+namespace app
+
+// Tests for the client-scoped bounded paged reads in library_pages.blood.
+// Pages walk borrowed slices in stable order; a stale client, a stale
+// revision, a missing playlist and an empty list stay distinguishable, and
+// duplicate recordings keep their own rows.
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn saved_total(app: Application) -> u64 { app.items().len() }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn occurrence_total(app: Application, playlist: vehicoule.Playlist) -> u64 {
+    let .Some(rows) = app.tracks(playlist) else { return 0 }
+    rows.len()
+}
+
+test "saved pages distinguish stale client, empty and bounded pages" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let retired = app.attach()?
+    let live = app.attach()?
+    // A retired client is refused even when the library has items.
+    let _ = app.save(.Album(1))
+    assert app.saved_page(retired.client, 0, 10) == .Refused(.StaleClient)
+    // An empty library is Ready with zero rows, not a refusal.
+    let empty_app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let empty_client = empty_app.attach()?
+    let .Ready(empty) = empty_app.saved_page(empty_client.client, 0, 10) else { fail NotFound {} }
+    assert empty.rows.is_empty() && empty.total == 0 && !empty.has_more
+    // A live client pages through saved items in insertion order.
+    let _ = app.save(.Track(vehicoule.Recording { id: 7 }))
+    let _ = app.save(.Album(2))
+    let .Ready(first) = app.saved_page(live.client, 0, 2) else { fail NotFound {} }
+    assert first.total == 3 && first.has_more && first.rows.len() == 2
+    assert first.rows[0].item == .Album(1) && !first.rows[0].favorite
+    assert first.rows[1].item == .Track(vehicoule.Recording { id: 7 })
+    let .Ready(second) = app.saved_page(live.client, 2, 2) else { fail NotFound {} }
+    assert second.total == 3 && !second.has_more && second.rows.len() == 1
+    assert second.rows[0].item == .Album(2)
+    // A zero limit returns no rows but still reports has_more.
+    let .Ready(zero) = app.saved_page(live.client, 0, 0) else { fail NotFound {} }
+    assert zero.rows.is_empty() && zero.has_more && zero.total == 3
+    // An offset beyond the end returns an empty page without has_more.
+    let .Ready(beyond) = app.saved_page(live.client, 3, 10) else { fail NotFound {} }
+    assert beyond.rows.is_empty() && !beyond.has_more && beyond.total == 3
+}
+
+test "saved pages resolve the favorite flag at read time" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let client = app.attach()?
+    let song = vehicoule.Recording { id: 1 }
+    let item: vehicoule.Item = .Track(song)
+    let _ = app.save(item)
+    let _ = app.save(.Album(9))
+    let .Ready(before) = app.saved_page(client.client, 0, 10) else { fail NotFound {} }
+    assert !before.rows[0].favorite && !before.rows[1].favorite
+    let _ = app.set_favorite(item, true)
+    let .Ready(after) = app.saved_page(client.client, 0, 10) else { fail NotFound {} }
+    assert after.rows[0].favorite && !after.rows[1].favorite
+    let _ = app.set_favorite(item, false)
+    let .Ready(cleared) = app.saved_page(client.client, 0, 10) else { fail NotFound {} }
+    assert !cleared.rows[0].favorite
+}
+
+test "occurrence pages distinguish stale client, missing playlist, stale revision and empty" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let ghost = vehicoule.Playlist { id: 99 }
+    let _ = app.create_playlist(p, "Mix")
+    let retired = app.attach()?
+    let live = app.attach()?
+    let .Some(rev) = app.playlist_revision(p) else { fail NotFound {} }
+    // A retired client is refused before any playlist lookup.
+    assert app.occurrence_page(retired.client, p, rev, 0, 10) == .Refused(.StaleClient)
+    assert app.occurrence_page(retired.client, ghost, rev, 0, 10) == .Refused(.StaleClient)
+    // A missing playlist is distinct from a stale revision.
+    assert app.occurrence_page(live.client, ghost, rev, 0, 10) == .Refused(.MissingPlaylist)
+    // An empty playlist is Ready with zero rows.
+    let .Ready(empty) = app.occurrence_page(live.client, p, rev, 0, 10) else { fail NotFound {} }
+    assert empty.rows.is_empty() && empty.total == 0 && !empty.has_more
+    // An edit bumps the revision; the old token is stale, not missing.
+    let _ = app.append_track(p, vehicoule.Recording { id: 1 })
+    assert app.occurrence_page(live.client, p, rev, 0, 10) == .Refused(.StaleRevision)
+    let .Some(fresh) = app.playlist_revision(p) else { fail NotFound {} }
+    let .Ready(one) = app.occurrence_page(live.client, p, fresh, 0, 10) else { fail NotFound {} }
+    assert one.total == 1 && one.rows.len() == 1 && !one.has_more
+    // Deleting the playlist turns a previously valid revision into missing.
+    let _ = app.delete_playlist(p)
+    assert app.occurrence_page(live.client, p, fresh, 0, 10) == .Refused(.MissingPlaylist)
+}
+
+test "occurrence pages keep duplicate recordings distinct by entry serial" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = app.create_playlist(p, "Mix")
+    let song = vehicoule.Recording { id: 1 }
+    let other = vehicoule.Recording { id: 2 }
+    let _ = app.append_many(p, [song, other, song, song])
+    let client = app.attach()?
+    let .Some(rev) = app.playlist_revision(p) else { fail NotFound {} }
+    let .Ready(page) = app.occurrence_page(client.client, p, rev, 0, 10) else { fail NotFound {} }
+    assert page.total == 4 && page.rows.len() == 4 && !page.has_more
+    assert page.rows[0].track == song && page.rows[1].track == other
+    assert page.rows[2].track == song && page.rows[3].track == song
+    // The three occurrences of the same recording have distinct entries.
+    assert page.rows[0].entry != page.rows[2].entry
+    assert page.rows[0].entry != page.rows[3].entry
+    assert page.rows[2].entry != page.rows[3].entry
+    // Paging walks occurrences in their stable order.
+    let .Ready(first) = app.occurrence_page(client.client, p, rev, 0, 2) else { fail NotFound {} }
+    assert first.rows.len() == 2 && first.has_more && first.total == 4
+    assert first.rows[0].entry == page.rows[0].entry
+    assert first.rows[1].entry == page.rows[1].entry
+    let .Ready(second) = app.occurrence_page(client.client, p, rev, 2, 2) else { fail NotFound {} }
+    assert second.rows.len() == 2 && !second.has_more
+    assert second.rows[0].entry == page.rows[2].entry
+    assert second.rows[1].entry == page.rows[3].entry
+}
+
+test "reattaching retires the previous client's page reads" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = app.create_playlist(p, "Mix")
+    let _ = app.append_many(p, [vehicoule.Recording { id: 1 }])
+    let _ = app.save(.Album(1))
+    let first = app.attach()?
+    let .Some(rev) = app.playlist_revision(p) else { fail NotFound {} }
+    // The first client reads both page types.
+    assert app.saved_page(first.client, 0, 10) is .Ready
+    assert app.occurrence_page(first.client, p, rev, 0, 10) is .Ready
+    // A reattach retires the first client; both reads refuse.
+    let second = app.attach()?
+    assert !app.attached(first.client)
+    assert app.saved_page(first.client, 0, 10) == .Refused(.StaleClient)
+    assert app.occurrence_page(first.client, p, rev, 0, 10) == .Refused(.StaleClient)
+    // The new client reads the same data.
+    let .Ready(saved) = app.saved_page(second.client, 0, 10) else { fail NotFound {} }
+    assert saved.total == 1
+    let .Ready(occurrences) = app.occurrence_page(second.client, p, rev, 0, 10) else { fail NotFound {} }
+    assert occurrences.total == 1
+    // Detach also retires the client.
+    assert app.detach(second.client)
+    assert app.saved_page(second.client, 0, 10) == .Refused(.StaleClient)
+    assert app.occurrence_page(second.client, p, rev, 0, 10) == .Refused(.StaleClient)
+}
+
+test "stale edits refuse occurrence page reads while saved pages stay readable" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let q = vehicoule.Playlist { id: 2 }
+    let _ = app.create_playlist(p, "A")
+    let _ = app.create_playlist(q, "B")
+    let song = vehicoule.Recording { id: 1 }
+    let _ = app.append_many(p, [song])
+    let client = app.attach()?
+    let .Some(rev_p) = app.playlist_revision(p) else { fail NotFound {} }
+    let .Some(rev_q) = app.playlist_revision(q) else { fail NotFound {} }
+    // An edit to p does not affect q's revision.
+    let _ = app.append_track(p, song)
+    assert app.occurrence_page(client.client, p, rev_p, 0, 10) == .Refused(.StaleRevision)
+    let .Ready(q_page) = app.occurrence_page(client.client, q, rev_q, 0, 10) else { fail NotFound {} }
+    assert q_page.total == 0
+    // Saved pages do not carry a revision; they stay readable throughout.
+    let _ = app.save(.Track(song))
+    assert app.saved_page(client.client, 0, 10) is .Ready
+    // A rename also bumps the revision.
+    let .Some(rev_p2) = app.playlist_revision(p) else { fail NotFound {} }
+    let _ = app.set_playlist_name(p, "Renamed")
+    assert app.occurrence_page(client.client, p, rev_p2, 0, 10) == .Refused(.StaleRevision)
+    // A no-op rename leaves the revision unchanged.
+    let .Some(rev_p3) = app.playlist_revision(p) else { fail NotFound {} }
+    let _ = app.set_playlist_name(p, "Renamed")
+    assert app.occurrence_page(client.client, p, rev_p3, 0, 10) is .Ready
+}
+
+test "huge offsets return empty pages without overflow" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = app.create_playlist(p, "Mix")
+    let _ = app.append_many(p, [vehicoule.Recording { id: 1 }, vehicoule.Recording { id: 2 }])
+    let _ = app.save(.Album(1))
+    let client = app.attach()?
+    let .Some(rev) = app.playlist_revision(p) else { fail NotFound {} }
+    // An offset at the u64 ceiling returns an empty page, not a trap.
+    let .Ready(saved) = app.saved_page(client.client, std.u64.MAX, 10) else { fail NotFound {} }
+    assert saved.rows.is_empty() && !saved.has_more && saved.total == 1
+    let .Ready(occurrences) = app.occurrence_page(client.client, p, rev, std.u64.MAX, 10) else { fail NotFound {} }
+    assert occurrences.rows.is_empty() && !occurrences.has_more && occurrences.total == 2
+    // An offset just past the end behaves the same way.
+    let .Ready(saved_edge) = app.saved_page(client.client, 1, 10) else { fail NotFound {} }
+    assert saved_edge.rows.is_empty() && !saved_edge.has_more
+    let .Ready(occ_edge) = app.occurrence_page(client.client, p, rev, 2, 10) else { fail NotFound {} }
+    assert occ_edge.rows.is_empty() && !occ_edge.has_more
+}
+
+test "library pages stay bounded when lists grow beyond the cap" {
+    let app = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = app.create_playlist(p, "Large")
+    // Build a playlist far larger than one page.
+    let tracks: Vec<vehicoule.Recording> = Vec.new()
+    for i in 0..5000 { tracks.push(vehicoule.Recording { id: i }) }
+    let _ = app.append_many(p, tracks.view_of())
+    for i in 0..300 { let _ = app.save(.Album(i)) }
+    // Reading totals allocates nothing.
+    assert occurrence_total(app, p) == 5000
+    assert saved_total(app) == 300
+    let client = app.attach()?
+    let .Some(rev) = app.playlist_revision(p) else { fail NotFound {} }
+    // A huge limit is capped at MAX_BROWSE_PAGE for both page types.
+    let .Ready(occ) = app.occurrence_page(client.client, p, rev, 0, 10_000) else { fail NotFound {} }
+    assert occ.rows.len() == MAX_BROWSE_PAGE && occ.has_more && occ.total == 5000
+    let .Ready(saved) = app.saved_page(client.client, 0, 10_000) else { fail NotFound {} }
+    assert saved.rows.len() == MAX_BROWSE_PAGE && saved.has_more && saved.total == 300
+    // The last page of each list is also capped and reports no more.
+    let .Ready(occ_last) = app.occurrence_page(client.client, p, rev, 5000 - MAX_BROWSE_PAGE, 10_000) else { fail NotFound {} }
+    assert occ_last.rows.len() == MAX_BROWSE_PAGE && !occ_last.has_more
+    let .Ready(saved_last) = app.saved_page(client.client, 300 - MAX_BROWSE_PAGE, 10_000) else { fail NotFound {} }
+    assert saved_last.rows.len() == MAX_BROWSE_PAGE && !saved_last.has_more
+}
+
+test "saved continuations reject invisible offset shifts and changed favorite flags" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(51))
+    let view_token = model.attach()?
+    let _ = model.save(.Album(1))
+    let _ = model.save(.Album(2))
+    let .Ready(first) = model.saved_page(view_token.client, 0, 1) else { fail NotFound {} }
+    let _ = model.save(.Album(1))
+    assert model.continue_saved_page(first.revision, 1, 1) is .Ready
+    let _ = model.set_favorite(.Album(2), true)
+    assert model.continue_saved_page(first.revision, 1, 1) == .Refused(.StaleRevision)
+    let .Ready(next) = model.saved_page(view_token.client, 0, 1) else { fail NotFound {} }
+    let _ = model.unsave(.Album(1))
+    assert model.continue_saved_page(next.revision, 1, 1) == .Refused(.StaleRevision)
+    let _ = model.attach()?
+    assert model.continue_saved_page(next.revision, 1, 1) == .Refused(.StaleClient)
+}

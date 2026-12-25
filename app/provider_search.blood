@@ -1,0 +1,117 @@
+namespace app
+
+/// Bounds for one guest search payload. The pinned contract caps a search
+/// limit at 50 items (search.schema.json input); the byte bound matches the
+/// lyrics payload bound.
+pub const MAX_SEARCH_PAYLOAD_BYTES: u64 = 1048576
+pub const MAX_SEARCH_ITEMS: u64 = 50
+
+/// One guest search item whose opaque media ID produced no canonical item.
+/// Reported distinctly so a later explicit matching pass can bind it; the
+/// kind, title and artists are search metadata only and never infer identity.
+@derive(Eq)
+pub struct UnresolvedSearchRef {
+    pub plugin: str
+    pub media: str
+    pub kind: str
+    pub title: str
+    pub artists: Vec<str>
+}
+
+/// The outcome of adapting one validated guest SearchOutput.
+@derive(Eq)
+pub enum ProviderSearchReply {
+    /// Unknown plugin, stale or cancelled request, or a provider that is not
+    /// awaited or already settled. Nothing was decoded or applied.
+    Ignored
+    /// The payload was adapted: canonical items were offered to the
+    /// coordinator and unresolved opaque refs are reported for later matching.
+    Received { unresolved: Vec<UnresolvedSearchRef> }
+}
+
+// Projection of the pinned contract SearchOutput (search.schema.json
+// #/$defs/output) after the host validated the envelope at the negotiated
+// version. Metadata extensions (album, durationMs, isrc, artworkUrl,
+// editionHints) and unknown fields are ignored.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SearchPayload {
+    priv items: Vec<SearchItemPayload>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SearchItemPayload {
+    priv provider_id: str
+    priv kind: str
+    priv title: str
+    priv artists: Option<Vec<str>>
+}
+
+/// Adapt one validated guest SearchOutput into the coordinator. The callback
+/// is guarded like any provider reply: an unbound plugin, a stale or
+/// cancelled request, or a provider that is not awaited or already settled
+/// is Ignored before the payload is decoded. Only items whose opaque media
+/// ID is bound through vehicoule.ProviderRefs to a stream with a current
+/// Catalog.owner are offered as canonical items; each supported unbound item
+/// is reported as an unresolved ref for later matching. Skip unsupported
+/// kinds and conflicts with an existing binding. Titles never establish
+/// identity.
+/// An empty or fully unresolved payload still settles the provider as
+/// succeeded. The payload bytes and item count stay within the contract
+/// bounds.
+///
+/// Fails std.json.Bad on a malformed or out-of-bounds payload; the contract
+/// error mapping owns that failure and settles the provider separately.
+pub fn SearchCoordinator.receive_provider_search(mut coordinator: SearchCoordinator, refs: vehicoule.ProviderRefs, catalog: vehicoule.Catalog, request: SearchRequest, plugin: str, payload: str) -> ProviderSearchReply fails { std.json.Bad } {
+    let .Some(provider) = refs.provider_for(plugin) else { return .Ignored }
+    if !search_can_answer(coordinator, request, provider) { return .Ignored }
+    if payload.len() > MAX_SEARCH_PAYLOAD_BYTES {
+        fail std.json.Bad { at: 0, expected: "search payload up to 1 MiB", found: .End }
+    }
+    let decoded: SearchPayload = std.json.decode(payload)?
+    if decoded.items.len() > MAX_SEARCH_ITEMS {
+        fail std.json.Bad { at: 0, expected: "at most 50 search items", found: .End }
+    }
+    let items: Vec<vehicoule.Item> = Vec.new()
+    let unresolved: Vec<UnresolvedSearchRef> = Vec.new()
+    let allowed = coordinator.active.allowed.lookup(provider)
+    for item in decoded.items.view_of() {
+        // Apply the plan to unbound hits too. An unsupported kind must
+        // never reach matching through a shared opaque ID.
+        let kind: SearchMediaFilter = match item.kind {
+            "track" => .Track
+            "album" => .Album
+            "video" => .Video
+            "book" => .Book
+            _ => continue
+        }
+        if allowed is .Some(caps) {
+            if !search_supports(caps, kind) { continue }
+            if coordinator.active.filter != .Any && coordinator.active.filter != kind { continue }
+        }
+        let media = item.provider_id.clone()
+        let canonical: Option<vehicoule.Item> = match refs.entry_for(plugin, media) {
+            .Some(entry) => catalog.owner(.Stream { provider, entry }),
+            .None => .None
+        }
+        if canonical is .Some(existing) {
+            if search_item_kind(existing) != kind { continue }
+            items.push(existing)
+        } else {
+            let artists: Vec<str> = Vec.new()
+            if item.artists is .Some(list) {
+                for artist in list.view_of() { artists.push(artist.clone()) }
+            }
+            unresolved.push(UnresolvedSearchRef {
+                plugin: plugin.clone(),
+                media: move media,
+                kind: item.kind.clone(),
+                title: item.title.clone(),
+                artists: move artists
+            })
+        }
+    }
+    let _ = coordinator.succeed(request, provider, items.view_of())
+    .Received { unresolved }
+}

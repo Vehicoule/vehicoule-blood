@@ -1,0 +1,63 @@
+namespace rendercheck
+
+priv fn kb_sample(light: bool) -> Sample {
+    Sample { light, french: true, cover: ui.ImageId { raw: 1 }, frame: ui.ImageId.external(ui.ExternalSlot { raw: 1 }) }
+}
+
+priv fn kb_bar(name: str) -> ui.Id {
+    ui.Id.root().child("probe").child("bar").child(name)
+}
+
+priv fn kb_press(mut w: ui.Scene<Msg>, mut app: Sample, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods) {
+    w.input(mut app, ui.Input.Key { key, mods })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+}
+
+test "keyboard tab cycles language, size, theme and wraps" {
+    let app = kb_sample(true)
+    let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("language")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("size")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("switch")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("language")
+}
+
+test "keyboard shift+tab reverses traversal" {
+    let app = kb_sample(true)
+    let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods { shift: true })
+    assert w.focused() == kb_bar("switch")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods { shift: true })
+    assert w.focused() == kb_bar("size")
+}
+
+test "keyboard enter activates focused control and focus survives language change" {
+    let app = kb_sample(true)
+    let w = ui.Scene.open<Msg>(48, 400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("language")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Enter, ui.Mods {})
+    assert !app.french
+    assert w.focused() == kb_bar("language")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == kb_bar("size")
+    kb_press(mut w, mut app, mut sh, ui.KeyIn.Enter, ui.Mods {})
+    assert app.large
+    app.french = !app.french
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert w.focused() == kb_bar("size")
+}

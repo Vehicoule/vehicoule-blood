@@ -1,0 +1,5 @@
+Package {
+    name: "dev"
+    entry: "dev.main"
+    toolchain: "0.0.22"
+}

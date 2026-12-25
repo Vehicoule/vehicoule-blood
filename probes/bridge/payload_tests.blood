@@ -1,0 +1,745 @@
+namespace bridgeprobe
+
+test "wire bridge rejects invalid handles and out-of-bound input" {
+    let handle = wire_open(6)
+    assert handle != 0
+    let short = [13u8]
+    let probe = std.bytes.of_str("x")
+    assert wire_send(0, probe) == -1
+    assert wire_read(0, mut short) == 0
+    assert short[0] == 13
+    assert !wire_close(0)
+    let big = ""
+    for _ in 0..4097 { big.push("x") }
+    let big_bytes = std.bytes.of_str(big)
+    assert wire_send(handle, big_bytes) == -1
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255)
+    assert wire_send(handle, bad.view_of()) == -1
+    let exact = ""
+    for _ in 0..4096 { exact.push("x") }
+    let exact_bytes = std.bytes.of_str(exact)
+    assert wire_send(handle, exact_bytes) == 1
+    let size = wire_read(handle, mut short)
+    assert size > 1 && short[0] == 13
+    let fill = ""
+    for _ in 0..size { fill.push(" ") }
+    let dst = std.bytes.of_str(fill)
+    assert wire_read(handle, mut dst) == size
+    let text = std.text.from_utf8(dst)?
+    assert text.starts_with("[{\"") && text.ends_with("}]")
+    assert text.contains("\"error\":\"malformed\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_close(handle)
+    assert !wire_close(handle)
+    assert wire_send(handle, probe) == -1
+    assert wire_read(handle, mut short) == 0
+}
+
+test "wire bridge keeps one outstanding response and consumes it once" {
+    let handle = wire_open(6)
+    let other = wire_open(7)
+    assert handle != 0 && other != 0 && handle != other
+    let hello = "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}"
+    let hello_bytes = std.bytes.of_str(hello)
+    assert wire_send(handle, hello_bytes) == 1
+    let attach = "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+    let attach_bytes = std.bytes.of_str(attach)
+    assert wire_send(handle, attach_bytes) == 0
+    let short = [13u8]
+    let size = wire_read(handle, mut short)
+    assert size > 1 && short[0] == 13
+    assert wire_read(handle, mut short) == size
+    let fill = ""
+    for _ in 0..size { fill.push(" ") }
+    let dst = std.bytes.of_str(fill)
+    assert wire_read(handle, mut dst) == size
+    let text = std.text.from_utf8(dst)?
+    assert text.starts_with("[{\"") && text.ends_with("}]")
+    assert text.contains("\"status\":\"applied\"") && text.contains("\"id\":\"1\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_send(handle, attach_bytes) == 1
+    let wide = ""
+    for _ in 0..4096 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let n = wire_read(handle, mut room)
+    assert n > 0 && n < 4096
+    let attached = std.text.from_utf8(room.slice(0, n))?
+    assert attached.contains("\"generation\":\"1\"")
+    assert wire_read(handle, mut short) == 0
+    assert wire_send(handle, hello_bytes) == 1
+    let reused = wire_read(handle, mut room)
+    let duplicate = std.text.from_utf8(room.slice(0, reused))?
+    assert duplicate.contains("\"error\":\"duplicate_request\"")
+    assert wire_close(handle)
+    assert wire_close(other)
+}
+
+test "shell wire bridge confirms seeks, applies post-seek position and restores on reattach" {
+    let handle = shell_open(6)
+    assert handle != 0
+    let wide = ""
+    for _ in 0..4096 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let cmds = [
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}",
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}",
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"target_ms\":\"90000\"}}",
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"position\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"ms\":\"95000\",\"seek_serial\":\"1\"}}",
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"position\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"ms\":\"100\",\"seek_serial\":\"0\"}}",
+        "{\"v\":1,\"kind\":\"command\",\"id\":\"6\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}"
+    ]
+    let out: Vec<str> = []
+    for cmd in cmds {
+        let bytes = std.bytes.of_str(cmd)
+        assert wire_send(handle, bytes) == 1
+        let n = wire_read(handle, mut room)
+        assert n > 0 && n < 4096
+        out.push(std.text.from_utf8(room.slice(0, n))?)
+    }
+    assert out[1].contains("\"position_ms\":\"0\"")
+    assert out[2].contains("\"target_ms\":\"90000\"")
+    assert out[2].contains("\"serial\":\"1\"")
+    assert out[2].contains("\"seek_serial\":\"1\"")
+    assert out[3].contains("\"kind\":\"position\"")
+    assert out[4].contains("\"change\":null")
+    assert out[5].contains("\"position_ms\":\"95000\"")
+    assert wire_replace_load(handle) == 2
+    let stale = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"2\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"1\"},\"target_ms\":\"10000\"}}")
+    assert wire_send(handle, stale) == 1
+    let n_stale = wire_read(handle, mut room)
+    let stale_reply = std.text.from_utf8(room.slice(0, n_stale))?
+    assert stale_reply.contains("\"refusal\":\"stale_load\"")
+    let reattach = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}")
+    assert wire_send(handle, reattach) == 1
+    let n_re = wire_read(handle, mut room)
+    let re_reply = std.text.from_utf8(room.slice(0, n_re))?
+    assert re_reply.contains("\"serial\":\"2\"") && re_reply.contains("\"position_ms\":\"95000\"")
+    let fresh = std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"9\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"3\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"6\",\"serial\":\"2\"},\"target_ms\":\"110000\"}}")
+    assert wire_send(handle, fresh) == 1
+    let n_fresh = wire_read(handle, mut room)
+    let fresh_reply = std.text.from_utf8(room.slice(0, n_fresh))?
+    assert fresh_reply.contains("\"target_ms\":\"110000\"") && fresh_reply.contains("\"serial\":\"2\"")
+    assert wire_close(handle)
+}
+
+test "durable device probes persist settings and saved flag across restart and roll back on save failure" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-device-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "device.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+        let short = [13u8]
+
+        // Non-durable handles refuse every durable-only probe export.
+        let plain = wire_open(5)
+        assert plain != 0
+        assert dispatch_set_region(plain, std.bytes.of_str("FR")) == -1
+        assert dispatch_set_provider_disabled(plain, 2, true) == -1
+        assert dispatch_set_saved(plain, true) == -1
+        assert wire_device_check(plain, 2, false, mut short) < 0
+        assert short[0] == 13
+        assert wire_device_check(0, 2, false, mut short) < 0
+        assert wire_close(plain)
+
+        let handle = open_checkpoint(6, db)
+        assert handle != 0
+        // Defaults, and the vc_wire_read short-buffer contract.
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        let defaults = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert defaults == "{\"region\":\"world\",\"disabled\":false,\"allowed\":false,\"saved\":false}"
+        let needed = wire_device_check(handle, 2, false, mut short)
+        assert needed == n && short[0] == 13
+        // Malformed and invalid regions are refused without mutation or save.
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte(255)
+        assert dispatch_set_region(handle, bad.view_of()) == -1
+        assert dispatch_set_region(handle, std.bytes.of_str("xx")) == -1
+        assert dispatch_set_region(handle, std.bytes.of_str("fr")) == -1
+        let still = wire_device_check(handle, 2, false, mut room)
+        assert std.text.from_utf8(room.slice(0, still.to_u64()))? == defaults
+        // Valid regions persist, including the world default.
+        assert dispatch_set_region(handle, std.bytes.of_str("world")) == 0
+        assert dispatch_set_region(handle, std.bytes.of_str("FR")) == 0
+        // The opt-out gates access even against a host declaration.
+        assert dispatch_set_provider_disabled(handle, 2, true) == 0
+        let gated = wire_device_check(handle, 2, true, mut room)
+        let gated_text = std.text.from_utf8(room.slice(0, gated.to_u64()))?
+        assert gated_text.contains("\"region\":\"FR\"")
+        assert gated_text.contains("\"disabled\":true")
+        assert gated_text.contains("\"allowed\":false")
+        // The saved flag follows the library.
+        assert dispatch_set_saved(handle, true) == 0
+        let saved = wire_device_check(handle, 2, false, mut room)
+        assert std.text.from_utf8(room.slice(0, saved.to_u64()))?.contains("\"saved\":true")
+        assert wire_close(handle)
+
+        // A cold restart restores region, opt-out and saved flag.
+        let again = open_checkpoint(7, db)
+        assert again != 0
+        let restored = wire_device_check(again, 2, false, mut room)
+        let restored_text = std.text.from_utf8(room.slice(0, restored.to_u64()))?
+        assert restored_text.contains("\"region\":\"FR\"")
+        assert restored_text.contains("\"disabled\":true")
+        assert restored_text.contains("\"allowed\":false")
+        assert restored_text.contains("\"saved\":true")
+        let declared = wire_device_check(again, 2, true, mut room)
+        assert std.text.from_utf8(room.slice(0, declared.to_u64()))?.contains("\"allowed\":false")
+        // Clearing the opt-out never grants access without a host declaration.
+        assert dispatch_set_provider_disabled(again, 2, false) == 0
+        let cleared = wire_device_check(again, 2, false, mut room)
+        let cleared_text = std.text.from_utf8(room.slice(0, cleared.to_u64()))?
+        assert cleared_text.contains("\"disabled\":false")
+        assert cleared_text.contains("\"allowed\":false")
+        let honored = wire_device_check(again, 2, true, mut room)
+        assert std.text.from_utf8(room.slice(0, honored.to_u64()))?.contains("\"allowed\":true")
+        // Unsaving while the fixture plays keeps the remaining state intact.
+        assert dispatch_set_saved(again, false) == 0
+        let unsaved = wire_device_check(again, 2, true, mut room)
+        let unsaved_text = std.text.from_utf8(room.slice(0, unsaved.to_u64()))?
+        assert unsaved_text.contains("\"saved\":false")
+        assert unsaved_text.contains("\"region\":\"FR\"")
+        assert unsaved_text.contains("\"allowed\":true")
+        assert wire_close(again)
+
+        // A damaged checkpoint refuses writes and rolls the in-memory state back.
+        let third = open_checkpoint(8, db)
+        assert third != 0
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert dispatch_set_region(third, std.bytes.of_str("world")) == -4
+        assert dispatch_set_provider_disabled(third, 2, true) == -4
+        assert dispatch_set_saved(third, true) == -4
+        let rolled = wire_device_check(third, 2, true, mut room)
+        let rolled_text = std.text.from_utf8(room.slice(0, rolled.to_u64()))?
+        assert rolled_text.contains("\"region\":\"FR\"")
+        assert rolled_text.contains("\"disabled\":false")
+        assert rolled_text.contains("\"allowed\":true")
+        assert rolled_text.contains("\"saved\":false")
+        assert wire_close(third)
+        // The damaged file is refused on open.
+        assert open_checkpoint(9, db) == 0
+    }
+}
+
+test "durable wire persists API v1 save.set and queue skips across cold restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-durable-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "wire.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+
+        // Phase 1 (session 6, fresh checkpoint): the fixture opens a
+        // three-entry duplicate-occurrence queue with track 42 active on
+        // load serial 1 at position 0.
+        let handle = open_checkpoint(6, db)
+        assert handle != 0
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"6\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert n > 0 && n <= 4096
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"6\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(handle, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert attached.contains("\"position_ms\":\"0\"")
+        assert attached.contains("\"id\":\"42\"")
+        // API v1 save.set(true) applies and persists through dispatch_wire.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"saved\"")
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        // API v1 save.set(false) applies and persists too.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"unsaved\"")
+        let n = wire_device_check(handle, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":false")
+        // Leave the fixture saved so the cold restart proves persistence.
+        assert wire_send(handle, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"6\",\"client\":{\"session\":\"6\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let n = wire_read(handle, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"kind\":\"saved\"")
+        assert wire_close(handle)
+
+        // Phase 2 (session 7, cold restart): the API v1 save survived, and
+        // playback.next / playback.previous walk the duplicate-occurrence
+        // queue 42 -> 43 -> 42 (duplicate) -> 43, each on a fresh load serial.
+        let again = open_checkpoint(7, db)
+        assert again != 0
+        let n = wire_device_check(again, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"7\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(again, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"7\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(again, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"id\":\"42\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.next\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"1\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let next1 = std.text.from_utf8(room.slice(0, n))?
+        assert next1.contains("\"kind\":\"playback\"")
+        assert next1.contains("\"id\":\"43\"")
+        assert next1.contains("\"serial\":\"2\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.next\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"2\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let next2 = std.text.from_utf8(room.slice(0, n))?
+        assert next2.contains("\"id\":\"42\"")
+        assert next2.contains("\"serial\":\"3\"")
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"playback.previous\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"3\"}}}")) == 1
+        let n = wire_read(again, mut room)
+        let prev1 = std.text.from_utf8(room.slice(0, n))?
+        assert prev1.contains("\"id\":\"43\"")
+        assert prev1.contains("\"serial\":\"4\"")
+        // Seek on the restored track 43 load; the confirmed position persists.
+        assert wire_send(again, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"6\",\"session\":\"7\",\"client\":{\"session\":\"7\",\"generation\":\"1\"},\"op\":\"seek\",\"args\":{\"load\":{\"session\":\"7\",\"serial\":\"4\"},\"target_ms\":\"45000\"}}")) == 1
+        let n = wire_read(again, mut room)
+        let sought = std.text.from_utf8(room.slice(0, n))?
+        assert sought.contains("\"target_ms\":\"45000\"")
+        assert sought.contains("\"seek_serial\":\"1\"")
+        assert wire_close(again)
+
+        // Phase 3 (session 8, cold restart): the queue selection and the
+        // sought position survive; track 43 is active again at 45000 ms.
+        let third = open_checkpoint(8, db)
+        assert third != 0
+        assert wire_send(third, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"8\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(third, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(third, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"8\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(third, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"generation\":\"1\"")
+        assert attached.contains("\"id\":\"43\"")
+        assert attached.contains("\"serial\":\"1\"")
+        assert attached.contains("\"position_ms\":\"45000\"")
+        assert wire_close(third)
+
+        // Phase 4 (session 9, damaged checkpoint): API v1 save.set and queue
+        // skips refuse the write with -3 and roll the in-memory state back.
+        let fourth = open_checkpoint(9, db)
+        assert fourth != 0
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"9\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        assert std.text.from_utf8(room.slice(0, n))?.contains("\"status\":\"applied\"")
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"9\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        let attached = std.text.from_utf8(room.slice(0, n))?
+        assert attached.contains("\"id\":\"43\"")
+        assert attached.contains("\"position_ms\":\"45000\"")
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        // save.set(false) on the damaged checkpoint fails and rolls back.
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"9\",\"client\":{\"session\":\"9\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":false}}")) == -3
+        let n = wire_device_check(fourth, 2, false, mut room)
+        assert n > 0
+        assert std.text.from_utf8(room.slice(0, n.to_u64()))?.contains("\"saved\":true")
+        // playback.previous on the damaged checkpoint fails and rolls back to
+        // the exact pre-mutation entry (track 43), position and load serial.
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"9\",\"client\":{\"session\":\"9\",\"generation\":\"1\"},\"op\":\"playback.previous\",\"args\":{\"load\":{\"session\":\"9\",\"serial\":\"1\"}}}")) == -3
+        assert wire_send(fourth, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"9\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(fourth, mut room)
+        let reattached = std.text.from_utf8(room.slice(0, n))?
+        assert reattached.contains("\"generation\":\"2\"")
+        assert reattached.contains("\"id\":\"43\"")
+        assert reattached.contains("\"position_ms\":\"45000\"")
+        assert reattached.contains("\"serial\":\"1\"")
+        assert wire_close(fourth)
+        // The damaged file is refused on open.
+        assert open_checkpoint(10, db) == 0
+    }
+}
+
+test "durable wire persists API v1 queue.enqueue, queue.remove and library.saved_page across restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-queue-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "queue.db")
+        let wide = ""
+        for _ in 0..8192 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+
+        // Phase 1 (session 11): enqueue track 44 + duplicate 42, save 42 & 44,
+        // favorite 42, and paginate library.saved_page.
+        let h1 = open_checkpoint(11, db)
+        assert h1 != 0
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"11\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let _ = wire_read(h1, mut room)
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"11\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let _ = wire_read(h1, mut room)
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"queue.enqueue\",\"args\":{\"track_id\":\"44\"}}")) == 1
+        let n = wire_read(h1, mut room)
+        let enq1 = std.text.from_utf8(room.slice(0, n))?
+        assert enq1.contains("\"kind\":\"enqueued\"") && enq1.contains("\"track_id\":\"44\"")
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"queue.enqueue\",\"args\":{\"track_id\":\"42\"}}")) == 1
+        let n = wire_read(h1, mut room)
+        let enq2 = std.text.from_utf8(room.slice(0, n))?
+        assert enq2.contains("\"kind\":\"enqueued\"") && enq2.contains("\"serial\":\"5\"")
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let _ = wire_read(h1, mut room)
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"6\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"save.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"44\"},\"value\":true}}")) == 1
+        let _ = wire_read(h1, mut room)
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"favorite.set\",\"args\":{\"item\":{\"kind\":\"track\",\"id\":\"42\"},\"value\":true}}")) == 1
+        let _ = wire_read(h1, mut room)
+        assert wire_send(h1, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"11\",\"client\":{\"session\":\"11\",\"generation\":\"1\"},\"op\":\"library.saved_page\",\"args\":{\"start\":\"0\",\"limit\":\"1\"}}")) == 1
+        let n = wire_read(h1, mut room)
+        let page0 = std.text.from_utf8(room.slice(0, n))?
+        assert page0.contains("\"total\":\"2\"") && page0.contains("\"has_more\":true")
+        assert page0.contains("\"id\":\"42\"") && page0.contains("\"favorite\":true")
+        assert wire_close(h1)
+
+        // Phase 2 (session 12): cold restart restores 5-entry queue [42,43,42,44,42]
+        // and both saved rows; removing the middle duplicate persists cleanly.
+        let h2 = open_checkpoint(12, db)
+        assert h2 != 0
+        assert wire_send(h2, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"12\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let _ = wire_read(h2, mut room)
+        assert wire_send(h2, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"12\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let _ = wire_read(h2, mut room)
+        assert wire_send(h2, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"12\",\"client\":{\"session\":\"12\",\"generation\":\"1\"},\"op\":\"queue.list\",\"args\":{}}")) == 1
+        let n = wire_read(h2, mut room)
+        let q2 = std.text.from_utf8(room.slice(0, n))?
+        assert q2.contains("\"serial\":\"5\"") && q2.contains("\"track_id\":\"44\"")
+        assert wire_send(h2, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"12\",\"client\":{\"session\":\"12\",\"generation\":\"1\"},\"op\":\"queue.remove\",\"args\":{\"entry\":{\"session\":\"12\",\"serial\":\"3\"}}}")) == 1
+        let n = wire_read(h2, mut room)
+        let rem = std.text.from_utf8(room.slice(0, n))?
+        assert rem.contains("\"kind\":\"removed\"") && rem.contains("\"serial\":\"3\"")
+        assert wire_send(h2, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"12\",\"client\":{\"session\":\"12\",\"generation\":\"1\"},\"op\":\"library.saved_page\",\"args\":{\"start\":\"0\",\"limit\":\"2\"}}")) == 1
+        let n = wire_read(h2, mut room)
+        let saved2 = std.text.from_utf8(room.slice(0, n))?
+        assert saved2.contains("\"total\":\"2\"") && saved2.contains("\"has_more\":false")
+        assert saved2.contains("\"id\":\"42\"") && saved2.contains("\"id\":\"44\"")
+        assert wire_close(h2)
+
+        // Phase 3 (session 13): cold restart restores 4-entry queue [42,43,44,42];
+        // damaged checkpoint rolls back failed queue.enqueue and queue.remove.
+        let h3 = open_checkpoint(13, db)
+        assert h3 != 0
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"13\",\"op\":\"hello\",\"args\":{}}")) == 1
+        let _ = wire_read(h3, mut room)
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"13\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let _ = wire_read(h3, mut room)
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"3\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.list\",\"args\":{}}")) == 1
+        let n = wire_read(h3, mut room)
+        let q3 = std.text.from_utf8(room.slice(0, n))?
+        assert !q3.contains("\"serial\":\"3\"") && q3.contains("\"serial\":\"4\"") && q3.contains("\"serial\":\"5\"")
+        assert q3.contains("\"track_id\":\"44\"")
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        // Failed enqueue rolls back.
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"4\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.enqueue\",\"args\":{\"track_id\":\"45\"}}")) == -3
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"5\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.list\",\"args\":{}}")) == 1
+        let n = wire_read(h3, mut room)
+        let after_enq_fail = std.text.from_utf8(room.slice(0, n))?
+        assert !after_enq_fail.contains("\"track_id\":\"45\"")
+        // Failed remove of non-selected entry rolls back.
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"6\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.remove\",\"args\":{\"entry\":{\"session\":\"13\",\"serial\":\"2\"}}}")) == -3
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"7\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.list\",\"args\":{}}")) == 1
+        let n = wire_read(h3, mut room)
+        let after_rem_fail = std.text.from_utf8(room.slice(0, n))?
+        assert after_rem_fail.contains("\"track_id\":\"43\"") && after_rem_fail.contains("\"track_id\":\"44\"")
+        // Failed remove of selected entry rolls back selection and active playback.
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.remove\",\"args\":{\"entry\":{\"session\":\"13\",\"serial\":\"1\"}}}")) == -3
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"9\",\"session\":\"13\",\"client\":{\"session\":\"13\",\"generation\":\"1\"},\"op\":\"queue.list\",\"args\":{}}")) == 1
+        let n = wire_read(h3, mut room)
+        let after_sel_rem_fail = std.text.from_utf8(room.slice(0, n))?
+        assert after_sel_rem_fail.contains("\"track_id\":\"42\"") && after_sel_rem_fail.contains("\"track_id\":\"43\"")
+        assert wire_send(h3, std.bytes.of_str("{\"v\":1,\"kind\":\"command\",\"id\":\"10\",\"session\":\"13\",\"op\":\"attach\",\"args\":{}}")) == 1
+        let n = wire_read(h3, mut room)
+        let reattached = std.text.from_utf8(room.slice(0, n))?
+        assert reattached.contains("\"id\":\"42\"")
+        assert wire_close(h3)
+        assert open_checkpoint(14, db) == 0
+    }
+}
+
+priv fn bridge_cmd(id: u64, session: u64, gen: u64, op: str, args: str) -> str {
+    "{\"v\":1,\"kind\":\"command\",\"id\":\"${id}\",\"session\":\"${session}\",\"client\":{\"session\":\"${session}\",\"generation\":\"${gen}\"},\"op\":\"${op}\",\"args\":${args}}"
+}
+
+priv fn bridge_send_ok(handle: u64, cmd: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    assert dispatch_wire(handle, std.bytes.of_str(cmd)) == 1
+    let wide = ""
+    for _ in 0..8192 { wide.push(" ") }
+    let room = std.bytes.of_str(wide)
+    let n = read_wire(handle, mut room)
+    assert n > 0 && n <= 8192
+    std.text.from_utf8(room.slice(0, n))?
+}
+
+priv fn bridge_hello_attach(handle: u64, session: u64) needs { std.sys.Fs } fails { std.Malformed } {
+    let _ = bridge_send_ok(handle, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"${session}\",\"op\":\"hello\",\"args\":{}}")?
+    let _ = bridge_send_ok(handle, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"${session}\",\"op\":\"attach\",\"args\":{}}")?
+}
+
+test "durable wire persists queue.move and queue.mode across restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-qmode-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "qmode.db")
+
+        // Phase 1 (session 20): move entry 2 (track 43) before entry 1 (track 42)
+        // and set shuffle=true, repeat=all.
+        let h1 = open_checkpoint(20, db)
+        assert h1 != 0
+        bridge_hello_attach(h1, 20)?
+        let moved = bridge_send_ok(h1, bridge_cmd(3, 20, 1, "queue.move", "{\"entry\":{\"session\":\"20\",\"serial\":\"2\"},\"before\":{\"session\":\"20\",\"serial\":\"1\"}}"))?
+        assert moved.contains("\"kind\":\"queue_moved\"")
+        let mode = bridge_send_ok(h1, bridge_cmd(4, 20, 1, "queue.mode", "{\"shuffle\":true,\"repeat\":\"all\"}"))?
+        assert mode.contains("\"kind\":\"queue_mode\"") && mode.contains("\"shuffle\":true") && mode.contains("\"repeat\":\"all\"")
+        let q1 = bridge_send_ok(h1, bridge_cmd(5, 20, 1, "queue.list", "{}"))?
+        assert wire_close(h1)
+
+        // Phase 2 (session 21): cold restart restores exact queue order, shuffle and repeat.
+        let h2 = open_checkpoint(21, db)
+        assert h2 != 0
+        bridge_hello_attach(h2, 21)?
+        let q2 = bridge_send_ok(h2, bridge_cmd(3, 21, 1, "queue.list", "{}"))?
+        // Same shuffle+repeat is a no-op (proves both persisted across cold restart).
+        let noop = bridge_send_ok(h2, bridge_cmd(4, 21, 1, "queue.mode", "{\"shuffle\":true,\"repeat\":\"all\"}"))?
+        assert noop.contains("\"change\":null")
+        // Verify exact entries persisted (same serial order after remapping session 20->21).
+        assert q1.replace("\"session\":\"20\"", "\"session\":\"21\"").replace("\"id\":\"5\"", "\"id\":\"3\"") == q2
+
+        // Damage checkpoint: failed queue.move and queue.mode roll back cleanly.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(5, 21, 1, "queue.move", "{\"entry\":{\"session\":\"21\",\"serial\":\"1\"},\"before\":null}"))) == -3
+        let q_after_move = bridge_send_ok(h2, bridge_cmd(6, 21, 1, "queue.list", "{}"))?
+        assert q_after_move.replace("\"id\":\"6\"", "\"id\":\"3\"") == q2
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(7, 21, 1, "queue.mode", "{\"shuffle\":false,\"repeat\":\"off\"}"))) == -3
+        // Re-setting shuffle=true, repeat=all is STILL a no-op (proves queue.mode rolled back).
+        let still_noop = bridge_send_ok(h2, bridge_cmd(8, 21, 1, "queue.mode", "{\"shuffle\":true,\"repeat\":\"all\"}"))?
+        assert still_noop.contains("\"change\":null")
+        let q_after_mode = bridge_send_ok(h2, bridge_cmd(9, 21, 1, "queue.list", "{}"))?
+        assert q_after_mode.replace("\"id\":\"9\"", "\"id\":\"3\"") == q2
+        assert wire_close(h2)
+        assert open_checkpoint(22, db) == 0
+    }
+}
+
+test "durable wire persists playlist CRUD and reorder across restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-pl-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "playlists.db")
+
+        // Phase 1 (session 30): create, rename, add duplicates, move, remove.
+        let h1 = open_checkpoint(30, db)
+        assert h1 != 0
+        bridge_hello_attach(h1, 30)?
+        let cr = bridge_send_ok(h1, bridge_cmd(3, 30, 1, "playlist.create", "{\"name\":\"Road\"}"))?
+        assert cr.contains("\"kind\":\"playlist_created\"") && cr.contains("\"playlist\":\"1\"") && cr.contains("\"revision\":\"1\"")
+        let ren = bridge_send_ok(h1, bridge_cmd(4, 30, 1, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"Night\",\"revision\":\"1\"}"))?
+        assert ren.contains("\"kind\":\"playlist_renamed\"") && ren.contains("\"name\":\"Night\"") && ren.contains("\"revision\":\"2\"")
+        let add1 = bridge_send_ok(h1, bridge_cmd(5, 30, 1, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"2\"}"))?
+        assert add1.contains("\"kind\":\"playlist_added\"") && add1.contains("\"serial\":\"1\"") && add1.contains("\"revision\":\"3\"")
+        let add2 = bridge_send_ok(h1, bridge_cmd(6, 30, 1, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"43\",\"revision\":\"3\"}"))?
+        assert add2.contains("\"serial\":\"2\"") && add2.contains("\"revision\":\"4\"")
+        let add3 = bridge_send_ok(h1, bridge_cmd(7, 30, 1, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"42\",\"revision\":\"4\"}"))?
+        assert add3.contains("\"serial\":\"3\"") && add3.contains("\"revision\":\"5\"")
+        let mv = bridge_send_ok(h1, bridge_cmd(8, 30, 1, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"30\",\"serial\":\"3\"},\"before\":{\"session\":\"30\",\"serial\":\"1\"},\"revision\":\"5\"}"))?
+        assert mv.contains("\"kind\":\"playlist_moved\"") && mv.contains("\"revision\":\"6\"")
+        let rm = bridge_send_ok(h1, bridge_cmd(9, 30, 1, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"30\",\"serial\":\"2\"},\"revision\":\"6\"}"))?
+        assert rm.contains("\"kind\":\"playlist_removed\"") && rm.contains("\"revision\":\"7\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 31): cold restart restores playlist "Night" with rows [serial 3 (42), serial 1 (42)].
+        let h2 = open_checkpoint(31, db)
+        assert h2 != 0
+        bridge_hello_attach(h2, 31)?
+        let list2 = bridge_send_ok(h2, bridge_cmd(3, 31, 1, "playlist.list", "{}"))?
+        assert list2.contains("\"id\":\"1\",\"name\":\"Night\",\"revision\":\"0\",\"count\":\"2\"")
+        let page2 = bridge_send_ok(h2, bridge_cmd(4, 31, 1, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"0\",\"start\":\"0\",\"limit\":\"10\"}"))?
+        assert page2.contains("{\"entry\":{\"session\":\"31\",\"serial\":\"3\"},\"track_id\":\"42\"},{\"entry\":{\"session\":\"31\",\"serial\":\"1\"},\"track_id\":\"42\"}")
+
+        // Damage checkpoint: all five playlist mutations fail with -3 and roll back identically.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(5, 31, 1, "playlist.create", "{\"name\":\"Temp\"}"))) == -3
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(6, 31, 1, "playlist.rename", "{\"playlist\":\"1\",\"name\":\"Oops\",\"revision\":\"0\"}"))) == -3
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(7, 31, 1, "playlist.add", "{\"playlist\":\"1\",\"track_id\":\"99\",\"revision\":\"0\"}"))) == -3
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(8, 31, 1, "playlist.move", "{\"playlist\":\"1\",\"entry\":{\"session\":\"31\",\"serial\":\"1\"},\"before\":{\"session\":\"31\",\"serial\":\"3\"},\"revision\":\"0\"}"))) == -3
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(9, 31, 1, "playlist.remove", "{\"playlist\":\"1\",\"entry\":{\"session\":\"31\",\"serial\":\"3\"},\"revision\":\"0\"}"))) == -3
+
+        let list_after = bridge_send_ok(h2, bridge_cmd(10, 31, 1, "playlist.list", "{}"))?
+        assert list_after.replace("\"id\":\"10\"", "\"id\":\"3\"") == list2
+        let page_after = bridge_send_ok(h2, bridge_cmd(11, 31, 1, "playlist.page", "{\"playlist\":\"1\",\"revision\":\"0\",\"start\":\"0\",\"limit\":\"10\"}"))?
+        assert page_after.replace("\"id\":\"11\"", "\"id\":\"4\"") == page2
+        assert wire_close(h2)
+        assert open_checkpoint(32, db) == 0
+    }
+}
+
+test "durable wire persists bookmarks across restart and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-bm-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "bookmarks.db")
+
+        // Phase 1 (session 40): add passage + page bookmarks, then remove one.
+        let h1 = open_checkpoint(40, db)
+        assert h1 != 0
+        bridge_hello_attach(h1, 40)?
+        let b1 = bridge_send_ok(h1, bridge_cmd(3, 40, 1, "bookmark.add", "{\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\",\"section\":\"2\",\"offset\":\"14\"}"))?
+        assert b1.contains("\"kind\":\"bookmark_added\"") && b1.contains("\"id\":\"1\"")
+        let b2 = bridge_send_ok(h1, bridge_cmd(4, 40, 1, "bookmark.add", "{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"page\":\"5\"}"))?
+        assert b2.contains("\"kind\":\"bookmark_added\"") && b2.contains("\"id\":\"2\"")
+        let b3 = bridge_send_ok(h1, bridge_cmd(5, 40, 1, "bookmark.add", "{\"id\":\"3\",\"name\":\"Drop\",\"edition\":\"8\",\"page\":\"9\"}"))?
+        assert b3.contains("\"kind\":\"bookmark_added\"")
+        let rem = bridge_send_ok(h1, bridge_cmd(6, 40, 1, "bookmark.remove", "{\"id\":\"3\"}"))?
+        assert rem.contains("\"kind\":\"bookmark_removed\"") && rem.contains("\"id\":\"3\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 41): cold restart restores bookmarks 1 and 2, not 3.
+        let h2 = open_checkpoint(41, db)
+        assert h2 != 0
+        bridge_hello_attach(h2, 41)?
+        let listed = bridge_send_ok(h2, bridge_cmd(3, 41, 1, "bookmark.list", "{}"))?
+        assert listed.contains("\"bookmarks\":[{\"id\":\"1\",\"name\":\"Intro\",\"edition\":\"7\",\"kind\":\"passage\",\"section\":\"2\",\"offset\":\"14\"},{\"id\":\"2\",\"name\":\"Cover\",\"edition\":\"8\",\"kind\":\"page\",\"page\":\"5\"}]")
+
+        // Damage checkpoint: failed bookmark.add and bookmark.remove roll back identically.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(4, 41, 1, "bookmark.add", "{\"id\":\"9\",\"name\":\"Temp\",\"edition\":\"9\",\"page\":\"1\"}"))) == -3
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(5, 41, 1, "bookmark.remove", "{\"id\":\"1\"}"))) == -3
+        let after = bridge_send_ok(h2, bridge_cmd(6, 41, 1, "bookmark.list", "{}"))?
+        assert after.replace("\"id\":\"6\"", "\"id\":\"3\"") == listed
+        assert wire_close(h2)
+        assert open_checkpoint(42, db) == 0
+    }
+}
+
+test "durable wire persists API v1 settings.get/set synced with device probes and rolls back on damage" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-wire-settings-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "settings.db")
+        let wide = ""
+        for _ in 0..4096 { wide.push(" ") }
+        let room = std.bytes.of_str(wide)
+
+        // Phase 1 (session 50): API v1 settings.get defaults, settings.set persists and syncs with vc_wire_device_check.
+        let h1 = open_checkpoint(50, db)
+        assert h1 != 0
+        bridge_hello_attach(h1, 50)?
+        let def_get = bridge_send_ok(h1, bridge_cmd(3, 50, 1, "settings.get", "{}"))?
+        assert def_get.contains("\"value\":{\"language\":\"en\",\"theme\":\"system\",\"region\":\"world\",\"disabled_providers\":[]}")
+        let set1 = bridge_send_ok(h1, bridge_cmd(4, 50, 1, "settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"2\",\"disabled\":true}"))?
+        assert set1.contains("\"change\":{\"kind\":\"settings\",\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\"]}")
+        assert set1.contains("\"kind\":\"event\"") && set1.contains("\"seq\":\"1\"")
+        // Legacy device check immediately sees API v1 settings.set changes.
+        let n = wire_device_check(h1, 2, true, mut room)
+        assert n > 0
+        let check1 = std.text.from_utf8(room.slice(0, n.to_u64()))?
+        assert check1.contains("\"region\":\"FR\"") && check1.contains("\"disabled\":true") && check1.contains("\"allowed\":false")
+        assert wire_close(h1)
+
+        // Phase 2 (session 51): cold restart restores DeviceSettings into Application immediately.
+        let h2 = open_checkpoint(51, db)
+        assert h2 != 0
+        bridge_hello_attach(h2, 51)?
+        let restored_get = bridge_send_ok(h2, bridge_cmd(3, 51, 1, "settings.get", "{}"))?
+        assert restored_get.contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\"]}")
+        // Legacy vc_wire_set_region syncs into API v1 settings.get as well.
+        assert dispatch_set_region(h2, std.bytes.of_str("DE")) == 0
+        let after_legacy = bridge_send_ok(h2, bridge_cmd(4, 51, 1, "settings.get", "{}"))?
+        assert after_legacy.contains("\"region\":\"DE\"")
+
+        // Damage checkpoint: invalid_setting refused without write; valid settings.set fails with -3 and rolls back.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        let invalid = bridge_send_ok(h2, bridge_cmd(5, 51, 1, "settings.set", "{\"language\":\"bad--lang\",\"region\":\"US\"}"))?
+        assert invalid.contains("\"refusal\":\"invalid_setting\"")
+        assert wire_send(h2, std.bytes.of_str(bridge_cmd(6, 51, 1, "settings.set", "{\"language\":\"en\",\"theme\":\"zinc\",\"region\":\"US\",\"provider_id\":\"2\",\"disabled\":false}"))) == -3
+        let rolled_get = bridge_send_ok(h2, bridge_cmd(7, 51, 1, "settings.get", "{}"))?
+        assert rolled_get.contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"DE\",\"disabled_providers\":[\"2\"]}")
+        let n2 = wire_device_check(h2, 2, true, mut room)
+        assert n2 > 0
+        let check2 = std.text.from_utf8(room.slice(0, n2.to_u64()))?
+        assert check2.contains("\"region\":\"DE\"") && check2.contains("\"disabled\":true") && check2.contains("\"allowed\":false")
+        // Reattach on the same handle remains fully usable after rollback.
+        let reattach = bridge_send_ok(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"8\",\"session\":\"51\",\"op\":\"attach\",\"args\":{}}")?
+        assert reattach.contains("\"generation\":\"2\"")
+        assert wire_close(h2)
+        assert open_checkpoint(52, db) == 0
+    }
+}
+
+test "app_open starts empty and paused, persists mutations, and restores paused on cold restart" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-app-open-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "app.db")
+
+        // Path validation matches vc_persistent_open.
+        assert app_open(60, std.bytes.of_str("relative.db")) == 0
+        assert app_open(60, std.bytes.of_str("/tmp/bad\0.db")) == 0
+        let bad_utf8 = std.bytes.Bytes.new()
+        bad_utf8.push_byte(255)
+        assert app_open(60, bad_utf8.view_of()) == 0
+
+        // Phase 1 (session 60): fresh DB starts with empty library/queue and paused playback.
+        let h1 = app_open(60, std.bytes.of_str(db))
+        assert h1 != 0
+        let empty_paused = std.hot.try_with_box_mut<WireBridge, bool>(h1) { bridge =>
+            bridge.session.model.active().is_none() && bridge.session.model.queue().is_empty()
+        } ?? false
+        assert empty_paused
+        let _ = bridge_send_ok(h1, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"60\",\"op\":\"hello\",\"args\":{}}")?
+        let att1 = bridge_send_ok(h1, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"60\",\"op\":\"attach\",\"args\":{}}")?
+        assert att1.contains("\"active\":null,\"playing\":null,\"favorite\":false")
+        let q0 = bridge_send_ok(h1, bridge_cmd(3, 60, 1, "queue.list", "{}"))?
+        assert q0.contains("\"entries\":[]")
+
+        // Enqueue, play, save, favorite, and update settings; every mutation persists to SQLite v5.
+        let enq1 = bridge_send_ok(h1, bridge_cmd(4, 60, 1, "queue.enqueue", "{\"track_id\":\"101\"}"))?
+        assert enq1.contains("\"kind\":\"enqueued\"") && enq1.contains("\"track_id\":\"101\"") && enq1.contains("\"serial\":\"1\"")
+        let enq2 = bridge_send_ok(h1, bridge_cmd(5, 60, 1, "queue.enqueue", "{\"track_id\":\"102\"}"))?
+        assert enq2.contains("\"kind\":\"enqueued\"") && enq2.contains("\"track_id\":\"102\"") && enq2.contains("\"serial\":\"2\"")
+        let play1 = bridge_send_ok(h1, bridge_cmd(6, 60, 1, "playback.play", "{\"entry\":{\"session\":\"60\",\"serial\":\"1\"}}"))?
+        assert play1.contains("\"kind\":\"playback\"") && play1.contains("\"id\":\"101\"") && play1.contains("\"serial\":\"1\"")
+        let playing_now = std.hot.try_with_box_mut<WireBridge, bool>(h1) { bridge =>
+            bridge.session.model.active().is_some()
+        } ?? false
+        assert playing_now
+        let sv = bridge_send_ok(h1, bridge_cmd(7, 60, 1, "save.set", "{\"item\":{\"kind\":\"track\",\"id\":\"101\"},\"value\":true}"))?
+        assert sv.contains("\"kind\":\"saved\"") && sv.contains("\"id\":\"101\"")
+        let fv = bridge_send_ok(h1, bridge_cmd(8, 60, 1, "favorite.set", "{\"item\":{\"kind\":\"track\",\"id\":\"101\"},\"value\":true}"))?
+        assert fv.contains("\"kind\":\"favorite\"") && fv.contains("\"id\":\"101\"")
+        let st = bridge_send_ok(h1, bridge_cmd(9, 60, 1, "settings.set", "{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"provider_id\":\"2\",\"disabled\":true}"))?
+        assert st.contains("\"kind\":\"settings\"") && st.contains("\"language\":\"fr\"") && st.contains("\"theme\":\"graphite\"") && st.contains("\"region\":\"FR\"")
+        assert wire_close(h1)
+
+        // Phase 2 (session 61): cold restart restores queue/saved/favorites/settings cleanly PAUSED.
+        let h2 = app_open(61, std.bytes.of_str(db))
+        assert h2 != 0
+        let restored_paused = std.hot.try_with_box_mut<WireBridge, bool>(h2) { bridge =>
+            bridge.session.model.active().is_none() && bridge.session.model.queue().len() == 2
+        } ?? false
+        assert restored_paused
+        let _ = bridge_send_ok(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"1\",\"session\":\"61\",\"op\":\"hello\",\"args\":{}}")?
+        let att2 = bridge_send_ok(h2, "{\"v\":1,\"kind\":\"command\",\"id\":\"2\",\"session\":\"61\",\"op\":\"attach\",\"args\":{}}")?
+        assert att2.contains("\"active\":null,\"playing\":null")
+        let q2 = bridge_send_ok(h2, bridge_cmd(3, 61, 1, "queue.list", "{}"))?
+        assert q2.contains("\"track_id\":\"101\"") && q2.contains("\"track_id\":\"102\"")
+        assert !q2.contains("\"track_id\":\"42\"") && !q2.contains("\"track_id\":\"43\"")
+        let saved2 = bridge_send_ok(h2, bridge_cmd(4, 61, 1, "library.saved_page", "{\"start\":\"0\",\"limit\":\"10\"}"))?
+        assert saved2.contains("\"total\":\"1\"") && saved2.contains("\"id\":\"101\"") && saved2.contains("\"favorite\":true")
+        let settings2 = bridge_send_ok(h2, bridge_cmd(5, 61, 1, "settings.get", "{}"))?
+        assert settings2.contains("\"value\":{\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[\"2\"]}")
+        // Explicit playback.play resumes the restored selection on demand.
+        let play2 = bridge_send_ok(h2, bridge_cmd(6, 61, 1, "playback.play", "{}"))?
+        assert play2.contains("\"kind\":\"playback\"") && play2.contains("\"id\":\"101\"") && play2.contains("\"serial\":\"1\"")
+        assert wire_close(h2)
+
+        // Corrupt checkpoint file is refused on app_open.
+        std.sys.Fs.write(db, std.bytes.of_str("damaged"))?
+        assert app_open(62, std.bytes.of_str(db)) == 0
+    }
+}

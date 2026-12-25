@@ -1,0 +1,325 @@
+namespace app
+
+// Headless coordinator for device-local download jobs. It registers many core
+// Download state machines against one shared device catalog, bounds the number
+// of unfinished jobs, fences stale attempts and reports when a verified copy
+// becomes visible. The host still owns transfer, integrity checks, storage
+// quotas and every byte; this file performs no I/O.
+
+/// Host-facing identity of one registered job. The session scopes the ticket
+/// so callbacks from a previous process expire after restart (D59). source_id
+/// is the reserved device-local identity; the copy publishes as
+/// Source.Download(source_id) only after verified publication (D31).
+@derive(Copy, Eq)
+pub struct DownloadTicket {
+    pub session: u64
+    pub job: u64
+    pub source_id: u64
+    pub item: vehicoule.Item
+}
+
+/// Result of beginning a job. Started minted a fresh attempt; Existing
+/// returned the current attempt of a registration already in flight or
+/// published, so repeating a begin changes nothing.
+@derive(Copy, Eq)
+pub enum DownloadBegin {
+    Started { ticket: DownloadTicket, attempt: vehicoule.DownloadAttempt }
+    Existing { ticket: DownloadTicket, attempt: vehicoule.DownloadAttempt }
+}
+
+/// What one command or event changed. None means the input was stale,
+/// duplicate, foreign or out of phase and changed nothing.
+@derive(Copy, Eq)
+pub enum DownloadChange {
+    None
+    Progress { ticket: DownloadTicket, bytes: u64 }
+    Paused { ticket: DownloadTicket }
+    Resumed { ticket: DownloadTicket, attempt: vehicoule.DownloadAttempt }
+    Verifying { ticket: DownloadTicket }
+    Published { ticket: DownloadTicket }
+    Failed { ticket: DownloadTicket, error: vehicoule.DownloadError }
+    Cancelled { ticket: DownloadTicket }
+    Revoked { ticket: DownloadTicket }
+}
+
+/// The bound on unfinished jobs was reached. Terminal jobs never count.
+@derive(Copy, Eq)
+pub struct DownloadBoundReached { pub limit: u64 }
+
+/// An identity conflict. job names the conflicting registration: the requested
+/// job ID when the identity itself is refused (mismatched ticket or retired
+/// reuse), or the job already holding the item or source ID.
+@derive(Copy, Eq)
+pub struct DownloadConflict { pub job: u64 }
+
+/// No fresh attempt identity remains for a restart.
+@derive(Copy, Eq)
+pub struct DownloadAttemptExhausted {}
+
+priv struct JobEntry {
+    priv ticket: DownloadTicket
+    priv download: vehicoule.Download
+}
+
+/// One registry per device catalog and process. Supply a fresh session ID
+/// after restart; limit bounds jobs in a non-terminal phase (Active, Paused,
+/// Verifying). Job and source identities are single-use within a session: a
+/// removed job never frees them, so a late callback cannot publish over a
+/// reused identity (D34).
+pub struct DownloadCoordinator {
+    priv session: u64
+    priv limit: u64
+    priv active: u64
+    priv jobs: Map<u64, JobEntry>
+    priv items: Map<vehicoule.Item, u64>
+    priv sources: Map<u64, u64>
+    priv used: Set<u64>
+}
+
+pub fn DownloadCoordinator.new(session: u64, limit: u64) -> DownloadCoordinator {
+    DownloadCoordinator {
+        session, limit, active: 0,
+        jobs: Map.new(), items: Map.new(), sources: Map.new(), used: Set.new()
+    }
+}
+
+pub fn DownloadCoordinator.session(c: DownloadCoordinator) -> u64 { c.session }
+
+pub fn DownloadCoordinator.limit(c: DownloadCoordinator) -> u64 { c.limit }
+
+/// Jobs currently in a non-terminal phase.
+pub fn DownloadCoordinator.active(c: DownloadCoordinator) -> u64 { c.active }
+
+/// Registered jobs, including terminal ones not yet removed.
+pub fn DownloadCoordinator.tracked(c: DownloadCoordinator) -> u64 { c.jobs.len() }
+
+/// Begin a job for the item under host-supplied identities. Repeating a begin
+/// for a live or published registration returns Existing; a dead registration
+/// (cancelled, failed, revoked) restarts with a fresh attempt on the same
+/// identities. One registered job per item; identities are single-use per
+/// session, so a removed job ID or source ID is refused.
+pub fn DownloadCoordinator.begin(mut c: DownloadCoordinator, job: u64, source_id: u64, item: vehicoule.Item) -> DownloadBegin fails { DownloadBoundReached, DownloadConflict, DownloadAttemptExhausted } {
+    let ticket = DownloadTicket { session: c.session, job, source_id, item }
+    if c.jobs.contains(job) {
+        let .Some(entry) = c.jobs.remove(job) else { fail DownloadConflict { job } }
+        if entry.ticket != ticket {
+            c.jobs.insert(job, move entry)
+            fail DownloadConflict { job }
+        }
+        match entry.download.phase() {
+            .Idle | .Cancelled | .Failed | .Revoked => {
+                if c.active >= c.limit {
+                    c.jobs.insert(job, move entry)
+                    fail DownloadBoundReached { limit: c.limit }
+                }
+                let .Some(attempt) = entry.download.start() else {
+                    c.jobs.insert(job, move entry)
+                    fail DownloadAttemptExhausted {}
+                }
+                c.active += 1
+                c.items.insert(item, job)
+                c.jobs.insert(job, move entry)
+                return .Started { ticket, attempt }
+            }
+            _ => {
+                let .Some(attempt) = entry.download.attempt() else {
+                    c.jobs.insert(job, move entry)
+                    fail DownloadAttemptExhausted {}
+                }
+                c.jobs.insert(job, move entry)
+                return .Existing { ticket, attempt }
+            }
+        }
+    }
+    if c.used.contains(job) { fail DownloadConflict { job } }
+    if c.items.contains(item) {
+        let .Some(holder) = c.items.lookup(item) else { fail DownloadConflict { job } }
+        fail DownloadConflict { job: holder }
+    }
+    if c.sources.contains(source_id) {
+        let .Some(holder) = c.sources.lookup(source_id) else { fail DownloadConflict { job } }
+        fail DownloadConflict { job: holder }
+    }
+    if c.active >= c.limit { fail DownloadBoundReached { limit: c.limit } }
+    let download = vehicoule.Download.new(job, source_id, item)
+    let .Some(attempt) = download.start() else { fail DownloadAttemptExhausted {} }
+    c.jobs.insert(job, JobEntry { ticket, download: move download })
+    let _ = c.used.insert(job)
+    c.items.insert(item, job)
+    c.sources.insert(source_id, job)
+    c.active += 1
+    .Started { ticket, attempt }
+}
+
+priv fn download_phase_live(phase: vehicoule.DownloadPhase) -> bool {
+    match phase {
+        .Active | .Paused | .Verifying => true
+        _ => false
+    }
+}
+
+/// Bookkeeping after a phase transition: a job leaving the unfinished phases
+/// frees its slot, and a dead job releases the item, while a published job
+/// keeps it so a repeated begin reports Existing.
+priv fn DownloadCoordinator.settle(mut c: DownloadCoordinator, ticket: DownloadTicket, before: vehicoule.DownloadPhase, after: vehicoule.DownloadPhase) {
+    if download_phase_live(before) && !download_phase_live(after) { c.active -= 1 }
+    match after {
+        .Cancelled | .Failed | .Revoked => {
+            if c.items.lookup(ticket.item) == .Some(ticket.job) { let _ = c.items.remove(ticket.item) }
+        }
+        _ => {}
+    }
+}
+
+/// Apply one host event to the job named by the ticket. Stale sessions,
+/// unknown or retired jobs, mismatched tickets and stale attempts are silent
+/// (None); the core Download machine fences attempt serials and cross-job
+/// attempts (D34). A source conflict during verification propagates and
+/// leaves the job in Verifying so the host can resolve it or cancel.
+pub fn DownloadCoordinator.event(mut c: DownloadCoordinator, mut catalog: vehicoule.Catalog, ticket: DownloadTicket, event: vehicoule.DownloadEvent) -> DownloadChange fails { vehicoule.SourceConflict } {
+    if ticket.session != c.session { return .None }
+    let .Some(entry) = c.jobs.remove(ticket.job) else { return .None }
+    if entry.ticket != ticket {
+        c.jobs.insert(ticket.job, move entry)
+        return .None
+    }
+    let before = entry.download.phase()
+    let outcome = entry.download.update(mut catalog, event) catch { vehicoule.SourceConflict { existing } => {
+        c.jobs.insert(ticket.job, move entry)
+        fail vehicoule.SourceConflict { existing }
+    } }
+    let after = entry.download.phase()
+    if before != after { c.settle(ticket, before, after) }
+    let bytes = entry.download.bytes()
+    let attempt = entry.download.attempt()
+    let error = entry.download.error()
+    c.jobs.insert(ticket.job, move entry)
+    match outcome {
+        .Ignored => .None
+        .Published => .Published { ticket }
+        .Applied => match event {
+            .Progress { .. } => .Progress { ticket, bytes }
+            .Pause { .. } => .Paused { ticket }
+            .Resume { .. } => {
+                let .Some(current) = attempt else { return .None }
+                .Resumed { ticket, attempt: current }
+            }
+            .Complete { .. } => .Verifying { ticket }
+            .VerificationFailed { .. } | .Failed { .. } => {
+                let .Some(e) = error else { return .None }
+                .Failed { ticket, error: e }
+            }
+            .Cancel { .. } => .Cancelled { ticket }
+            .Revoked { .. } => .Revoked { ticket }
+            .Verified { .. } => .None
+        }
+    }
+}
+
+/// Cancel the current attempt of a registered job. Unknown, retired, stale or
+/// terminal jobs are silent no-ops, so repeated cancels are idempotent.
+pub fn DownloadCoordinator.cancel(mut c: DownloadCoordinator, mut catalog: vehicoule.Catalog, ticket: DownloadTicket) -> DownloadChange fails { vehicoule.SourceConflict } {
+    let .Some(attempt) = c.attempt(ticket) else { return .None }
+    c.event(mut catalog, ticket, .Cancel { attempt })?
+}
+
+/// Retire a job from the registry; late events for it become silent. A
+/// published copy stays linked in the catalog until the host revokes it, and
+/// the job and source identities stay reserved for the session. Returns false
+/// for unknown or mismatched tickets, so repeated removes are idempotent.
+pub fn DownloadCoordinator.remove(mut c: DownloadCoordinator, ticket: DownloadTicket) -> bool {
+    if ticket.session != c.session { return false }
+    let .Some(entry) = c.jobs.remove(ticket.job) else { return false }
+    if entry.ticket != ticket {
+        c.jobs.insert(ticket.job, move entry)
+        return false
+    }
+    if download_phase_live(entry.download.phase()) { c.active -= 1 }
+    if c.items.lookup(ticket.item) == .Some(ticket.job) { let _ = c.items.remove(ticket.item) }
+    true
+}
+
+/// The registered job tracking the item, if any.
+pub fn DownloadCoordinator.ticket(c: DownloadCoordinator, item: vehicoule.Item) -> Option<DownloadTicket> {
+    let .Some(job) = c.items.lookup(item) else { return .None }
+    let .Some(entry) = c.jobs.get_view(job) else { return .None }
+    .Some(entry.ticket)
+}
+
+/// The registered ticket for a job ID while the job is still tracked. Wire
+/// commands that carry only {job, source_id, attempt} reconstruct the full
+/// ticket through this lookup and then fence source_id and the attempt
+/// serial themselves, so a mismatched ticket never acts on a different
+/// registration that reused the job ID.
+pub fn DownloadCoordinator.job_ticket(c: DownloadCoordinator, job: u64) -> Option<DownloadTicket> {
+    let .Some(entry) = c.jobs.get_view(job) else { return .None }
+    .Some(entry.ticket)
+}
+
+/// One tracked job row for host listing. Rows come back ordered by ascending
+/// job ID (see DownloadCoordinator.rows).
+@derive(Copy, Eq)
+pub struct DownloadJobRow {
+    pub ticket: DownloadTicket
+    pub phase: vehicoule.DownloadPhase
+    pub bytes: u64
+    pub attempt: Option<vehicoule.DownloadAttempt>
+    pub error: Option<vehicoule.DownloadError>
+}
+
+/// Every tracked job ordered by ascending job ID, including terminal jobs not
+/// yet removed. Job identities are single-use per session, so the order is
+/// total and deterministic. event() and begin() remove + re-insert entries
+/// and Map.remove swap-removes, which reorders the registry's iteration order
+/// under concurrent progress; sorting here keeps index-based list pages stable
+/// across progress events that do not bump the download revision, so pages
+/// cannot duplicate or skip rows.
+pub fn DownloadCoordinator.rows(c: DownloadCoordinator) -> Vec<DownloadJobRow> {
+    let rows: Vec<DownloadJobRow> = Vec.new()
+    for job in c.jobs.keys_view() {
+        let .Some(entry) = c.jobs.get_view(job) else { continue }
+        rows.push(DownloadJobRow {
+            ticket: entry.ticket,
+            phase: entry.download.phase(),
+            bytes: entry.download.bytes(),
+            attempt: entry.download.attempt(),
+            error: entry.download.error()
+        })
+    }
+    rows.sort_by { a, b => a.ticket.job.cmp(b.ticket.job) }
+    move rows
+}
+
+pub fn DownloadCoordinator.phase(c: DownloadCoordinator, ticket: DownloadTicket) -> Option<vehicoule.DownloadPhase> {
+    if ticket.session != c.session { return .None }
+    let .Some(entry) = c.jobs.get_view(ticket.job) else { return .None }
+    if entry.ticket != ticket { return .None }
+    .Some(entry.download.phase())
+}
+
+/// The current attempt identity; tag every host callback with it.
+pub fn DownloadCoordinator.attempt(c: DownloadCoordinator, ticket: DownloadTicket) -> Option<vehicoule.DownloadAttempt> {
+    if ticket.session != c.session { return .None }
+    let .Some(entry) = c.jobs.get_view(ticket.job) else { return .None }
+    if entry.ticket != ticket { return .None }
+    entry.download.attempt()
+}
+
+pub fn DownloadCoordinator.bytes(c: DownloadCoordinator, ticket: DownloadTicket) -> Option<u64> {
+    if ticket.session != c.session { return .None }
+    let .Some(entry) = c.jobs.get_view(ticket.job) else { return .None }
+    if entry.ticket != ticket { return .None }
+    .Some(entry.download.bytes())
+}
+
+/// The tracked job whose verified copy currently resolves for the item.
+/// Publication alone is not visibility: the catalog must still link the copy
+/// to the item (D31). A removed job no longer reports here even while its
+/// catalog link survives.
+pub fn DownloadCoordinator.verified_copy(c: DownloadCoordinator, catalog: vehicoule.Catalog, item: vehicoule.Item) -> Option<DownloadTicket> {
+    let .Some(job) = c.items.lookup(item) else { return .None }
+    let .Some(entry) = c.jobs.get_view(job) else { return .None }
+    let .Some(source) = entry.download.source() else { return .None }
+    if catalog.owner(source) != .Some(item) { return .None }
+    .Some(entry.ticket)
+}

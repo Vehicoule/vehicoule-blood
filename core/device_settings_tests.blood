@@ -1,0 +1,151 @@
+namespace vehicoule
+
+priv fn device_settings_fixture() -> DeviceSettings {
+    let settings = DeviceSettings.new()
+    assert settings.set_language("fr")
+    settings.set_theme(.Graphite)
+    assert settings.set_region("FR")
+    settings.set_disabled(Provider { id: 20 }, true)
+    settings.set_disabled(Provider { id: 3 }, true)
+    settings.set_disabled(Provider { id: 20 }, true)
+    move settings
+}
+
+test "device settings defaults are deterministic" {
+    let settings = DeviceSettings.new()
+    assert settings.language() == "en"
+    assert settings.theme() == .System
+    assert settings.r#region() == "world"
+    assert !settings.is_disabled(Provider { id: 1 })
+    assert settings.encode() == "{\"version\":1,\"language\":\"en\",\"theme\":\"system\",\"region\":\"world\",\"disabled_providers\":[]}"
+}
+
+test "device settings round-trip preserves preferences and sorted opt-outs" {
+    let settings = device_settings_fixture()
+    let data = settings.encode()
+    assert data == "{\"version\":1,\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":[3,20]}"
+    let restored = DeviceSettings.decode(data)?
+    assert restored.language() == "fr"
+    assert restored.theme() == .Graphite
+    assert restored.r#region() == "FR"
+    assert restored.is_disabled(Provider { id: 3 })
+    assert restored.is_disabled(Provider { id: 20 })
+    assert !restored.is_disabled(Provider { id: 4 })
+    assert restored.encode() == data
+
+    let unsorted = data.replace("\"disabled_providers\":[3,20]", "\"disabled_providers\":[20,3]")
+    assert unsorted != data
+    assert DeviceSettings.decode(unsorted)?.encode() == data
+}
+
+test "device settings setters reject bad values without mutation" {
+    let settings = device_settings_fixture()
+    let before = settings.encode()
+    for bad in ["", " ", "fr ", " fr", "fr--CA", "-fr", "fr-", "fr_CA", "fr CA", "é"] {
+        assert !settings.set_language(bad.clone())
+        assert settings.encode() == before
+    }
+    assert !settings.set_language(std.text.repeat("a", 129))
+    assert settings.encode() == before
+
+    for bad in ["", "World", "world ", "fr", "F", "FRA", "F1", "FR "] {
+        assert !settings.set_region(bad.clone())
+        assert settings.encode() == before
+    }
+
+    assert settings.set_language("pt-BR")
+    assert settings.set_region("world")
+    assert settings.language() == "pt-BR"
+    assert settings.r#region() == "world"
+}
+
+test "device settings decoder rejects malformed and non-version-1 data" {
+    let data = device_settings_fixture().encode()
+    for bad in [
+        "",
+        "not json",
+        "{}",
+        "${data} {}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":\"1\""),
+        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        data.replace("\"language\":\"fr\"", "\"language\":\"fr\",\"language\":\"en\""),
+        "{\"version\":1,\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\"}",
+        "{\"version\":1,\"language\":\"fr\",\"theme\":\"graphite\",\"region\":\"FR\",\"disabled_providers\":{}}"
+    ] {
+        assert bad != data
+        assert (try DeviceSettings.decode(bad)).is_err()
+    }
+}
+
+test "device settings decoder rejects bad values and duplicate providers" {
+    let data = device_settings_fixture().encode()
+    for bad in [
+        data.replace("\"language\":\"fr\"", "\"language\":\"\""),
+        data.replace("\"language\":\"fr\"", "\"language\":\"fr--CA\""),
+        data.replace("\"language\":\"fr\"", "\"language\":\"fr_CA\""),
+        data.replace("\"theme\":\"graphite\"", "\"theme\":\"bogus\""),
+        data.replace("\"theme\":\"graphite\"", "\"theme\":\"Graphite\""),
+        data.replace("\"region\":\"FR\"", "\"region\":\"fr\""),
+        data.replace("\"region\":\"FR\"", "\"region\":\"FRA\""),
+        data.replace("\"region\":\"FR\"", "\"region\":\"world \""),
+        data.replace("\"disabled_providers\":[3,20]", "\"disabled_providers\":[3,3]"),
+        data.replace("\"disabled_providers\":[3,20]", "\"disabled_providers\":[3,\"20\"]")
+    ] {
+        assert bad != data
+        assert (try DeviceSettings.decode(bad)).is_err()
+    }
+}
+
+test "device settings never enable an undeclared provider" {
+    let disabled = Provider { id: 7 }
+    let declared = Provider { id: 8 }
+    let undeclared = Provider { id: 9 }
+    let settings = DeviceSettings.new()
+    settings.set_disabled(disabled, true)
+    let restored = DeviceSettings.decode(settings.encode())?
+
+    assert !restored.allows_provider(disabled, true)
+    assert restored.allows_provider(declared, true)
+    assert !restored.allows_provider(undeclared, false)
+    assert !restored.allows_provider(disabled, false)
+
+    restored.set_disabled(disabled, false)
+    assert !restored.is_disabled(disabled)
+    assert !restored.allows_provider(disabled, false)
+    assert restored.allows_provider(disabled, true)
+    assert !restored.allows_provider(undeclared, false)
+}
+
+test "device settings preserve an opt-out for a currently undeclared provider" {
+    let provider = Provider { id: 99 }
+    let settings = DeviceSettings.new()
+    settings.set_disabled(provider, true)
+    let restored = DeviceSettings.decode(settings.encode())?
+    assert restored.is_disabled(provider)
+    assert !restored.allows_provider(provider, false)
+    assert !restored.allows_provider(provider, true)
+    assert restored.encode() == settings.encode()
+}
+
+test "device settings disabled_providers_ids returns sorted unique ids and validators match setters" {
+    let settings = DeviceSettings.new()
+    assert settings.disabled_providers_ids().is_empty()
+    settings.set_disabled(Provider { id: 99 }, true)
+    settings.set_disabled(Provider { id: 2 }, true)
+    settings.set_disabled(Provider { id: 15 }, true)
+    settings.set_disabled(Provider { id: 2 }, true)
+    let ids = settings.disabled_providers_ids()
+    assert ids.len() == 3
+    assert ids[0] == 2 && ids[1] == 15 && ids[2] == 99
+    assert DeviceSettings.valid_language("en")
+    assert DeviceSettings.valid_language("pt-BR")
+    assert !DeviceSettings.valid_language("")
+    assert !DeviceSettings.valid_language("fr--CA")
+    assert DeviceSettings.valid_region("world")
+    assert DeviceSettings.valid_region("FR")
+    assert !DeviceSettings.valid_region("fr")
+    assert !DeviceSettings.valid_region("FRA")
+}
+

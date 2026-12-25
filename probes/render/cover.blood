@@ -1,0 +1,44 @@
+namespace rendercheck
+
+priv fn abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn peak(x: i64, at: i64, width: i64, height: i64) -> i64 {
+    let d = abs(x - at)
+    if d < width { height * (width - d) / width } else { 0 }
+}
+
+priv fn pixel(x: u64, y: u64) -> (u8, u8, u8) {
+    let px = x.to_i64()
+    let py = y.to_i64()
+    let dx = px - 72
+    let dy = py - 47
+    let sun = dx * dx + dy * dy <= 26 * 26
+    let far = 86 - peak(px, 22, 34, 22) - peak(px, 78, 30, 18) - peak(px, 119, 40, 28)
+    let mid = 106 - peak(px, 8, 30, 22) - peak(px, 58, 34, 30) - peak(px, 103, 26, 20) - peak(px, 137, 32, 25)
+    let near = 125 - peak(px, 40, 44, 20) - peak(px, 112, 50, 24)
+    if py >= 125 {
+        if (py == 128 || py == 129) && px >= 52 && px <= 92 { (246, 178, 133) }
+        else if (py == 135 || py == 136) && px >= 60 && px <= 84 { (248, 236, 214) }
+        else if (py == 141 || py == 142) && px >= 67 && px <= 77 { (246, 178, 133) }
+        else { (20, 63, 71) }
+    } else if py >= near { (14, 48, 56) }
+    else if py >= mid { (28, 78, 84) }
+    else if py >= far { (56, 108, 108) }
+    else if sun && dx < 0 && dy < 0 && dx * dx + dy * dy >= 21 * 21 { (246, 178, 133) }
+    else if sun { (230, 111, 52) }
+    else { (248, 236, 214) }
+}
+
+priv fn cover_rgba() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(144 * 144 * 4)
+    for y in 0..144 {
+        for x in 0..144 {
+            let c = pixel(x, y)
+            out.push(c.0)
+            out.push(c.1)
+            out.push(c.2)
+            out.push(255)
+        }
+    }
+    out
+}

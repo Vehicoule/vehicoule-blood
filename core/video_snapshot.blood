@@ -1,0 +1,160 @@
+namespace vehicoule
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VideoSnapshotFilm {
+    id: u64
+    cuts: Option<Vec<u64>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VideoSnapshotEpisode {
+    id: u64
+    cuts: Option<Vec<u64>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VideoSnapshotSeason {
+    id: u64
+    episodes: Option<Vec<VideoSnapshotEpisode>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VideoSnapshotSeries {
+    id: u64
+    seasons: Vec<VideoSnapshotSeason>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VideoSnapshot {
+    version: u64
+    films: Vec<VideoSnapshotFilm>
+    series: Vec<VideoSnapshotSeries>
+}
+
+@derive(Copy)
+pub struct InvalidVideoSnapshot {}
+
+priv fn encode_video_cut_ids(cuts: Option<[Cut]>) -> Option<Vec<u64>> {
+    if cuts is .Some(items) {
+        let ids: Vec<u64> = []
+        for cut in items { ids.push(cut.id) }
+        return .Some(move ids)
+    }
+    .None
+}
+
+priv fn encode_video_episodes(c: VideoCatalog, season: Season) -> Option<Vec<VideoSnapshotEpisode>> {
+    if c.episodes(season) is .Some(items) {
+        let episodes: Vec<VideoSnapshotEpisode> = []
+        for episode in items {
+            episodes.push(VideoSnapshotEpisode {
+                id: episode.id,
+                cuts: encode_video_cut_ids(c.episode_cuts(episode))
+            })
+        }
+        return .Some(move episodes)
+    }
+    .None
+}
+
+priv fn encode_video_seasons(c: VideoCatalog, series: Series) -> Vec<VideoSnapshotSeason> {
+    let seasons: Vec<VideoSnapshotSeason> = []
+    if c.seasons(series) is .Some(items) {
+        for season in items {
+            seasons.push(VideoSnapshotSeason {
+                id: season.id,
+                episodes: encode_video_episodes(c, season)
+            })
+        }
+    }
+    seasons
+}
+
+/// Serialize films and series in insertion order, preserving nested ownership,
+/// explicit list order and the distinction between unknown and empty lists.
+pub fn VideoCatalog.encode(c: VideoCatalog) -> str {
+    let films: Vec<VideoSnapshotFilm> = []
+    for film in c.films.items_view() {
+        films.push(VideoSnapshotFilm {
+            id: film.id,
+            cuts: encode_video_cut_ids(c.film_cuts(film))
+        })
+    }
+    let series: Vec<VideoSnapshotSeries> = []
+    for item in c.series.items_view() {
+        series.push(VideoSnapshotSeries {
+            id: item.id,
+            seasons: encode_video_seasons(c, item)
+        })
+    }
+    std.json.encode(VideoSnapshot {
+        version: 1,
+        films: move films,
+        series: move series
+    })
+}
+
+/// Restore a version 1 snapshot through the catalog's public mutation methods.
+/// Rejects malformed data, unknown fields, unsupported versions, duplicate IDs
+/// and ownership of a season, episode or cut by more than one parent.
+pub fn VideoCatalog.decode(data: str) -> VideoCatalog fails { InvalidVideoSnapshot } {
+    let snap: VideoSnapshot = std.json.decode(data) catch { std.json.Bad { .. } => fail InvalidVideoSnapshot {} }
+    if snap.version != 1 { fail InvalidVideoSnapshot {} }
+
+    let catalog = VideoCatalog.new()
+    let film_ids: Set<u64> = Set.new()
+    let series_ids: Set<u64> = Set.new()
+    let season_ids: Set<u64> = Set.new()
+    let episode_ids: Set<u64> = Set.new()
+    let cut_ids: Set<u64> = Set.new()
+
+    for saved in snap.films.view_of() {
+        if !film_ids.insert(saved.id) { fail InvalidVideoSnapshot {} }
+        let film = Film { id: saved.id }
+        if !catalog.put_film(film) { fail InvalidVideoSnapshot {} }
+        if saved.cuts is .Some(ids) {
+            let cuts: Vec<Cut> = []
+            for id in ids.view_of() {
+                if !cut_ids.insert(id) { fail InvalidVideoSnapshot {} }
+                cuts.push(Cut { id })
+            }
+            if !catalog.set_film_cuts(film, move cuts) { fail InvalidVideoSnapshot {} }
+        }
+    }
+
+    for saved_series in snap.series.view_of() {
+        if !series_ids.insert(saved_series.id) { fail InvalidVideoSnapshot {} }
+        let series = Series { id: saved_series.id }
+        if !catalog.put_series(series) { fail InvalidVideoSnapshot {} }
+        for saved_season in saved_series.seasons.view_of() {
+            if !season_ids.insert(saved_season.id) { fail InvalidVideoSnapshot {} }
+            let season = Season { id: saved_season.id }
+            if !catalog.put_season(series, season) { fail InvalidVideoSnapshot {} }
+            if saved_season.episodes is .Some(saved_episodes) {
+                let episodes: Vec<Episode> = []
+                for saved_episode in saved_episodes.view_of() {
+                    if !episode_ids.insert(saved_episode.id) { fail InvalidVideoSnapshot {} }
+                    episodes.push(Episode { id: saved_episode.id })
+                }
+                if !catalog.set_episodes(season, move episodes) { fail InvalidVideoSnapshot {} }
+                for saved_episode in saved_episodes.view_of() {
+                    if saved_episode.cuts is .Some(ids) {
+                        let cuts: Vec<Cut> = []
+                        for id in ids.view_of() {
+                            if !cut_ids.insert(id) { fail InvalidVideoSnapshot {} }
+                            cuts.push(Cut { id })
+                        }
+                        let episode = Episode { id: saved_episode.id }
+                        if !catalog.set_episode_cuts(episode, move cuts) { fail InvalidVideoSnapshot {} }
+                    }
+                }
+            }
+        }
+    }
+    move catalog
+}

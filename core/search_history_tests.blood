@@ -1,0 +1,252 @@
+namespace vehicoule
+
+priv fn expect_queries(h: SearchHistory, expected: [str]) {
+    let entries = h.entries()
+    assert entries.len() == expected.len()
+    for i in 0..expected.len() { assert entries[i].query == expected[i] }
+}
+
+test "record stores queries most recent first" {
+    let h = SearchHistory.new()
+    assert h.is_empty()
+    assert h.record("alpha")
+    assert h.record("beta")
+    assert h.record("gamma")
+    assert h.len() == 3
+    assert !h.is_empty()
+    expect_queries(h, ["gamma", "beta", "alpha"])
+}
+
+test "blank and whitespace-only queries are ignored" {
+    let h = SearchHistory.new()
+    assert !h.record("")
+    assert !h.record("   ")
+    assert !h.record("\t\n")
+    assert h.len() == 0
+    assert h.is_empty()
+    expect_queries(h, [])
+}
+
+test "record trims surrounding whitespace" {
+    let h = SearchHistory.new()
+    assert h.record("  hello world  ")
+    assert h.record("\ttrimmed\n")
+    expect_queries(h, ["trimmed", "hello world"])
+}
+
+test "case-insensitive dedupe promotes to front with newest casing" {
+    let h = SearchHistory.new()
+    assert h.record("Hello")
+    assert h.record("World")
+    assert h.record("HELLO")
+    assert h.len() == 2
+    expect_queries(h, ["HELLO", "World"])
+    assert h.record("hello")
+    assert h.len() == 2
+    expect_queries(h, ["hello", "World"])
+    assert h.record("WORLD")
+    assert h.len() == 2
+    expect_queries(h, ["WORLD", "hello"])
+}
+
+test "max-20 bound evicts the least recent entry" {
+    let h = SearchHistory.new()
+    for i in 0..MAX_SEARCH_HISTORY {
+        assert h.record("query ${i}")
+    }
+    assert h.len() == MAX_SEARCH_HISTORY
+    expect_queries(h, [
+        "query 19", "query 18", "query 17", "query 16", "query 15",
+        "query 14", "query 13", "query 12", "query 11", "query 10",
+        "query 9", "query 8", "query 7", "query 6", "query 5",
+        "query 4", "query 3", "query 2", "query 1", "query 0"
+    ])
+    assert h.record("query 20")
+    assert h.len() == MAX_SEARCH_HISTORY
+    let entries = h.entries()
+    assert entries[0].query == "query 20"
+    assert entries[MAX_SEARCH_HISTORY - 1].query == "query 1"
+}
+
+test "re-searching an existing query at capacity does not evict" {
+    let h = SearchHistory.new()
+    for i in 0..MAX_SEARCH_HISTORY {
+        assert h.record("query ${i}")
+    }
+    assert h.record("QUERY 5")
+    assert h.len() == MAX_SEARCH_HISTORY
+    let entries = h.entries()
+    assert entries[0].query == "QUERY 5"
+    assert entries[1].query == "query 19"
+}
+
+test "overlong queries are ignored" {
+    let h = SearchHistory.new()
+    let exact = std.text.repeat("a", MAX_SEARCH_QUERY_BYTES)
+    assert h.record(exact)
+    assert h.len() == 1
+    let overlong = std.text.repeat("b", MAX_SEARCH_QUERY_BYTES + 1)
+    assert !h.record(overlong)
+    assert h.len() == 1
+    expect_queries(h, [exact])
+}
+
+test "remove deletes case-insensitively and reports misses" {
+    let h = SearchHistory.new()
+    assert h.record("Hello")
+    assert h.record("World")
+    assert h.record("Foo")
+    assert h.remove("hello")
+    assert h.len() == 2
+    expect_queries(h, ["Foo", "World"])
+    assert !h.remove("hello")
+    assert !h.remove("ghost")
+    assert !h.remove("")
+    assert h.len() == 2
+    assert h.remove("  WORLD  ")
+    assert h.len() == 1
+    expect_queries(h, ["Foo"])
+}
+
+test "clear drops every entry and reports prior emptiness" {
+    let h = SearchHistory.new()
+    assert !h.clear()
+    assert h.record("alpha")
+    assert h.record("beta")
+    assert h.clear()
+    assert h.len() == 0
+    assert h.is_empty()
+    expect_queries(h, [])
+    assert !h.clear()
+    assert h.record("gamma")
+    expect_queries(h, ["gamma"])
+}
+
+test "JSON round-trip preserves entries and order" {
+    let h = SearchHistory.new()
+    assert h.record("Hello")
+    assert h.record("World")
+    assert h.record("Foo Bar")
+    let data = h.encode()
+    let restored = SearchHistory.decode(data)?
+    assert restored.len() == 3
+    expect_queries(restored, ["Foo Bar", "World", "Hello"])
+    assert restored.encode() == data
+}
+
+test "JSON round-trip preserves an empty history" {
+    let h = SearchHistory.new()
+    let data = h.encode()
+    let restored = SearchHistory.decode(data)?
+    assert restored.len() == 0
+    assert restored.is_empty()
+    assert restored.encode() == data
+}
+
+test "JSON round-trip at the retention bound" {
+    let h = SearchHistory.new()
+    for i in 0..MAX_SEARCH_HISTORY {
+        assert h.record("query ${i}")
+    }
+    let data = h.encode()
+    let restored = SearchHistory.decode(data)?
+    assert restored.len() == MAX_SEARCH_HISTORY
+    assert restored.encode() == data
+}
+
+test "decoder rejects malformed JSON and unsupported versions" {
+    let h = SearchHistory.new()
+    assert h.record("alpha")
+    let data = h.encode()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        "[]",
+        "${data} {}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":99"),
+        data.replace("\"version\":1", "\"version\":\"1\"")
+    ] {
+        assert bad != data
+        assert (try SearchHistory.decode(bad)).is_err()
+    }
+}
+
+test "decoder rejects unknown and missing fields" {
+    let h = SearchHistory.new()
+    assert h.record("alpha")
+    let data = h.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"extra\":true"),
+        data.replace("{\"version\":1", "{\"version\":1,\"version\":1"),
+        "{\"version\":1}",
+        "{\"queries\":[]}",
+        "{\"version\":1,\"queries\":[] ,\"extra\":0}"
+    ] {
+        assert bad != data
+        assert (try SearchHistory.decode(bad)).is_err()
+    }
+}
+
+test "decoder rejects blank, overlong and duplicate queries" {
+    for bad in [
+        "{\"version\":1,\"queries\":[\"\"]}",
+        "{\"version\":1,\"queries\":[\"   \"]}",
+        "{\"version\":1,\"queries\":[\"Hello\",\"hello\"]}",
+        "{\"version\":1,\"queries\":[\"Hello\",\"HELLO\"]}",
+        "{\"version\":1,\"queries\":[\"  trimmed  \",\"trimmed\"]}"
+    ] {
+        assert (try SearchHistory.decode(bad)).is_err()
+    }
+    let overlong = std.text.repeat("x", MAX_SEARCH_QUERY_BYTES + 1)
+    let bad_overlong = "{\"version\":1,\"queries\":[\"${overlong}\"]}"
+    assert (try SearchHistory.decode(bad_overlong)).is_err()
+}
+
+test "decoder rejects lists beyond the retention bound" {
+    let queries: Vec<str> = []
+    for i in 0..(MAX_SEARCH_HISTORY + 1) {
+        queries.push("\"q${i}\"")
+    }
+    let joined = std.text.join(queries, ",")
+    let bad = "{\"version\":1,\"queries\":[${joined}]}"
+    assert (try SearchHistory.decode(bad)).is_err()
+}
+
+test "decoder rejects non-string entries" {
+    for bad in [
+        "{\"version\":1,\"queries\":[1]}",
+        "{\"version\":1,\"queries\":[true]}",
+        "{\"version\":1,\"queries\":[null]}",
+        "{\"version\":1,\"queries\":[{}]}",
+        "{\"version\":1,\"queries\":[[\"a\"]]}",
+        "{\"version\":1,\"queries\":\"not-a-list\"}"
+    ] {
+        assert (try SearchHistory.decode(bad)).is_err()
+    }
+}
+
+test "encoding is deterministic" {
+    let h = SearchHistory.new()
+    assert h.record("Hello")
+    assert h.record("World")
+    let a = h.encode()
+    let b = h.encode()
+    assert a == b
+    let restored = SearchHistory.decode(a)?
+    assert restored.encode() == a
+}
+
+test "search history stays independent of other domain state" {
+    let lib = Library.new()
+    let song: Item = .Track(Recording { id: 1 })
+    assert lib.save(song)
+    let h = SearchHistory.new()
+    assert h.record("hello")
+    assert h.record("world")
+    assert h.remove("hello")
+    assert h.clear()
+    assert lib.items().len() == 1
+}

@@ -1,0 +1,36 @@
+namespace storageprobe
+
+/// Rebuild the checkpoint as database v4: the eleven columns without
+/// provider_refs, so the next load must restore empty refs.
+priv fn install_v4(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE legacy (id INTEGER PRIMARY KEY, version INTEGER, library TEXT, sessions TEXT, metadata TEXT, history TEXT, music TEXT, books TEXT, video TEXT, streams TEXT, settings TEXT)")?
+    let _ = db.exec("INSERT INTO legacy SELECT id,4,library,sessions,metadata,history,music,books,video,streams,settings FROM vehicoule_state")?
+    let _ = db.exec("DROP TABLE vehicoule_state")?
+    let _ = db.exec("ALTER TABLE legacy RENAME TO vehicoule_state")?
+}
+
+/// Simulate a v4 to v5 upgrade killed after the DELETE or after adding the
+/// provider_refs column; the open transaction must roll back.
+priv fn interrupt_upgrade_v4(path: str, after_delete: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let _ = tx.exec("DELETE FROM vehicoule_state")?
+        if after_delete { barrier()? }
+        let _ = tx.exec("ALTER TABLE vehicoule_state ADD COLUMN provider_refs TEXT")?
+        barrier()?
+    })?
+}
+
+/// Load database v4: every v4 payload survives, refs load empty and no
+/// stream grant appears. Bind the fixture refs and save database v5.
+priv fn upgrade_v4(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = storage.load(path, 8)?
+    let expected = initial_state()?
+    require_empty_refs(old.resources.provider_refs)?
+    bind_fixture_refs(mut old.resources.provider_refs)?
+    check_resources(mut old.resources, expected.resources)?
+    storage.save(path, old.library, old.sessions, old.metadata, old.history, old.resources)?
+}

@@ -1,0 +1,36 @@
+namespace vehicoule
+
+/// Keep provider spelling even when the credited artist has no canonical ID yet.
+@derive(Eq)
+pub struct ArtistCredit {
+    pub name: str
+    pub artist: Option<Artist> = .None
+}
+
+/// Display metadata for a recording, keyed by identity, not by source or title.
+@derive(Eq)
+pub struct TrackInfo {
+    pub title: str
+    pub artist: str
+    pub credits: Vec<ArtistCredit> = []
+    pub duration_ms: Option<u64> = .None
+    pub isrc: Option<str> = .None
+    pub explicit: Option<bool> = .None
+    pub artwork: Option<u64>
+}
+
+pub struct Metadata {
+    priv infos: Map<Recording, TrackInfo>
+}
+
+pub fn Metadata.new() -> Metadata {
+    Metadata { infos: Map.new() }
+}
+
+pub fn Metadata.put(mut m: Metadata, recording: Recording, move info: TrackInfo) {
+    m.infos.insert(recording, move info)
+}
+
+pub fn Metadata.track(m: Metadata, recording: Recording) -> Option<view TrackInfo> from { m } {
+    m.infos.get_view(recording)
+}

@@ -1,0 +1,284 @@
+namespace dev
+
+priv const TARGETS: [str; 11] = ["dev", "core", "app", "web", "wasm", "render", "storage", "bridge", "compat", "media", "providers"]
+
+priv const USAGE: str = """
+Usage: ./dev <command> [target] [--json] [--verbose]
+  doctor                            Check Blood, Node and Wasm tools
+  setup                             Verify tools and fetch locked dependencies
+  check [dev|core|app|web|wasm|render|storage|bridge|compat|media|providers]  Check types and lint project sources
+  test  [dev|core|app|web|wasm|render|storage|bridge|compat|media|providers]  Run tests (select render for Metal on macOS)
+  library [graphite-fr|graphite-en|zinc-fr|zinc-en]  Open the macOS Library window
+  stats                             Count nonblank tracked source lines
+  bench                             Run core and application benchmarks
+  test library                      Open, pause and close the macOS Library window
+  test video                        Decode the H.264 fixture and check Metal pixels
+  build android                     Package the ARM64 rendering probe
+  build android-textures            Try the experimental Vulkan image pass
+  build android-access              Expose Blood controls to Android accessibility
+  build android-video               Decode the local H.264 fixture into Vulkan
+  --json                            Emit one JSON result per step
+  --verbose                         Include successful command output
+"""
+
+priv struct Request {
+    action: str
+    target: str = ""
+    json: bool = false
+    verbose: bool = false
+}
+
+priv fn is_target(arg: str) -> bool {
+    for target in TARGETS {
+        if target == arg { return true }
+    }
+    false
+}
+
+priv fn parse(args: Vec<str>) -> Option<Request> {
+    let actions: Vec<str> = ["doctor", "setup", "test", "check", "build", "stats", "bench", "library"]
+    let r = Request { action: "" }
+    for arg in args {
+        if arg == "--json" { r.json = true }
+        else if arg == "--verbose" { r.verbose = true }
+        else if r.action == "" && actions.contains(arg) {
+            r.action = arg.clone()
+        } else if r.action == "library" && r.target == "" && (arg == "graphite-fr" || arg == "graphite-en" || arg == "zinc-fr" || arg == "zinc-en") {
+            r.target = arg.clone()
+        } else if r.action == "build" && r.target == "" && (arg == "android" || arg == "android-textures" || arg == "android-video" || arg == "android-access") {
+            r.target = arg.clone()
+        } else if r.action == "test" && r.target == "" && (arg == "video" || arg == "library") {
+            r.target = arg.clone()
+        } else if (r.action == "check" || r.action == "test") && r.target == "" && is_target(arg) {
+            r.target = arg.clone()
+        } else { return .None }
+    }
+    if r.action == "" || (r.action == "build" && r.target == "") { return .None }
+    .Some(move r)
+}
+
+priv struct Step {
+    name: str
+    cmd: std.sys.Command
+}
+
+priv fn step(name: str, cwd: str, program: str, move args: Vec<str>) -> Step {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 180_000_000_000)
+    Step { name: name.clone(), cmd: move cmd }
+}
+
+priv fn plan(r: Request) -> Vec<Step> needs { std.sys.Env } {
+    let steps: Vec<Step> = []
+    if r.action == "library" {
+        // Interactive sessions stay open until the user closes the window.
+        let cmd = std.sys.command("blood")
+        cmd.args = ["run", "--dev", "--", "--library"]
+        if r.target.starts_with("zinc") { cmd.args.push("--zinc") }
+        if r.target.ends_with("-en") { cmd.args.push("--en") }
+        std.sys.in_dir(mut cmd, "../../probes/render")
+        steps.push(Step { name: "render.library", cmd: move cmd })
+        return steps
+    }
+    if r.action == "stats" {
+        steps.push(step("stats", "../..", "git", ["ls-files", "-z", "--", "core", "app", "storage", "tools", "probes", "dev"]))
+        return steps
+    }
+    if r.action == "bench" {
+        steps.push(step("bench", "../..", "blood", ["bench"]))
+        return steps
+    }
+    if r.action == "test" && r.target == "library" {
+        steps.push(step("render.window", "../../probes/render", "blood", ["run", "--dev", "--", "--library", "--smoke"]))
+        return steps
+    }
+    if r.action == "test" && r.target == "video" {
+        steps.push(step("render.decode", "../../probes/render", "sh", ["fixture.sh", "--metal"]))
+        return steps
+    }
+    if r.action == "build" {
+        if r.target == "android-access" {
+            steps.push(step("render.access", "../../probes/render", "sh", ["android/build.sh", "--access"]))
+        } else if r.target == "android-video" {
+            steps.push(step("render.video", "../../probes/render", "sh", ["android/build.sh", "--video"]))
+        } else if r.target == "android-textures" {
+            steps.push(step("render.textures", "../../probes/render", "sh", ["android/build.sh", "--textures"]))
+        } else {
+            steps.push(step("render.apk", "../../probes/render", "sh", ["android/build.sh"]))
+        }
+        return steps
+    }
+    if r.action == "doctor" || r.action == "setup" {
+        steps.push(step("blood", ".", "blood", ["--version"]))
+        steps.push(step("node", ".", "node", ["--version"]))
+        steps.push(step("clang", ".", std.sys.Env.var("WASM_CC") ?? "clang", ["--version"]))
+        steps.push(step("wasm-ld", ".", std.sys.Env.var("WASM_LD") ?? "wasm-ld", ["--version"]))
+        if r.action == "setup" {
+            for probe in ["web", "render", "storage"] {
+                steps.push(step("$probe.fetch", "../../probes/$probe", "blood", ["pkg", "fetch"]))
+            }
+        }
+        return steps
+    }
+    for target in TARGETS {
+        if r.target != "" && target != r.target { continue }
+        if target == "core" || target == "app" {
+            if r.action == "check" {
+                steps.push(step("$target.check", "../..", "blood", ["check", target.clone()]))
+                steps.push(step("$target.lint", "../..", "blood", ["lint", target.clone()]))
+                steps.push(step("$target.api", "../..", "blood", ["map", "--sig", target.clone()]))
+            } else {
+                steps.push(step("$target.native", "../..", "blood", ["test", target.clone()]))
+            }
+            continue
+        }
+        let cwd = match target {
+            "dev" => "."
+            _ => "../../probes/$target"
+        }
+        if r.action == "check" {
+            if target == "storage" {
+                steps.push(step("storage.check", "../..", "blood", ["check", "storage", "probes/storage"]))
+                steps.push(step("storage.lint", "../..", "blood", ["lint", "storage", "probes/storage"]))
+                continue
+            }
+            if target == "bridge" || target == "compat" || target == "media" || target == "providers" {
+                steps.push(step("$target.check", "../..", "blood", ["check", "probes/$target"]))
+                steps.push(step("$target.lint", "../..", "blood", ["lint", "probes/$target"]))
+                continue
+            }
+            steps.push(step("$target.check", cwd, "blood", ["check"]))
+            let files: Vec<str> = match target {
+                "web" => ["lint", "frame.blood"]
+                "render" => ["lint", "rendercheck"]
+                _ => ["lint"]
+            }
+            steps.push(step("$target.lint", cwd, "blood", move files))
+        } else {
+            if target == "storage" {
+                steps.push(step("storage.native", "../..", "blood", ["test", "probes/storage"]))
+                steps.push(step("storage.restart", cwd, "node", ["roundtrip.mjs"]))
+                continue
+            }
+            if target == "bridge" || target == "media" {
+                steps.push(step("$target.native", "../..", "blood", ["test", "probes/$target"]))
+                continue
+            }
+            if target == "compat" {
+                steps.push(step("compat.native", "../..", "blood", ["test", "probes/compat/main.blood", "app/wire_command_tests.blood", "app/wire_reply_tests.blood", "app/wire_session_tests.blood"]))
+                continue
+            }
+            if target == "providers" {
+                steps.push(step("providers.native", "../..", "blood", ["test", "probes/providers/main.blood", "probes/providers/journey.blood", "core/provider_refs_tests.blood", "core/provider_refs_snapshot_tests.blood", "app/provider_access_tests.blood", "app/provider_failures_tests.blood", "app/provider_lyrics_tests.blood", "app/provider_search_tests.blood"]))
+                continue
+            }
+            if target != "wasm" {
+                steps.push(step("$target.native", cwd, "blood", ["test"]))
+            }
+            if r.target == "render" && std.os.target() is .MacOs {
+                steps.push(step("render.metal", cwd, "blood", ["run", "--dev"]))
+            }
+            if target == "web" || target == "wasm" {
+                steps.push(step("$target.wasm", cwd, "node", ["check.mjs"]))
+            }
+        }
+    }
+    steps
+}
+
+@derive(std.Json)
+priv struct Report {
+    step: str
+    ok: bool
+    detail: str
+    retry: str
+}
+
+// Package caps constrain the root that provides services. Check the library API too.
+priv fn api_problem(signatures: str) -> str {
+    if !signatures.contains("pub fn ") { return "No public functions found" }
+    for line in signatures.lines() {
+        if line.contains("std.sys.") || line.contains("std.os.") {
+            return "Keep host services in adapters. Found ${line.trim()}"
+        }
+    }
+    ""
+}
+
+priv fn version_problem(name: str, version: str) -> str {
+    if name == "blood" && !version.starts_with("blood 0.0.22 ") { return "Expected Blood 0.0.22" }
+    if name == "node" {
+        if version.len() < 2 || !version.starts_with("v") { return "Expected Node 22+" }
+        let parts = version[1..version.len()].clone().split(".")
+        let major = std.num.parse_u64(parts[0]) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        if major < 22 { return "Expected Node 22+" }
+    }
+    ""
+}
+
+priv fn execute(s: Step, r: Request) -> Report needs { std.sys.Process, std.sys.Fs } {
+    let retry = "./dev ${r.action}"
+    if r.target != "" { retry.push(" ${r.target}") }
+    retry.push(" --verbose")
+    let result = std.sys.Process.run_status(s.cmd) catch {
+        err => return Report { step: s.name.clone(), ok: false, detail: "${s.cmd.program} $err", retry: move retry }
+    }
+    if s.name == "stats" && result.status is .Code(0) && !result.timed_out {
+        let detail = stats(result.stdout) catch {
+            std.sys.IoError { .. } => return Report { step: "stats", ok: false, detail: "Cannot read tracked source", retry: move retry }
+            std.Malformed { .. } => return Report { step: "stats", ok: false, detail: "Unable to read a tracked source as UTF-8", retry: move retry }
+        }
+        return Report { step: "stats", ok: true, detail: move detail, retry: "" }
+    }
+    let log = "${result.stdout}\n${result.stderr}".trim()
+    let problem = if !(result.status is .Code(0)) { "" }
+    else if s.name.ends_with(".api") { api_problem(result.stdout) }
+    else { version_problem(s.name, log) }
+    let ok = result.status is .Code(0) && !result.timed_out && problem == ""
+    let detail = if s.name.ends_with(".api") && problem != "" && !r.verbose {
+        problem.clone()
+    } else if !ok {
+        if problem != "" { "$problem\n$log" } else { "${result.status}\n$log" }
+    } else if r.verbose || r.action == "bench" { log.clone() }
+    else if !s.name.contains(".") { log.lines().get_cloned(0) ?? "" }
+    else { "" }
+    Report { step: s.name.clone(), ok: ok, detail: move detail, retry: if ok { "" } else { move retry } }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 0
+    }
+    let .Some(r) = parse(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    for s in plan(r) {
+        let report = execute(s, r)
+        if r.json {
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+        } else {
+            let status = if report.ok { "ok" } else { "FAIL" }
+            let extra = if report.detail.is_empty() { "" } else { "  ${report.detail}" }
+            std.sys.Stdio.write_out("$status  ${report.step}$extra\n")?
+            if !report.ok { std.sys.Stdio.eprintln("Retry with ${report.retry}") }
+        }
+        if !report.ok { return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch { err => {
+            std.sys.Stdio.eprintln("$err")
+            1
+        } }
+    }
+}

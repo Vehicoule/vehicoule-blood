@@ -1,0 +1,37 @@
+namespace app
+
+test "application restore rejects stale controls and typed queue exhaustion preserves playback" {
+    let original = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let track = vehicoule.Recording { id: 5 }
+    let old = original.enqueue(track)?
+    let .Some(first) = original.play_music(old) else { fail NotFound {} }
+    let data = original.sessions_view().encode()
+    let near = data.replace("\"last_entry\":1", "\"last_entry\":18446744073709551614")
+    assert near != data
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.decode(near, 2)?)
+    let .Some(selected) = model.selected() else { fail NotFound {} }
+    let .Some(active) = model.play_music(selected) else { fail NotFound {} }
+    let before = model.sessions_view().encode()
+    assert model.play_music(old).is_none() && !model.remove_queued(old)
+    assert model.position(first.load, 800) == .None && model.ended(first.load) == .Ignored
+    let .Err(vehicoule.QueueExhausted {}) = try model.enqueue(track) else { fail NotFound {} }
+    assert model.active() == .Some(active) && model.selected() == .Some(selected)
+    assert model.sessions_view().encode() == before
+}
+
+test "metadata refresh updates display credits without replacing playlist occurrences" {
+    let model = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let track = vehicoule.Recording { id: 8 }
+    let p = vehicoule.Playlist { id: 1 }
+    let _ = model.create_playlist(p, "Mix")
+    let _ = model.append_many(p, [track, track])
+    let _ = model.set_track_info(track, vehicoule.TrackInfo { title: "First", artist: "A", artwork: .Some(12) })
+    let revision = model.playlist_revision(p)
+    let before = model.library_view().encode()
+    let fresh = vehicoule.TrackInfo { title: "New", artist: "B", artwork: .None, credits: [vehicoule.ArtistCredit { name: "B" }] }
+    assert model.set_track_info(track, fresh.clone()) == .TrackInfoChanged(track)
+    assert model.playlist_revision(p) == revision && model.library_view().encode() == before
+    let restored = vehicoule.Metadata.decode(model.metadata_view().encode())?
+    let .Some(actual) = restored.track(track) else { fail NotFound {} }
+    assert actual == fresh
+}

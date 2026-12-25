@@ -1,0 +1,32 @@
+namespace app
+
+pub fn Application.playlists(app: Application) -> [vehicoule.Playlist] from { app } {
+    app.library.playlists()
+}
+
+pub fn Application.playlist_name(app: Application, playlist: vehicoule.Playlist) -> Option<view str> from { app } {
+    app.library.playlist_name(playlist)
+}
+
+pub fn Application.create_playlist(mut app: Application, playlist: vehicoule.Playlist, move name: str) -> Change {
+    if app.library.create_playlist(playlist, move name) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.rename_playlist(mut app: Application, playlist: vehicoule.Playlist, move name: str) -> Change {
+    if app.library.rename_playlist(playlist, move name) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.delete_playlist(mut app: Application, playlist: vehicoule.Playlist) -> Change {
+    if app.library.delete_playlist(playlist) { .PlaylistEdited(playlist) } else { .None }
+}
+
+pub fn Application.append_many(mut app: Application, playlist: vehicoule.Playlist, tracks: [vehicoule.Recording]) -> Change {
+    if app.library.append_many(playlist, tracks) { .PlaylistEdited(playlist) } else { .None }
+}
+
+/// Copy the current album order into the playlist. Later catalog refreshes
+/// must leave the user's playlist untouched.
+pub fn Application.append_album(mut app: Application, playlist: vehicoule.Playlist, music: vehicoule.Music, album: u64) -> Change {
+    let .Some(tracks) = music.tracks(album) else { return .None }
+    app.append_many(playlist, tracks)
+}

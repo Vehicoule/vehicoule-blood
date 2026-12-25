@@ -1,0 +1,60 @@
+namespace app
+
+/// The outcome of merging a remote progress edit into the local session.
+@derive(Copy, Eq)
+pub enum ProgressSync {
+    /// The merged value was written to the local slot.
+    Applied { progress: vehicoule.PortableProgress }
+    /// The merged result is absent; the local slot was cleared.
+    Cleared { slot: vehicoule.ProgressSlot }
+    /// Both sides changed the slot differently; a person must resolve it.
+    Conflict
+    /// Base and remote belong to different slots.
+    SlotMismatch
+    /// The target cut is currently playing; its position comes from the decoder.
+    PlayingCut
+    /// The merge resolved to the existing local value; nothing changed.
+    Unchanged
+}
+
+/// Merge a remote progress edit against the local slot and a common base.
+/// Reads the actual local value from the session, rejects conflicts,
+/// mismatched slots and changes to the currently playing cut, then applies
+/// resolved values or clears. Snapshot format is unchanged.
+pub fn Application.sync_progress(mut app: Application, base: Option<vehicoule.PortableProgress>, remote: Option<vehicoule.PortableProgress>) -> ProgressSync {
+    if base.is_none() && remote.is_none() { return .Unchanged }
+    let slot = if base is .Some(b) {
+        if remote is .Some(r) {
+            if b.slot() != r.slot() { return .SlotMismatch }
+        }
+        b.slot()
+    } else {
+        let .Some(r) = remote else { return .Unchanged }
+        r.slot()
+    }
+    let local = app.sessions.progress(slot)
+    if slot is .Video(cut) {
+        if app.sessions.active() is .Some(current) {
+            if current.playing is .Video(active_cut) && active_cut == cut {
+                return .PlayingCut
+            }
+        }
+    }
+    match vehicoule.merge_progress(base, local, remote) {
+        .Conflict => .Conflict
+        .Resolved { progress } => {
+            match progress {
+                .Some(p) => {
+                    if local == .Some(p) { return .Unchanged }
+                    app.sessions.apply_progress(p)
+                    .Applied { progress: p }
+                }
+                .None => {
+                    if local.is_none() { return .Unchanged }
+                    app.sessions.clear_progress(slot)
+                    .Cleared { slot: slot }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace mediaprobe
+
+// Multi-track video audio/subtitle switching and alternate cut isolation.
+// Two host sessions share only a SQLite v5 checkpoint, never live loads.
+// Returns 0 on full pass, otherwise the non-zero step code of the first failure.
+
+priv fn video_tracks_scenario(path: str, audio_first: u64, audio_second: u64,
+    subtitle_first: u64, subtitle_second: u64) -> i64 needs { std.sys.Fs }
+{
+    if audio_first == 0 || audio_second == 0 || subtitle_first == 0 || subtitle_second == 0 { return 1 }
+    if audio_first == audio_second || subtitle_first == subtitle_second { return 2 }
+    let first_audio = vehicoule.AudioTrack { id: audio_first }
+    let second_audio = vehicoule.AudioTrack { id: audio_second }
+    let first_subtitle = vehicoule.SubtitleTrack { id: subtitle_first }
+    let second_subtitle = vehicoule.SubtitleTrack { id: subtitle_second }
+    let cut = vehicoule.Cut { id: 9 }
+    let alternate = vehicoule.Cut { id: 10 }
+
+    // Session 1: play Cut { id: 9 } and offer both audio and subtitle tracks.
+    let model = app.Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let .Some(playback) = model.play_video(cut) else { return 3 }
+    let load1 = playback.load
+    if playback.position_ms != 0 { return 4 }
+    let offered = model.refresh_video_tracks(load1,
+        [first_audio, second_audio], [first_subtitle, second_subtitle])
+    if !offered { return 5 }
+    let advanced = model.position(load1, 1200)
+    if advanced != .Position(load1) { return 6 }
+
+    // Audio 1 -> 2 and subtitles None -> 1 -> 2 -> None never move the playhead.
+    if !model.select_audio(load1, first_audio) { return 7 }
+    if model.video_ms(cut) != .Some(1200) { return 8 }
+    if !model.select_audio(load1, second_audio) { return 9 }
+    if model.video_ms(cut) != .Some(1200) { return 10 }
+    if !model.select_subtitle(load1, .Some(first_subtitle)) { return 11 }
+    if model.video_ms(cut) != .Some(1200) { return 12 }
+    if !model.select_subtitle(load1, .Some(second_subtitle)) { return 13 }
+    if model.video_ms(cut) != .Some(1200) { return 14 }
+    if !model.select_subtitle(load1, .None) { return 15 }
+    if model.video_ms(cut) != .Some(1200) { return 16 }
+    let .Some(current) = model.active() else { return 17 }
+    if current.load != load1 || current.position_ms != 1200 { return 18 }
+    let .Some(tracks) = model.video_tracks() else { return 19 }
+    let audio_selection = tracks.audio_selection()
+    let subtitle_selection = tracks.subtitle_selection()
+    let audio_count = tracks.audio_tracks().len()
+    let subtitle_count = tracks.subtitle_tracks().len()
+    if audio_selection != .Some(second_audio) { return 20 }
+    if subtitle_selection != .None { return 21 }
+    if audio_count != 2 || subtitle_count != 2 { return 22 }
+
+    // Switch to the alternate cut; stale load1 track commands are rejected.
+    let .Some(other_playback) = model.play_video(alternate) else { return 23 }
+    let load2 = other_playback.load
+    if other_playback.position_ms != 0 { return 24 }
+    if load2 == load1 { return 25 }
+    let stale_refresh = model.refresh_video_tracks(load1,
+        [first_audio, second_audio], [first_subtitle, second_subtitle])
+    if stale_refresh { return 26 }
+    if model.select_audio(load1, first_audio) { return 27 }
+    if model.select_subtitle(load1, .Some(first_subtitle)) { return 28 }
+
+    // The alternate cut advances independently; Cut { id: 9 } keeps 1200 ms.
+    let advanced2 = model.position(load2, 450)
+    if advanced2 != .Position(load2) { return 29 }
+    if model.video_ms(alternate) != .Some(450) { return 30 }
+    if model.video_ms(cut) != .Some(1200) { return 31 }
+
+    // Pause and save SQLite v5 while both cut positions are persisted.
+    if !model.pause(load2) { return 32 }
+    if !model.active().is_none() { return 33 }
+    if !model.video_tracks().is_none() { return 34 }
+    let stale_position = model.position(load1, 999)
+    if stale_position != .None { return 35 }
+    if model.ended(load1) != .Ignored { return 36 }
+    let saved_encode = model.sessions_view().encode()
+    let saved = try storage.save(path, model.library_view(), model.sessions_view(),
+        model.metadata_view(), vehicoule.History.new(0), storage.Resources.new())
+    if !saved.is_ok() { return 37 }
+
+    // Session 2: restore and resume each cut at its own persisted position.
+    let .Ok(state) = try storage.load(path, 2) else { return 38 }
+    let restored = app.Application.restore(move state.library, move state.sessions, move state.metadata)
+    if !restored.active().is_none() { return 39 }
+    if restored.sessions_view().encode() != saved_encode { return 40 }
+    if restored.video_ms(cut) != .Some(1200) { return 41 }
+    if restored.video_ms(alternate) != .Some(450) { return 42 }
+    let .Some(resumed_cut) = restored.play_video(cut) else { return 43 }
+    if resumed_cut.position_ms != 1200 { return 44 }
+    let .Some(resumed_alternate) = restored.play_video(alternate) else { return 45 }
+    if resumed_alternate.position_ms != 450 { return 46 }
+
+    // Track offerings are per-load: the resumed load accepts fresh tracks only.
+    let resumed_load = resumed_alternate.load
+    let refreshed = restored.refresh_video_tracks(resumed_load,
+        [first_audio, second_audio], [first_subtitle, second_subtitle])
+    if !refreshed { return 47 }
+    if !restored.select_audio(resumed_load, second_audio) { return 48 }
+    if restored.select_audio(resumed_cut.load, first_audio) { return 49 }
+    if restored.video_ms(cut) != .Some(1200) || restored.video_ms(alternate) != .Some(450) { return 50 }
+    0
+}
+
+@export("vc_video_tracks_check")
+pub fn video_tracks_check(input: [u8], audio_first: u64, audio_second: u64,
+    subtitle_first: u64, subtitle_second: u64) -> i64 {
+    let path = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -1 }
+    if !path.starts_with("/") || path.contains("\0") { return -1 }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        video_tracks_scenario(path, audio_first, audio_second, subtitle_first, subtitle_second)
+    }
+}
+
+test "video track switching holds the playhead and alternate cuts resume independently after SQLite v5 restore" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.EnvSys, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vc-video-tracks-")?
+        defer { let _ = try dir.close() }
+        let db = std.path.join(dir.path(), "video-tracks.db")
+        assert video_tracks_scenario(db, 1, 2, 1, 2) == 0
+    }
+}

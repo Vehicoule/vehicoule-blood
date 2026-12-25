@@ -1,0 +1,37 @@
+namespace app
+
+test "offline unsave and favorite converge independently without copying device access" {
+    let a = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let b = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let song = vehicoule.Recording { id: 8 }
+    let item: vehicoule.Item = .Track(song)
+    let empty = a.membership(item)
+    let _ = a.save(item)
+    let base = a.membership(item)
+    assert b.sync_membership(empty, base) == .Applied { saved: .Saved(item), favorite: .None }
+    let entry = b.enqueue(song)?
+    let .Some(playing) = b.play_music(entry) else { fail NotFound {} }
+    let _ = a.unsave(item)
+    let _ = b.set_favorite(item, true)
+    let left = a.membership(item)
+    let right = b.membership(item)
+    assert a.sync_membership(base, right) == .Applied { saved: .None, favorite: .Favorite(item) }
+    assert b.sync_membership(base, left) == .Applied { saved: .Unsaved(item), favorite: .None }
+    assert a.membership(item) == b.membership(item)
+    assert a.items().is_empty() && a.is_favorite(item)
+    assert b.active() == .Some(playing)
+    assert b.sync_membership(base, left) == .Unchanged
+    assert b.sync_membership(base, a.membership(.Album(8))) == .SlotMismatch
+}
+
+test "equal changes on two devices are silent and independent saves survive" {
+    let a = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(1))
+    let b = Application.new(vehicoule.Library.new(), vehicoule.Sessions.new(2))
+    let book: vehicoule.Item = .Book(vehicoule.Edition { id: 1 })
+    let base = a.membership(book)
+    let _ = a.save(book)
+    let _ = b.save(book)
+    let _ = a.save(.Album(9))
+    assert a.sync_membership(base, b.membership(book)) == .Unchanged
+    assert a.items().len() == 2
+}

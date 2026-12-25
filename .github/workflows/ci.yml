@@ -1,0 +1,379 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      # Pinned release tarball + hardcoded SHA-256, same pattern as the
+      # sibling vehicoule repository. No third-party installer action.
+      - name: Install actionlint (pinned release, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmp/actionlint" "$HOME/.local/bin/actionlint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Lint workflow files (actionlint)
+        run: actionlint
+
+      - name: Lint CI shell scripts (shellcheck)
+        run: shellcheck .github/scripts/*.sh
+
+      - name: Check CI shell script syntax (sh -n)
+        run: |
+          set -eu
+          for script in .github/scripts/*.sh; do
+            sh -n "$script"
+          done
+
+      - name: Verify all action references are pinned to commit SHAs
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import re
+          import sys
+
+          pin = re.compile(r"^\s*-?\s*uses:\s*[\w.-]+/[\w.-]+(?:/[\w.-]+)*@[0-9a-f]{40}(\s+#.*)?$")
+          candidate = re.compile(r"^\s*-?\s*uses:")
+          bad = []
+          for workflow in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                  if candidate.match(line) and not pin.match(line):
+                      bad.append(f"{workflow}:{number}: {line.strip()}")
+          if bad:
+              print("unpinned or malformed action references:")
+              print("\n".join(bad))
+              sys.exit(1)
+          print("all action references are pinned to 40-hex commit SHAs")
+          EOF
+
+      - name: Verify Blood version pin consistency
+        run: |
+          set -eu
+          workspace_version=$(sed -n 's/^.*toolchain: "\([^"]*\)".*$/\1/p' workspace.blood)
+          script_version=$(sed -n 's/^version="\([^"]*\)"$/\1/p' .github/scripts/install-blood.sh)
+          echo "workspace.blood toolchain: $workspace_version"
+          echo "install-blood.sh version: $script_version"
+          if [ -z "$workspace_version" ] || [ "$workspace_version" != "$script_version" ]; then
+            echo "Blood version pin mismatch between workspace.blood and install-blood.sh" >&2
+            exit 1
+          fi
+
+  blood:
+    name: Blood (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and wasm-ld
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          # Blood compiles C sources (bsqlite, probe fixtures) with $BLOOD_CC
+          # and links Wasm with $WASM_LD; both must be Clang 16+ and matching.
+          clang_bin=$(command -v clang || command -v clang-18)
+          wasm_ld_bin=$(command -v wasm-ld || command -v wasm-ld-18)
+          {
+            echo "BLOOD_CC=$clang_bin"
+            echo "WASM_CC=$clang_bin"
+            echo "WASM_LD=$wasm_ld_bin"
+          } >> "$GITHUB_ENV"
+          "$clang_bin" --version
+          "$wasm_ld_bin" --version
+
+      # Runner-provided Node versions drift between image updates; install a
+      # pinned Node.js 22 tarball verified against the official SHASUMS256.txt.
+      - name: Install Node.js 22 (pinned, checksum-verified)
+        run: |
+          set -eu
+          version="v22.14.0"
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) asset="node-$version-linux-x64.tar.gz" ;;
+            Darwin/arm64) asset="node-$version-darwin-arm64.tar.gz" ;;
+            *)
+              echo "unsupported OS/arch: $(uname -s)/$(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          base="https://nodejs.org/dist/$version"
+          curl -fsSL -o "$work/SHASUMS256.txt" "$base/SHASUMS256.txt"
+          curl -fsSL -o "$work/$asset" "$base/$asset"
+          expected=$(awk -v f="$asset" '{ n = $2; sub(/^\*/, "", n); sub(/\r$/, "", n); if (n == f && length($1) == 64) print $1 }' "$work/SHASUMS256.txt")
+          if [ -z "$expected" ]; then
+            echo "no SHASUMS256.txt entry for $asset" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
+          else
+            actual=$(shasum -a 256 "$work/$asset" | awk '{ print $1 }')
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "SHA-256 mismatch for $asset: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/node"
+          mkdir -p "$RUNNER_TEMP/node"
+          tar -xzf "$work/$asset" -C "$RUNNER_TEMP/node" --strip-components=1
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/node/bin/node" --version
+
+      - name: Install Blood 0.0.22
+        run: sh .github/scripts/install-blood.sh
+
+      - name: Verify toolchain
+        run: |
+          set -eu
+          blood --version
+          blood --version | grep -q "blood 0.0.22"
+          node --version
+          "${WASM_CC:-clang}" --version
+          "${WASM_LD:-wasm-ld}" --version
+
+      - name: Fetch locked dependencies (./dev setup)
+        run: ./dev setup
+
+      # Conservative portable target list for Linux. Excluded pending
+      # first-run verification: web and wasm (Wasm UI dependencies), render
+      # (macOS Metal), media (dlopens macOS .dylib fixtures) and providers
+      # (dlopens the native Rust host built from pinned sibling checkouts).
+      # Widen this list one target at a time after the first GitHub run.
+      - name: Check portable targets
+        run: |
+          set -eu
+          for target in dev core app storage bridge compat; do
+            echo "=== ./dev check $target ==="
+            ./dev check "$target"
+          done
+
+      - name: Test portable targets
+        run: |
+          set -eu
+          for target in dev core app storage bridge compat; do
+            echo "=== ./dev test $target ==="
+            ./dev test "$target"
+          done
+
+  native:
+    name: Native (macOS arm64)
+    # macos-15 is an Apple Silicon (arm64) image; macos-latest/macos-26
+    # repeatedly failed to acquire a runner. The full ./dev test path is only
+    # verified on Apple Silicon, so the Validate step fails closed on Intel.
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate arm64 runner
+        run: |
+          set -eu
+          arch=$(uname -m)
+          echo "runner architecture: $arch"
+          if [ "$arch" != "arm64" ]; then
+            echo "this job requires an Apple Silicon (arm64) runner, got: $arch" >&2
+            exit 1
+          fi
+
+      # Same pinned, checksum-verified Node.js 22 install as the Linux job.
+      - name: Install Node.js 22 (pinned, checksum-verified)
+        run: |
+          set -eu
+          version="v22.14.0"
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) asset="node-$version-linux-x64.tar.gz" ;;
+            Darwin/arm64) asset="node-$version-darwin-arm64.tar.gz" ;;
+            *)
+              echo "unsupported OS/arch: $(uname -s)/$(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          base="https://nodejs.org/dist/$version"
+          curl -fsSL -o "$work/SHASUMS256.txt" "$base/SHASUMS256.txt"
+          curl -fsSL -o "$work/$asset" "$base/$asset"
+          expected=$(awk -v f="$asset" '{ n = $2; sub(/^\*/, "", n); sub(/\r$/, "", n); if (n == f && length($1) == 64) print $1 }' "$work/SHASUMS256.txt")
+          if [ -z "$expected" ]; then
+            echo "no SHASUMS256.txt entry for $asset" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
+          else
+            actual=$(shasum -a 256 "$work/$asset" | awk '{ print $1 }')
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "SHA-256 mismatch for $asset: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/node"
+          mkdir -p "$RUNNER_TEMP/node"
+          tar -xzf "$work/$asset" -C "$RUNNER_TEMP/node" --strip-components=1
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/node/bin/node" --version
+
+      - name: Install Blood 0.0.22
+        run: sh .github/scripts/install-blood.sh
+
+      - name: Ensure Clang and wasm-ld
+        run: |
+          set -eu
+          # Apple's clang cannot target wasm32; install Homebrew LLVM and LLD
+          # for the frozen Wasm probes, matching the compiler and linker.
+          brew install llvm lld
+          llvm_prefix="$(brew --prefix llvm)"
+          lld_prefix="$(brew --prefix lld)"
+          clang_bin="$llvm_prefix/bin/clang"
+          wasm_ld="$lld_prefix/bin/wasm-ld"
+          for candidate in "$llvm_prefix/bin/wasm-ld" "$lld_prefix/bin/wasm-ld" "$(command -v wasm-ld 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              wasm_ld="$candidate"
+              break
+            fi
+          done
+          if [ ! -x "$clang_bin" ] || [ ! -x "$wasm_ld" ]; then
+            echo "wasm toolchain missing: clang=$clang_bin wasm-ld=$wasm_ld" >&2
+            exit 1
+          fi
+          # Native probes keep Xcode's clang; Wasm probes use Homebrew LLVM.
+          {
+            echo "BLOOD_CC=/usr/bin/clang"
+            echo "WASM_CC=$clang_bin"
+            echo "WASM_LD=$wasm_ld"
+          } >> "$GITHUB_ENV"
+          /usr/bin/clang --version
+          "$clang_bin" --version
+          "$wasm_ld" --version
+
+      - name: Verify toolchain
+        run: |
+          set -eu
+          blood --version
+          blood --version | grep -q "blood 0.0.22"
+          node --version
+          "${WASM_CC:-clang}" --version
+          "${WASM_LD:-wasm-ld}" --version
+
+      - name: Fetch locked dependencies (./dev setup)
+        run: ./dev setup
+
+      - name: Check all targets (./dev check)
+        run: ./dev check
+
+      # The hosted macOS runner has no usable Metal device: render.native hangs
+      # until the Blood timeout. Test every other target; render check/lint
+      # still run above and render.metal stays covered on real hardware.
+      - name: Test targets (excluding render)
+        run: |
+          set -eu
+          for target in dev core app web wasm storage bridge compat media providers; do
+            echo "=== ./dev test $target ==="
+            ./dev test "$target"
+          done
+
+  flutter:
+    name: Flutter client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+
+      - name: Resolve dependencies and verify generated bindings
+        working-directory: apps/flutter
+        run: |
+          set -eu
+          flutter pub get --enforce-lockfile
+          flutter pub run pigeon --input pigeons/playback.dart
+          dart format lib/playback.g.dart
+          git diff --exit-code -- lib/playback.g.dart
+          test -z "$(git ls-files --others --exclude-standard -- lib)"
+
+      - name: Analyze, format and test the Flutter client
+        working-directory: apps/flutter
+        run: |
+          set -eu
+          dart format --output=none --set-exit-if-changed lib test pigeons
+          flutter analyze --no-pub
+          flutter test --no-pub
+          python3 test/localization_audit_test.py
+          python3 -m unittest discover -s test/bench -p '*_test.py'
+
+  ci:
+    name: CI
+    needs: [quality, blood, native, flutter]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required jobs succeeded
+        env:
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          BLOOD_RESULT: ${{ needs.blood.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          FLUTTER_RESULT: ${{ needs.flutter.result }}
+        run: |
+          set -eu
+          echo "quality=$QUALITY_RESULT blood=$BLOOD_RESULT native=$NATIVE_RESULT flutter=$FLUTTER_RESULT"
+          failed=0
+          for result in "$QUALITY_RESULT" "$BLOOD_RESULT" "$NATIVE_RESULT" "$FLUTTER_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "required job result is '$result', expected 'success'" >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "CI gate passed"

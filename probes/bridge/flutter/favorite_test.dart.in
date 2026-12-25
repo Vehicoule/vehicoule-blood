@@ -1,0 +1,621 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ffi' show DynamicLibrary;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/music/track_actions.dart';
+import 'package:vehicoule/music_library.dart';
+import 'package:vehicoule/playback.g.dart';
+
+import 'package:vehicoule_blood_sdk/client.dart';
+import 'package:vehicoule_blood_sdk/owner.dart';
+
+class FavoriteHost extends PlaybackApi {
+  FavoriteHost(this.client);
+  final BridgeClient client;
+  int get revision => int.parse(client.generation!);
+  @override
+  Future<PlaybackProblem?> favoriteDestination(
+    int revision,
+    String id,
+    bool liked,
+  ) async {
+    if (revision != this.revision || id != 'vehicoule-sillage') {
+      return PlaybackProblem.unavailable;
+    }
+    await client.setFavorite(ItemRef('track', '42'), liked);
+    return null;
+  }
+}
+
+void main() {
+  testWidgets('shell favorite follows the Blood owner across reader changes', (
+    tester,
+  ) async {
+    late WireOwner owner;
+    late BridgeClient client;
+    final events = <BridgeEvent>[];
+    int sent = 0;
+    await tester.runAsync(() async {
+      owner = WireOwner(
+        DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!),
+        6,
+      );
+      client = BridgeClient((data) {
+        sent++;
+        return owner.exchange(data);
+      }, onEvent: events.add);
+      await client.connect('6');
+      final snapshot = await client.attach();
+      expect(snapshot.active, isNull);
+      expect(snapshot.favorite, false);
+      expect(snapshot.generation, '1');
+    });
+    final host = FavoriteHost(client);
+    final library = MusicLibrary(host)..attach(host.revision);
+    final liked = ValueNotifier(false);
+    addTearDown(() async {
+      library.dispose();
+      liked.dispose();
+      client.detach();
+      await owner.close();
+    });
+
+    const id = 'vehicoule-sillage';
+    bool? accepted;
+    late Future<bool> Function(bool) submit;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: liked,
+              builder: (_, value, _) => FavoriteButton(
+                track: Track(
+                  id: id,
+                  title: 'Sillage',
+                  artist: 'A',
+                  liked: value,
+                ),
+                onPressed: () {
+                  submit(!value).then((ok) {
+                    if (ok) liked.value = !value;
+                    accepted = ok;
+                  });
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    Future<void> tap(bool target) async {
+      accepted = null;
+      late Future<bool> submitted;
+      await tester.runAsync(() async {
+        final zone = Zone.current;
+        submit = (value) => submitted = zone.run(
+          () => library.favoriteDestination(library.value!, id, value),
+        );
+      });
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+
+      expect(
+        await tester.runAsync(
+          () => submitted.timeout(const Duration(seconds: 10)),
+        ),
+        true,
+      );
+      await tester.pumpAndSettle();
+      expect(accepted, true);
+      expect(liked.value, target);
+      expect(
+        find.byTooltip(target ? 'Remove from favorites' : 'Add to favorites'),
+        findsOneWidget,
+      );
+      final result = await tester.runAsync(
+        () => client.setFavorite(ItemRef('track', '42'), target),
+      );
+      expect(result!.changed, false);
+      expect(events.length, target ? 1 : 2);
+      expect(events.last.seq, events.length.toString());
+      expect(events.last.change['item'], {'kind': 'track', 'id': '42'});
+    }
+
+    final stale = library.value!;
+    await tap(true);
+    await tester.runAsync(() async {
+      await client.reconnect('6');
+      final fresh = await client.attach();
+      expect(fresh.generation, '2');
+      expect(
+        (await client.setFavorite(ItemRef('track', '42'), true)).changed,
+        false,
+      );
+    });
+    library.attach(host.revision);
+    final count = sent;
+    expect(await library.favoriteDestination(stale, id, false), false);
+    expect(
+      await library.favoriteDestination(library.value!, 'unknown', false),
+      false,
+    );
+    expect(sent, count);
+    await tap(false);
+  });
+
+  testWidgets('two views share one owner across generations and stay consistent', (
+    tester,
+  ) async {
+    late WireOwner owner;
+    final ids = BridgeIdCounter();
+    late BridgeClient client1;
+    late BridgeClient client2;
+    await tester.runAsync(() async {
+      owner = WireOwner(
+        DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!),
+        7,
+        shell: true,
+      );
+      client1 = BridgeClient(owner.exchange, ids: ids);
+      client2 = BridgeClient(owner.exchange, ids: ids);
+      await client1.connect('7');
+      final first = await client1.attach();
+      expect(first.generation, '1');
+      expect(first.playing?.id, '42');
+      expect(first.favorite, false);
+    });
+    final item = ItemRef('track', '42');
+    final view1 = _View(client1, item);
+    final view2 = _View(client2, item);
+    view1.attachLibrary();
+    addTearDown(() async {
+      view1.dispose();
+      view2.dispose();
+      await client1.close();
+      await client2.close();
+      client1.detach();
+      client2.detach();
+      await owner.close();
+    });
+
+    // Both views mount in one tree against the same WireOwner session.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(children: [view1.build(), view2.build()]),
+        ),
+      ),
+    );
+    final button1 = find.byType(FavoriteButton).at(0);
+    final button2 = find.byType(FavoriteButton).at(1);
+
+    Future<void> tapView(_View view, Finder finder, bool target) async {
+      view.accepted = null;
+      await tester.runAsync(() async {
+        view.wireSubmit(Zone.current);
+      });
+      await tester.tap(finder);
+      await tester.pump();
+      expect(
+        await tester.runAsync(
+          () => view.submitted.timeout(const Duration(seconds: 10)),
+        ),
+        true,
+      );
+      await tester.pumpAndSettle();
+      expect(view.accepted, true);
+      expect(view.liked.value, target);
+    }
+
+    // View 1 commits a favorite on generation 1.
+    await tapView(view1, button1, true);
+
+    // View 2 attaches, takes over the session (generation 1 -> 2) and
+    // immediately sees view 1's favorite; a repeated set is a no-op.
+    await tester.runAsync(() async {
+      await client2.connect('7');
+      final second = await client2.attach();
+      expect(second.generation, '2');
+      expect(second.favorite, true);
+      expect((await client2.setFavorite(item, true)).changed, false);
+    });
+    view2.attachLibrary();
+
+    // View 2 saves the track through API v1 save.set on generation 2.
+    await tester.runAsync(() async {
+      final saved = await client2.setSaved(item, true);
+      expect(saved.changed, true);
+      expect(saved.saved, true);
+    });
+
+    // View 1's generation was taken over: its command is refused
+    // stale_client, the host reattaches (generation 2 -> 3) and retries, so
+    // the unfavorite applies cleanly instead of failing.
+    await tapView(view1, button1, false);
+    await tester.runAsync(() async {
+      expect(client1.generation, '3');
+      // The recovered state persisted host-side and view 2's save is
+      // visible from view 1: repeat probes are no-ops.
+      expect((await client1.setFavorite(item, false)).changed, false);
+      expect((await client1.setSaved(item, true)).changed, false);
+    });
+    view1.attachLibrary();
+
+    // View 2 reattaches (generation 3 -> 4) and sees view 1's recovered
+    // unfavorite; favorite and save stay consistent across both views.
+    await tester.runAsync(() async {
+      final third = await client2.attach();
+      expect(third.generation, '4');
+      expect(third.favorite, false);
+      expect((await client2.setFavorite(item, false)).changed, false);
+      expect((await client2.setSaved(item, true)).changed, false);
+    });
+    view2.attachLibrary();
+
+    // View 2 acts through its own button on the shared session.
+    await tapView(view2, button2, true);
+  });
+
+  testWidgets('queue and saved library pages stay consistent over live WireOwner', (
+    tester,
+  ) async {
+    late WireOwner owner;
+    late BridgeClient client;
+    final events = <BridgeEvent>[];
+    await tester.runAsync(() async {
+      owner = WireOwner(
+        DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!),
+        8,
+        shell: true,
+      );
+      client = BridgeClient(owner.exchange, onEvent: events.add);
+      await client.connect('8');
+      await client.attach();
+    });
+    final queueSummary = ValueNotifier<String>('');
+    final savedSummary = ValueNotifier<String>('');
+    addTearDown(() async {
+      queueSummary.dispose();
+      savedSummary.dispose();
+      await client.close();
+      client.detach();
+      await owner.close();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              ValueListenableBuilder<String>(
+                valueListenable: queueSummary,
+                builder: (_, text, _) => Text('queue:$text'),
+              ),
+              ValueListenableBuilder<String>(
+                valueListenable: savedSummary,
+                builder: (_, text, _) => Text('saved:$text'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await tester.runAsync(() async {
+      final initial = await client.queueList();
+      expect(initial.entries.map((e) => e.trackId).toList(), ['42']);
+      expect((await client.enqueueTrack('43')).trackId, '43');
+      expect((await client.enqueueTrack('42')).trackId, '42');
+      final enqueued = await client.enqueueTrack('44');
+      expect(enqueued.trackId, '44');
+      final afterEnqueue = await client.queueList();
+      expect(
+        afterEnqueue.entries.map((e) => e.trackId).toList(),
+        ['42', '43', '42', '44'],
+      );
+      await client.removeQueueEntry(afterEnqueue.entries[2].entry);
+      final afterRemove = await client.queueList();
+      expect(
+        afterRemove.entries.map((e) => e.trackId).toList(),
+        ['42', '43', '44'],
+      );
+      queueSummary.value = afterRemove.entries.map((e) => e.trackId).join(',');
+
+      await client.setSaved(ItemRef('track', '42'), true);
+      await client.setFavorite(ItemRef('track', '42'), true);
+      await client.setSaved(ItemRef('track', '44'), true);
+      final page0 = await client.savedPage(start: '0', limit: '1');
+      expect(page0.total, '2');
+      expect(page0.hasMore, true);
+      expect(
+        page0.rows.single,
+        SavedRow(item: ItemRef('track', '42'), favorite: true),
+      );
+      final page1 = await client.savedPage(
+        start: '1',
+        limit: '1',
+        revision: page0.revision,
+      );
+      expect(page1.hasMore, false);
+      expect(
+        page1.rows.single,
+        SavedRow(item: ItemRef('track', '44'), favorite: false),
+      );
+      savedSummary.value = '${page0.rows.single.item.id},${page1.rows.single.item.id}';
+
+      // Mutating saved library invalidates the previous revision.
+      await client.setSaved(ItemRef('track', '44'), false);
+      Object? staleError;
+      try {
+        await client.savedPage(
+          start: '0',
+          limit: '2',
+          revision: page0.revision,
+        );
+      } catch (e) {
+        staleError = e;
+      }
+      expect(staleError, isA<BridgeRefusedException>());
+      expect((staleError as BridgeRefusedException).refusal, 'stale_revision');
+      expect(
+        events.where((e) => e.change['kind'] == 'enqueued').length,
+        3,
+      );
+      expect(
+        events.where((e) => e.change['kind'] == 'removed').length,
+        1,
+      );
+    });
+
+    await tester.pumpAndSettle();
+    expect(find.text('queue:42,43,44'), findsOneWidget);
+    expect(find.text('saved:42,44'), findsOneWidget);
+  });
+
+  testWidgets(
+    'playlists, bookmarks, queue modes, and settings persist over live WireOwner',
+    (tester) async {
+      final lib = DynamicLibrary.open(Platform.environment['BLOOD_OWNER']!);
+      final tempDir = Directory.systemTemp.createTempSync('vehicoule-w6-');
+      final dbPath = '${tempDir.path}/shell.sqlite3';
+      final events = <BridgeEvent>[];
+      final summary = ValueNotifier<String>('');
+      addTearDown(() {
+        summary.dispose();
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<String>(
+              valueListenable: summary,
+              builder: (_, text, _) => Text(text),
+            ),
+          ),
+        ),
+      );
+
+      await tester.runAsync(() async {
+        final owner1 = WireOwner(lib, 9, checkpoint: dbPath);
+        final client1 = BridgeClient(owner1.exchange, onEvent: events.add);
+        try {
+          await client1.connect('9');
+          await client1.attach();
+
+          final q0 = await client1.queueList();
+          final movedQ = await client1.moveQueueEntry(
+            q0.entries[1].entry,
+            before: q0.entries[0].entry,
+          );
+          expect(movedQ.changed, true);
+          final mode = await client1.setQueueMode(repeat: 'all');
+          expect(mode.changed, true);
+          expect(mode.repeat, 'all');
+
+          final created = await client1.createPlaylist('  Road  ');
+          final renamed = await client1.renamePlaylist(
+            playlist: created.playlist,
+            name: 'Tour',
+            revision: created.revision,
+          );
+          final added1 = await client1.addPlaylistTrack(
+            playlist: created.playlist,
+            trackId: '42',
+            revision: renamed.revision!,
+          );
+          final added2 = await client1.addPlaylistTrack(
+            playlist: created.playlist,
+            trackId: '43',
+            revision: added1.revision,
+          );
+          final movedPl = await client1.movePlaylistEntry(
+            playlist: created.playlist,
+            entry: added2.entry,
+            before: added1.entry,
+            revision: added2.revision,
+          );
+          expect(movedPl.changed, true);
+          final removedPl = await client1.removePlaylistEntry(
+            playlist: created.playlist,
+            entry: added1.entry,
+            revision: movedPl.revision!,
+          );
+          expect(removedPl.entry, added1.entry);
+
+          await client1.addBookmark(
+            id: '1',
+            name: 'Ch 1',
+            edition: '10',
+            section: '1',
+            offset: '20',
+          );
+          await client1.addBookmark(
+            id: '2',
+            name: 'Pg 9',
+            edition: '20',
+            page: '9',
+          );
+          expect((await client1.bookmarkList(edition: '20')).bookmarks.length, 1);
+          expect((await client1.removeBookmark('1')).changed, true);
+
+          final defaults = await client1.getSettings();
+          expect(defaults.language, 'en');
+          expect(defaults.theme, 'system');
+          final updated = await client1.setSettings(
+            language: 'fr',
+            theme: 'graphite',
+            region: 'FR',
+            providerId: '2',
+            disabled: true,
+          );
+          expect(updated.changed, true);
+        } finally {
+          await client1.close();
+          client1.detach();
+          await owner1.close();
+        }
+
+        // Cold restart verifies every Wave 6 domain survived SQLite v5 persistence.
+        final owner2 = WireOwner(lib, 10, checkpoint: dbPath);
+        final client2 = BridgeClient(owner2.exchange);
+        try {
+          await client2.connect('10');
+          await client2.attach();
+
+          final q = await client2.queueList();
+          expect(q.entries.map((e) => e.trackId).toList(), ['43', '42', '42']);
+          expect((await client2.setQueueMode(repeat: 'all')).changed, false);
+
+          final pls = await client2.playlistList();
+          expect(pls.playlists.single.name, 'Tour');
+          expect(pls.playlists.single.count, '1');
+          final page = await client2.playlistPage(
+            playlist: pls.playlists.single.id,
+            revision: pls.playlists.single.revision,
+            start: '0',
+            limit: '5',
+          );
+          expect(page.rows.single.trackId, '43');
+
+          final bms = await client2.bookmarkList();
+          expect(bms.bookmarks.single.id, '2');
+          expect(bms.bookmarks.single.page, '9');
+
+          final restoredSettings = await client2.getSettings();
+          expect(restoredSettings.language, 'fr');
+          expect(restoredSettings.theme, 'graphite');
+          expect(restoredSettings.region, 'FR');
+          expect(restoredSettings.disabledProviders, ['2']);
+
+          summary.value =
+              'w6:${pls.playlists.single.name}:${page.rows.single.trackId}:${bms.bookmarks.single.page}:${restoredSettings.theme}';
+        } finally {
+          await client2.close();
+          client2.detach();
+          await owner2.close();
+        }
+      });
+
+      await tester.pumpAndSettle();
+      expect(find.text('w6:Tour:43:9:graphite'), findsOneWidget);
+      final kinds = events.map((e) => e.change['kind']).toSet();
+      expect(
+        kinds,
+        containsAll(<String>[
+          'queue_moved',
+          'queue_mode',
+          'playlist_created',
+          'playlist_renamed',
+          'playlist_added',
+          'playlist_moved',
+          'playlist_removed',
+          'bookmark_added',
+          'bookmark_removed',
+          'settings',
+        ]),
+      );
+    },
+  );
+}
+
+/// A favorite host that recovers from a `stale_client` refusal by reattaching
+/// and retrying once, so a view whose generation was taken over by another
+/// view reconverges onto the shared session instead of failing.
+class RecoveringFavoriteHost extends PlaybackApi {
+  RecoveringFavoriteHost(this.client, this.item);
+  final BridgeClient client;
+  final ItemRef item;
+  int get revision => int.parse(client.generation!);
+  @override
+  Future<PlaybackProblem?> favoriteDestination(
+    int revision,
+    String id,
+    bool liked,
+  ) async {
+    if (revision != this.revision || id != 'vehicoule-sillage') {
+      return PlaybackProblem.unavailable;
+    }
+    try {
+      await client.setFavorite(item, liked);
+      return null;
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal != 'stale_client') rethrow;
+      await client.attach();
+      await client.setFavorite(item, liked);
+      return null;
+    }
+  }
+}
+
+/// One mounted view: its own client, library, host and liked state, all
+/// sharing the one WireOwner session through a common BridgeIdCounter.
+class _View {
+  _View(this.client, this.item);
+  final BridgeClient client;
+  final ItemRef item;
+  late final host = RecoveringFavoriteHost(client, item);
+  late final library = MusicLibrary(host);
+  final liked = ValueNotifier(false);
+  bool? accepted;
+  late Future<bool> submitted;
+  late Future<bool> Function(bool) submit;
+
+  int get revision => int.parse(client.generation!);
+
+  void attachLibrary() => library.attach(revision);
+
+  /// Captures the real async zone so the button callback can reach the
+  /// native owner despite the widget test's fake async zone.
+  void wireSubmit(Zone zone) {
+    submit = (value) => submitted = zone.run(
+      () => library.favoriteDestination(library.value!, 'vehicoule-sillage', value),
+    );
+  }
+
+  Widget build() => ValueListenableBuilder<bool>(
+    valueListenable: liked,
+    builder: (_, value, _) => FavoriteButton(
+      track: Track(
+        id: 'vehicoule-sillage',
+        title: 'Sillage',
+        artist: 'A',
+        liked: value,
+      ),
+      onPressed: () {
+        submit(!value).then((ok) {
+          if (ok) liked.value = !value;
+          accepted = ok;
+        });
+      },
+    ),
+  );
+
+  void dispose() {
+    library.dispose();
+    liked.dispose();
+  }
+}

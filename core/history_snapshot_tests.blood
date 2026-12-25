@@ -1,0 +1,235 @@
+namespace vehicoule
+
+test "history snapshot round-trip preserves items, order, capacity, opt-out and sequence" {
+    let h = History.new(8)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    let novel = book_item(4)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    assert h.record(novel, 4)
+    assert h.set_recording(false, 5)
+    let data = h.encode()
+    let restored = History.decode(data)?
+    assert restored.encode() == data
+    assert restored.len() == 4
+    assert !restored.recording()
+    expect_items(restored, [novel, film, lp, song])
+}
+
+test "history snapshot round-trip preserves capacity and eviction order" {
+    let h = History.new(2)
+    let song = track_item(1)
+    let lp = album_item(2)
+    let film = video_item(3)
+    assert h.record(song, 1)
+    assert h.record(lp, 2)
+    assert h.record(film, 3)
+    let data = h.encode()
+    let restored = History.decode(data)?
+    assert restored.encode() == data
+    expect_items(restored, [film, lp])
+    // Capacity survives: a fourth item evicts the least recent.
+    assert restored.record(book_item(4), 4)
+    expect_items(restored, [book_item(4), film])
+}
+
+test "history snapshot round-trips an empty history" {
+    let h = History.new(4)
+    let data = h.encode()
+    let restored = History.decode(data)?
+    assert restored.encode() == data
+    assert restored.len() == 0
+    assert restored.recording()
+    expect_items(restored, [])
+}
+
+test "history snapshot round-trips a zero-capacity history" {
+    let h = History.new(0)
+    let data = h.encode()
+    let restored = History.decode(data)?
+    assert restored.encode() == data
+    assert restored.len() == 0
+    assert !restored.record(track_item(1), 1)
+}
+
+test "history snapshot post-restore privacy: opt-out survives and blocks new records" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    assert h.set_recording(false, 2)
+    let restored = History.decode(h.encode())?
+    assert !restored.recording()
+    assert !restored.record(track_item(2), 3)
+    assert restored.len() == 1
+    expect_items(restored, [track_item(1)])
+    // Re-enabling after restore works and stores new items.
+    assert restored.set_recording(true, 4)
+    assert restored.record(track_item(2), 5)
+    expect_items(restored, [track_item(2), track_item(1)])
+}
+
+test "history snapshot post-restore non-resurrection: late and duplicate sequences stay rejected" {
+    let h = History.new(4)
+    let song = track_item(1)
+    let film = video_item(2)
+    assert h.record(song, 5)
+    assert h.record(film, 10)
+    assert h.clear(15)
+    let restored = History.decode(h.encode())?
+    assert restored.len() == 0
+    // Sequences at or below the restored watermark are rejected.
+    assert !restored.record(song, 15)
+    assert !restored.record(song, 10)
+    assert !restored.record(song, 5)
+    assert !restored.record(song, 1)
+    // Only a fresh sequence stores a row.
+    assert restored.record(song, 16)
+    expect_items(restored, [song])
+}
+
+test "history snapshot post-restore non-resurrection survives clear and opt-out cycles" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 3)
+    assert h.set_recording(false, 7)
+    assert h.clear(12)
+    let restored = History.decode(h.encode())?
+    assert !restored.recording()
+    assert restored.len() == 0
+    assert !restored.record(track_item(1), 12)
+    assert !restored.record(track_item(1), 8)
+    assert !restored.set_recording(true, 11)
+    assert restored.set_recording(true, 13)
+    assert !restored.record(track_item(1), 12)
+    assert restored.record(track_item(1), 14)
+    expect_items(restored, [track_item(1)])
+}
+
+test "history snapshot decoder rejects malformed json and unsupported versions" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    let data = h.encode()
+    for bad in [
+        "",
+        "not json at all",
+        "{}",
+        data.replace("\"version\":1", "\"version\":0"),
+        data.replace("\"version\":1", "\"version\":2"),
+        data.replace("\"version\":1", "\"version\":99"),
+        "${data} {}"
+    ] {
+        assert (try History.decode(bad)).is_err()
+    }
+}
+
+test "history snapshot decoder rejects duplicate items" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    assert h.record(album_item(2), 2)
+    let data = h.encode()
+    let dup = data.replace(
+        "{\"kind\":\"album\",\"id\":2}",
+        "{\"kind\":\"track\",\"id\":1}"
+    )
+    assert dup != data
+    assert (try History.decode(dup)).is_err()
+}
+
+test "history snapshot decoder rejects unknown item kinds" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    let data = h.encode()
+    let unknown = data.replace("\"kind\":\"track\"", "\"kind\":\"podcast\"")
+    assert unknown != data
+    assert (try History.decode(unknown)).is_err()
+}
+
+test "history snapshot decoder rejects items exceeding capacity" {
+    let h = History.new(1)
+    assert h.record(track_item(1), 1)
+    let data = h.encode()
+    let overflow = data.replace(
+        "\"items\":[{\"kind\":\"track\",\"id\":1}]",
+        "\"items\":[{\"kind\":\"track\",\"id\":1},{\"kind\":\"album\",\"id\":2}]"
+    )
+    assert overflow != data
+    assert (try History.decode(overflow)).is_err()
+}
+
+test "history snapshot decoder rejects zero capacity with items" {
+    let data = "{\"version\":1,\"capacity\":0,\"recording\":true,\"last_sequence\":0,\"items\":[{\"kind\":\"track\",\"id\":1}]}"
+    assert (try History.decode(data)).is_err()
+}
+
+test "history snapshot decoder rejects an exhausted sequence watermark" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    let data = h.encode()
+    let exhausted = data.replace("\"last_sequence\":1", "\"last_sequence\":18446744073709551615")
+    assert exhausted != data
+    assert (try History.decode(exhausted)).is_err()
+}
+
+test "history snapshot decoder rejects unknown fields" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    let data = h.encode()
+    for bad in [
+        data.replace("\"version\":1", "\"version\":1,\"extra\":1"),
+        data.replace("{\"kind\":\"track\"", "{\"kind\":\"track\",\"extra\":1"),
+        data.replace("\"capacity\":4", "\"capacity\":4,\"capacity\":4")
+    ] {
+        assert bad != data
+        assert (try History.decode(bad)).is_err()
+    }
+}
+
+test "history snapshot decoder rejects missing required fields" {
+    for bad in [
+        "{\"version\":1,\"capacity\":4,\"recording\":true,\"items\":[]}",
+        "{\"version\":1,\"capacity\":4,\"recording\":true,\"last_sequence\":0}",
+        "{\"version\":1,\"recording\":true,\"last_sequence\":0,\"items\":[]}",
+        "{\"capacity\":4,\"recording\":true,\"last_sequence\":0,\"items\":[]}",
+        "{\"version\":1,\"capacity\":4,\"last_sequence\":0,\"items\":[]}"
+    ] {
+        assert (try History.decode(bad)).is_err()
+    }
+}
+
+test "history snapshot decoder rejects items beyond the snapshot bound" {
+    let many_items: Vec<str> = []
+    for i in 0..(MAX_HISTORY_SNAPSHOT_ITEMS + 1) {
+        many_items.push("{\"kind\":\"track\",\"id\":${i}}")
+    }
+    let joined = std.text.join(many_items, ",")
+    let overflow = "{\"version\":1,\"capacity\":${MAX_HISTORY_SNAPSHOT_ITEMS + 1},\"recording\":true,\"last_sequence\":0,\"items\":[${joined}]}"
+    assert (try History.decode(overflow)).is_err()
+}
+
+test "history snapshot encoding is deterministic" {
+    let h = History.new(4)
+    assert h.record(track_item(1), 1)
+    assert h.record(album_item(2), 2)
+    assert h.set_recording(false, 3)
+    let a = h.encode()
+    let b = h.encode()
+    assert a == b
+    let restored = History.decode(a)?
+    assert restored.encode() == a
+}
+
+test "history snapshot writer and reader agree at retention and sequence limits" {
+    let h = History.new(std.u64.MAX)
+    assert h.next_sequence() == .Some(1)
+    assert !h.record(track_item(1), std.u64.MAX)
+    assert h.record(track_item(2), std.u64.MAX - 1)
+    let restored = History.decode(h.encode())?
+    assert restored.next_sequence().is_none()
+    assert restored.contains(track_item(2))
+    let small = History.new(1)
+    assert small.record(track_item(2), 1)
+    let encoded = small.encode()
+    assert (try History.decode(encoded.replace("\"capacity\":1", "\"capacity\":65537"))).is_err()
+    assert (try History.decode(encoded.replace("\"last_sequence\":1", "\"last_sequence\":0"))).is_err()
+}

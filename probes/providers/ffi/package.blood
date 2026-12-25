@@ -1,0 +1,9 @@
+Package {
+    name: "ffiprobe"
+    toolchain: "0.0.22"
+    entry: "ffiprobe.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["probe_echo"]
+        common: Link { c_sources: ["probe.c"] }
+    } }
+}

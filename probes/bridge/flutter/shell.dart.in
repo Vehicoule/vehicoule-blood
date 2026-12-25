@@ -1,0 +1,513 @@
+import 'dart:async';
+import 'dart:ffi'
+    show DynamicLibrary, DynamicLibraryExtension, Bool, Void, Int32;
+import 'dart:io';
+import 'dart:math' show Random;
+
+import 'package:flutter/services.dart'
+    show EventChannel, MethodChannel, PlatformException;
+
+import 'package:vehicoule_blood_sdk/shell_path.dart';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/main.dart' show PlaybackShell, VehicouleApp;
+import 'package:vehicoule/playback.g.dart';
+
+import 'package:vehicoule_blood_sdk/client.dart';
+import 'package:vehicoule_blood_sdk/lifecycle.dart';
+import 'package:vehicoule_blood_sdk/owner.dart';
+part 'acceptance.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final String? root;
+    if (Platform.isAndroid) {
+      root = await const MethodChannel('bloodprobe/support')
+          .invokeMethod<String>('directory');
+    } else {
+      final home = Platform.environment['HOME'];
+      if (home == null) throw StateError('Missing home');
+      root = (await Directory(
+        '$home/Library/Application Support',
+      ).create(recursive: true)).path;
+    }
+
+    final rng = Random.secure();
+    final session = (rng.nextInt(1 << 31) << 32) | rng.nextInt(1 << 32);
+    final path = Platform.isAndroid
+        ? 'libvehicoule_owner.so'
+        : '${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libvehicoule_owner.dylib';
+    if (const bool.fromEnvironment('BLOOD_ACCEPTANCE')) {
+      await runAcceptance(DynamicLibrary.open(path), root!);
+      return;
+    }
+    final checkpoint = selectShellPath(root!, 'org.vehicoule.bloodprobe');
+    final owner = WireOwner(
+      DynamicLibrary.open(path),
+      session,
+      checkpoint: checkpoint,
+    );
+    runApp(VehicouleApp(home: BloodShell(owner, session.toString())));
+  } catch (error, stack) {
+    debugPrint('Blood startup failed: $error\n$stack');
+    runApp(
+      const MaterialApp(
+        home: Scaffold(
+          body: Center(child: Text('Could not open the debug library.')),
+        ),
+      ),
+    );
+  }
+}
+
+class BloodShell extends StatefulWidget {
+  const BloodShell(
+    this.owner,
+    this.session, {
+    super.key,
+    this.ready,
+    this.closed,
+  });
+  final WireOwner owner;
+  final String session;
+  final Completer<void>? ready, closed;
+  @override
+  State<BloodShell> createState() => _BloodShellState();
+}
+
+/// One fixture queue track: the media id published to PlaybackShell plus the
+/// title and artist pushed to the native audio bridge.
+class _FixtureTrack {
+  const _FixtureTrack(this.mediaId, this.title, this.artist);
+  final String mediaId;
+  final String title;
+  final String artist;
+}
+
+class _BloodShellState extends State<BloodShell> with WidgetsBindingObserver {
+  final events = StreamController<PlaybackEvent>();
+  final item = ItemRef('track', '42');
+  late final WireOwner owner;
+  late final ShellLifecycle lifecycle;
+  late final Future<void> shutdown;
+  bool liked = false;
+  bool playing = false;
+  int loadId = 1;
+  int positionMs = 0;
+  bool busy = false;
+  bool attaching = false;
+  int? lastOsSeekTarget;
+  bool osSeekConfirmed = false;
+  bool osPauseReceived = false;
+  bool osSkipNextReceived = false;
+  bool osSkipPreviousReceived = false;
+  Timer? positionTimer;
+  StreamSubscription<dynamic>? audioEventsSub;
+
+  /// The fixture queue maps recording ids onto shell tracks. Queue entries 0
+  /// and 2 are duplicate occurrences of recording 42; entry 1 is recording 43.
+  static const fixtureTracks = <String, _FixtureTrack>{
+    '42': _FixtureTrack('vehicoule-sillage', 'Sillage', 'A & B'),
+    '43': _FixtureTrack('vehicoule-lisiere', 'Lisière', 'C & D'),
+  };
+
+  /// The recording id of the now-playing queue entry, tracked from the Blood
+  /// attach snapshot and playback replies rather than hardcoded.
+  String currentTrackId = '42';
+
+  _FixtureTrack get currentTrack => fixtureTracks[currentTrackId]!;
+  String get currentMediaId => currentTrack.mediaId;
+
+  static const durationMs = 180000;
+  static const audioChannel = MethodChannel('bloodprobe/audio');
+  static const audioEvents = EventChannel('bloodprobe/audio_events');
+
+  /// Both mobile and desktop shells drive the real native audio bridge
+  /// (Android AudioTrack + MediaSession, macOS AVAudioEngine + NowPlaying).
+  static bool get hasAudioBridge => Platform.isAndroid || Platform.isMacOS;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    owner = widget.owner;
+    lifecycle = ShellLifecycle(
+      BridgeClient(owner.exchange),
+      widget.session,
+      item,
+    );
+    if (hasAudioBridge) {
+      audioEventsSub = audioEvents.receiveBroadcastStream().listen(
+        onAudioEvent,
+        onError: (Object error) {
+          debugPrint('Blood audio events error: $error');
+        },
+      );
+    }
+    unawaited(attach());
+  }
+
+  /// Handles OS media session and audio focus events pushed from the native
+  /// audio bridge. Play/pause update local state; seeks and queue skips are
+  /// confirmed through Blood so the wire stays the source of truth.
+  void onAudioEvent(dynamic event) {
+    if (!mounted || event is! Map) return;
+    final map = event.cast<String, dynamic>();
+    final action = map['action'] as String?;
+    debugPrint('Blood audio event: $action $map');
+    switch (action) {
+      case 'play':
+        if (!playing) {
+          playing = true;
+          startPositionTimer();
+          publish();
+        }
+      case 'pause':
+        if (playing) {
+          playing = false;
+          stopPositionTimer();
+          osPauseReceived = true;
+          publish();
+        }
+      case 'seek':
+        final target = map['positionMs'] as int?;
+        if (target != null) unawaited(confirmOsSeek(target));
+      case 'skip_next':
+        osSkipNextReceived = true;
+        unawaited(confirmOsSkip(next: true));
+      case 'skip_previous':
+        osSkipPreviousReceived = true;
+        unawaited(confirmOsSkip(next: false));
+      case 'focus_duck':
+      case 'focus_gain':
+      case 'focus_transient':
+      case 'focus_loss':
+        // Focus transitions are surfaced in logs; the acceptance probe
+        // verifies gain values through the status() method channel.
+        break;
+      default:
+        break;
+    }
+  }
+
+  /// Confirms an OS-initiated queue skip through Blood API v1 playback.next /
+  /// playback.previous. A real transition adopts the new track, load and
+  /// position reported by the host, republishes the shell and pushes the new
+  /// track metadata to the native audio bridge so the OS media session and
+  /// now-playing center follow the queue; a boundary no-op keeps Blood state
+  /// intact.
+  Future<void> confirmOsSkip({required bool next}) async {
+    if (busy) return;
+    busy = true;
+    try {
+      final result = next ? await lifecycle.next() : await lifecycle.previous();
+      if (!mounted) return;
+      final active = result.active;
+      if (result.changed && active != null) {
+        loadId = int.parse(active.load.serial);
+        positionMs = int.parse(active.positionMs);
+        final playing = result.playing;
+        if (playing != null &&
+            playing.kind == 'track' &&
+            fixtureTracks.containsKey(playing.id)) {
+          currentTrackId = playing.id;
+        }
+        debugPrint(
+          'Blood OS skip confirmed track=$currentTrackId load=$loadId pos=$positionMs',
+        );
+        await pushTrackToNative();
+        publish();
+      } else {
+        debugPrint('Blood OS skip ${next ? 'next' : 'previous'} boundary no-op');
+      }
+    } catch (error) {
+      debugPrint('Blood OS skip failed: $error');
+    } finally {
+      busy = false;
+    }
+  }
+
+  /// Pushes the current track metadata and position to the native audio
+  /// bridge so the Android MediaSession + notification and the macOS
+  /// MPNowPlayingInfoCenter reflect queue transitions.
+  Future<void> pushTrackToNative() async {
+    if (!hasAudioBridge) return;
+    final track = currentTrack;
+    try {
+      await audioChannel.invokeMethod<void>('updateTrack', {
+        'title': track.title,
+        'artist': track.artist,
+        'durationMs': durationMs,
+        'positionMs': positionMs,
+      });
+    } on PlatformException catch (error) {
+      debugPrint('Blood audio track update failed: $error');
+    }
+  }
+
+  /// Confirms an OS-initiated seek through Blood and republishes state.
+  Future<void> confirmOsSeek(int targetMs) async {
+    if (busy) return;
+    busy = true;
+    try {
+      final result = await lifecycle.seek(targetMs.toString());
+      if (!mounted || !result.confirmed) return;
+      loadId = int.parse(result.load.serial);
+      positionMs = int.parse(result.targetMs);
+      lastOsSeekTarget = targetMs;
+      osSeekConfirmed = true;
+      debugPrint(
+        'Blood OS seek confirmed serial=${result.serial} load=$loadId pos=$positionMs',
+      );
+      publish();
+    } catch (error) {
+      debugPrint('Blood OS seek failed: $error');
+      if (mounted) unawaited(attach());
+    } finally {
+      busy = false;
+    }
+  }
+
+  Future<void> attach() async {
+    if (attaching) return;
+    attaching = true;
+    events.add(Connection(ready: false));
+    try {
+      final snapshot = await lifecycle.resume();
+      if (!mounted) return;
+      liked = snapshot.favorite;
+      final playing = snapshot.playing;
+      if (playing != null &&
+          playing.kind == 'track' &&
+          fixtureTracks.containsKey(playing.id)) {
+        currentTrackId = playing.id;
+      }
+      final active = snapshot.active!;
+      loadId = int.parse(active.load.serial);
+      positionMs = int.parse(active.positionMs);
+      debugPrint(
+        'Blood attached generation ${snapshot.generation} track=$currentTrackId load=$loadId pos=$positionMs',
+      );
+      events.add(Connection(ready: true));
+      publish();
+      if (widget.ready?.isCompleted == false) widget.ready!.complete();
+    } catch (error) {
+      if (mounted) events.addError(error);
+    } finally {
+      attaching = false;
+    }
+  }
+
+  void publish() {
+    final meta = currentTrack;
+    final track = Track(
+      id: meta.mediaId,
+      title: meta.title,
+      artist: meta.artist,
+      liked: liked,
+    );
+    events.add(
+      Player(
+        selected: true,
+        playing: playing,
+        seekable: true,
+        loadId: loadId,
+        track: track,
+        choices: [track],
+      ),
+    );
+    events.add(
+      Position(
+        loadId: loadId,
+        positionMs: positionMs,
+        durationMs: durationMs,
+        advancing: playing,
+      ),
+    );
+  }
+
+  /// Starts or pauses audible playback. On Android and macOS this drives the
+  /// real native audio bridge (AudioTrack + MediaSession, AVAudioEngine +
+  /// NowPlaying); the bridge owns the playback clock.
+  Future<PlaybackProblem?> togglePlayback() async {
+    if (busy) return PlaybackProblem.unavailable;
+    busy = true;
+    try {
+      if (playing) {
+        if (hasAudioBridge) {
+          await audioChannel.invokeMethod<void>('pause', {
+            'positionMs': positionMs,
+          });
+        }
+        playing = false;
+        stopPositionTimer();
+        debugPrint('Blood pause at pos=$positionMs');
+      } else {
+        if (hasAudioBridge) {
+          final meta = currentTrack;
+          final result = await audioChannel.invokeMethod<Map>('start', {
+            'title': meta.title,
+            'artist': meta.artist,
+            'durationMs': durationMs,
+            'positionMs': positionMs,
+          });
+          debugPrint('Blood audio start: $result');
+        }
+        playing = true;
+        startPositionTimer();
+        debugPrint('Blood play from pos=$positionMs');
+      }
+      publish();
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('Blood audio toggle failed: $error');
+      return PlaybackProblem.unavailable;
+    } finally {
+      busy = false;
+    }
+  }
+
+  void startPositionTimer() {
+    stopPositionTimer();
+    positionTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      unawaited(pushPositionSample());
+    });
+  }
+
+  void stopPositionTimer() {
+    positionTimer?.cancel();
+    positionTimer = null;
+  }
+
+  /// Advances the local position and reports it to Blood. With the native
+  /// audio bridge the render thread owns the clock; we poll status() for the
+  /// authoritative position. Without a bridge a periodic timer advances
+  /// positionMs directly.
+  Future<void> pushPositionSample() async {
+    if (!playing || !mounted || busy) return;
+    if (hasAudioBridge) {
+      try {
+        final status = await audioChannel.invokeMethod<Map>('status');
+        final serverPos = status?['positionMs'] as int?;
+        if (serverPos != null && serverPos != positionMs) {
+          positionMs = serverPos;
+          publish();
+        }
+      } on PlatformException {
+        // The audio bridge may not be up yet; the next tick retries.
+      }
+    } else {
+      positionMs = (positionMs + 250).clamp(0, durationMs);
+      publish();
+    }
+    if (positionMs >= durationMs) {
+      playing = false;
+      stopPositionTimer();
+      publish();
+      return;
+    }
+    try {
+      await lifecycle.reportPosition(positionMs.toString());
+    } catch (error) {
+      debugPrint('Blood position report failed: $error');
+    }
+  }
+
+  Future<PlaybackProblem?> send(PlaybackCommand command) async {
+    if (busy || command.mediaId != currentMediaId) return PlaybackProblem.unavailable;
+    if (command.action == PlaybackAction.favorite) {
+      if (command.liked != liked) return PlaybackProblem.unavailable;
+      busy = true;
+      try {
+        final target = !liked;
+        final result = await lifecycle.setFavorite(target);
+        if (!mounted) return PlaybackProblem.unavailable;
+        liked = target;
+        debugPrint('Blood favorite changed=${result.changed} liked=$liked');
+        publish();
+        return null;
+      } catch (error) {
+        debugPrint('Blood favorite failed: $error');
+        if (mounted) unawaited(attach());
+        return PlaybackProblem.unavailable;
+      } finally {
+        busy = false;
+      }
+    }
+    if (command.action == PlaybackAction.seek) {
+      final targetMs = command.positionMs;
+      if (command.loadId != loadId ||
+          targetMs == null ||
+          targetMs < 0 ||
+          targetMs > durationMs) {
+        return PlaybackProblem.unavailable;
+      }
+      busy = true;
+      try {
+        final result = await lifecycle.seek(targetMs.toString());
+        if (!mounted || !result.confirmed) {
+          if (mounted) unawaited(attach());
+          return PlaybackProblem.unavailable;
+        }
+        loadId = int.parse(result.load.serial);
+        positionMs = int.parse(result.targetMs);
+        // Keep the native audio bridge position in sync with the Blood seek.
+        if (hasAudioBridge && playing) {
+          try {
+            await audioChannel.invokeMethod<void>('seek', {
+              'positionMs': positionMs,
+            });
+          } on PlatformException catch (error) {
+            debugPrint('Blood audio seek sync failed: $error');
+          }
+        }
+        debugPrint(
+          'Blood seek serial=${result.serial} load=$loadId pos=$positionMs',
+        );
+        publish();
+        return null;
+      } catch (error) {
+        debugPrint('Blood seek failed: $error');
+        if (mounted) unawaited(attach());
+        return PlaybackProblem.unavailable;
+      } finally {
+        busy = false;
+      }
+    }
+    if (command.action == PlaybackAction.toggle ||
+        command.action == PlaybackAction.start) {
+      if (command.action == PlaybackAction.start && playing) {
+        return null;
+      }
+      return togglePlayback();
+    }
+    return PlaybackProblem.unavailable;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(attach());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    stopPositionTimer();
+    unawaited(audioEventsSub?.cancel());
+    audioEventsSub = null;
+    shutdown = lifecycle.dispose().then((_) => owner.close());
+    widget.closed?.complete();
+    unawaited(
+      shutdown.catchError((Object error) {
+        debugPrint("Blood close failed: $error");
+      }),
+    );
+    unawaited(events.close());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      PlaybackShell(events: events.stream, send: send);
+}

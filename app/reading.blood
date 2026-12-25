@@ -1,0 +1,53 @@
+namespace app
+
+pub fn Application.passage(app: Application, edition: vehicoule.Edition) -> Option<vehicoule.Passage> {
+    app.sessions.reading.passage(edition)
+}
+
+pub fn Application.mark_passage(mut app: Application, edition: vehicoule.Edition, passage: vehicoule.Passage) -> Change {
+    if app.passage(edition) == .Some(passage) { return .None }
+    app.sessions.reading.mark_passage(edition, passage)
+    .PassageChanged(edition)
+}
+
+pub fn Application.page(app: Application, layout: vehicoule.Layout) -> Option<u64> {
+    app.sessions.reading.page(layout)
+}
+
+pub fn Application.mark_page(mut app: Application, layout: vehicoule.Layout, page: u64) -> Change {
+    if app.page(layout) == .Some(page) { return .None }
+    app.sessions.reading.mark_page(layout, page)
+    .PageChanged(layout)
+}
+
+pub fn Application.bookmarks(app: Application) -> view vehicoule.Bookmarks from { app } {
+    app.library.bookmarks
+}
+
+pub fn Application.add_bookmark(mut app: Application, id: vehicoule.BookmarkId, move name: str, location: vehicoule.BookmarkLocation) -> Change {
+    if app.library.bookmarks.add(id, move name, location) { .BookmarkChanged(id) } else { .None }
+}
+
+pub fn Application.rename_bookmark(mut app: Application, id: vehicoule.BookmarkId, move name: str) -> Change {
+    if app.library.bookmarks.rename(id, move name) { .BookmarkChanged(id) } else { .None }
+}
+
+pub fn Application.remove_bookmark(mut app: Application, id: vehicoule.BookmarkId) -> Change {
+    if app.library.bookmarks.remove(id) { .BookmarkChanged(id) } else { .None }
+}
+
+/// Resolve a bookmark against the currently supplied content before navigation.
+pub fn Application.open_bookmark(mut app: Application, books: vehicoule.Books, id: vehicoule.BookmarkId) -> Change {
+    let .Some(bookmark) = app.bookmarks().get(id) else { return .None }
+    let location = bookmark.location
+    match location {
+        .Page { layout, page } => {
+            if !books.valid_page(layout, page) { return .None }
+            app.mark_page(layout, page)
+        }
+        .Passage { edition, passage } => {
+            if !books.valid_passage(edition, passage) { return .None }
+            app.mark_passage(edition, passage)
+        }
+    }
+}
