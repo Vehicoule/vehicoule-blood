@@ -196,10 +196,10 @@ jobs:
 
   native:
     name: Native (macOS arm64)
-    # macos-latest must be an Apple Silicon (arm64) runner: the full
-    # ./dev test path is only verified on Apple Silicon. The Validate step
-    # below fails closed on Intel runners.
-    runs-on: macos-latest
+    # macos-15 is an Apple Silicon (arm64) image; macos-latest/macos-26
+    # repeatedly failed to acquire a runner. The full ./dev test path is only
+    # verified on Apple Silicon, so the Validate step fails closed on Intel.
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout
